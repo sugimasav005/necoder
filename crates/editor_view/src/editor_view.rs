@@ -39,6 +39,13 @@ const GUTTER_PADDING: f32 = 10.0; // 行番号の左右余白
 /// composer の折返し幅から引く右端の余白（行末に立つ 2px キャレットが切れない分）。
 const COMPOSER_WRAP_MARGIN: f32 = 2.0;
 const GUTTER_MIN_WIDTH: f32 = 46.0; // UI-SPEC §1.4 行番号ガター 46
+/// 右端のスクロールバー（mock `.scrollmap`: 幅 10・左罫線 1px・表示範囲の帯・diff/診断/検索のマーク）。
+/// plain（composer）には出さない。
+const SCROLLMAP_WIDTH: f32 = 10.0;
+/// 表示範囲の帯の最小の高さ（長いファイルでも掴める大きさ）。
+const SCROLLMAP_MIN_THUMB: f32 = 18.0;
+/// マークの高さ（mock `.mk` の 3px）。
+const SCROLLMAP_MARK_HEIGHT: f32 = 3.0;
 /// 既定タブ幅（空白換算）。settings の `tab_size` 配線（M10-13）までの暫定値。
 const DEFAULT_TAB_SIZE: usize = 4;
 
@@ -238,6 +245,10 @@ pub struct EditorView {
     visible_highlights: VisibleHighlights,
     viewport_height: Pixels,
     gutter_width: Pixels,
+    /// 直近 paint のスクロールバーの帯（ウィンドウ座標）。plain では None。
+    scrollmap_bounds: Option<Bounds<Pixels>>,
+    /// スクロールバーの帯をドラッグ中なら、掴んだ点の帯上端からの距離（px）。
+    scrollbar_grab: Option<f32>,
     caret_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     /// 選択ドラッグ中の最新ポインタ位置（ビュー外自動スクロールの tick が読む）。
@@ -399,6 +410,8 @@ impl EditorView {
             visible_highlights: VisibleHighlights::default(),
             viewport_height: px(0.),
             gutter_width: px(0.),
+            scrollmap_bounds: None,
+            scrollbar_grab: None,
             caret_bounds: None,
             is_selecting: false,
             drag_position: None,
@@ -2026,6 +2039,13 @@ impl EditorView {
     ) {
         self.blink_visible = true; // クリックでキャレットを置いた直後は実体化
         self.cancel_hover(cx);
+        // 右端のスクロールバー: 帯を掴めばドラッグ、帯の外なら帯の中央をそこへ寄せてから掴む。
+        // キャレットは動かさない（フォーカスだけ取る）。
+        if self.scrollbar_press(event.position) {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
         let offset = self.offset_for_position(event.position, window);
         // gutter の diff バー領域（左端 ~10px）をクリック → hunk 操作ポップオーバー（M11-10）。
         if !self.plain {
@@ -2133,6 +2153,63 @@ impl EditorView {
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.is_selecting = false;
         self.drag_position = None;
+        self.scrollbar_grab = None;
+    }
+
+    /// 今の scroll_top から見た、スクロールバーの帯（track 内の上端・高さ）。
+    fn scrollbar_thumb(&self, track_height: f32) -> Option<(f32, f32)> {
+        let snapshot = self.buffer.snapshot();
+        let total = self.line_height_value() * self.total_display_rows(&snapshot) as f32;
+        scrollbar_thumb_geometry(
+            track_height,
+            f32::from(self.viewport_height),
+            total,
+            f32::from(self.scroll_top),
+        )
+    }
+
+    /// スクロールバーの上で押されたかを見て、押されていればドラッグを始める（true を返す）。
+    fn scrollbar_press(&mut self, position: Point<Pixels>) -> bool {
+        let Some(track) = self.scrollmap_bounds else {
+            return false;
+        };
+        if !track.contains(&position) {
+            return false;
+        }
+        let track_height = f32::from(track.size.height);
+        let relative_y = f32::from(position.y - track.top());
+        // 内容が収まっている（帯が無い）時は押しても何もしないが、本文のクリックにも流さない。
+        let Some((thumb_top, thumb_height)) = self.scrollbar_thumb(track_height) else {
+            return true;
+        };
+        let grab = if relative_y >= thumb_top && relative_y < thumb_top + thumb_height {
+            relative_y - thumb_top
+        } else {
+            // 帯の外: 帯の中央を押した位置へ寄せる（ページ送りではなくジャンプ＝VS Code の既定と同じ）。
+            thumb_height / 2.0
+        };
+        self.scrollbar_grab = Some(grab);
+        self.scrollbar_drag_to(position);
+        true
+    }
+
+    /// ドラッグ中のポインタ位置に合わせて scroll_top を決める。
+    fn scrollbar_drag_to(&mut self, position: Point<Pixels>) {
+        let (Some(track), Some(grab)) = (self.scrollmap_bounds, self.scrollbar_grab) else {
+            return;
+        };
+        let track_height = f32::from(track.size.height);
+        let Some((_, thumb_height)) = self.scrollbar_thumb(track_height) else {
+            return;
+        };
+        let thumb_top = f32::from(position.y - track.top()) - grab;
+        let max_scroll = f32::from(self.max_scroll_top());
+        self.scroll_top = px(scroll_top_for_thumb(
+            thumb_top,
+            track_height,
+            thumb_height,
+            max_scroll,
+        ));
     }
 
     /// ドラッグ中の選択延長（現在の drag_select 粒度で position の位置まで）。
@@ -2188,6 +2265,12 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.scrollbar_grab.is_some() {
+            self.scrollbar_drag_to(event.position);
+            self.cancel_hover(cx);
+            cx.notify();
+            return;
+        }
         if !self.is_selecting {
             return;
         }
@@ -2270,7 +2353,14 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         // 選択ドラッグ中の延長は window 全域ハンドラ（on_drag_selection_move）が担う。
-        if self.is_selecting {
+        if self.is_selecting || self.scrollbar_grab.is_some() {
+            return;
+        }
+        // スクロールバーの上では hover（LSP）を出さない。
+        if self
+            .scrollmap_bounds
+            .is_some_and(|track| track.contains(&event.position))
+        {
             return;
         }
         // hover dwell: 同じ位置に HOVER_DWELL_MS 留まったら Dwell を emit（動くたび世代で無効化）。
@@ -2788,11 +2878,22 @@ struct EditorPrepaint {
     diff_marks: Vec<PaintQuad>,
     diagnostic_marks: Vec<PaintQuad>,
     search_marks: Vec<PaintQuad>,
+    /// 右端のスクロールバー（plain では None）。
+    scrollmap: Option<ScrollmapPrepaint>,
     content_bounds: Bounds<Pixels>,
     gutter_width: Pixels,
     viewport_height: Pixels,
     caret_bounds: Option<Bounds<Pixels>>,
     focused: bool,
+}
+
+/// スクロールバーの描画物。帯の下に罫線、その上に表示範囲の帯、最上にマーク。
+struct ScrollmapPrepaint {
+    bounds: Bounds<Pixels>,
+    hitbox: gpui::Hitbox,
+    border: PaintQuad,
+    thumb: Option<PaintQuad>,
+    marks: Vec<PaintQuad>,
 }
 
 impl IntoElement for EditorElement {
@@ -2867,7 +2968,9 @@ impl Element for EditorElement {
                     let digits = snapshot.line_count().to_string().len() as f32;
                     let gutter =
                         (digits * cell_width_estimate + GUTTER_PADDING * 2.0).max(GUTTER_MIN_WIDTH);
-                    (((f32::from(bounds.size.width) - gutter) / cell_width_estimate).floor()
+                    (((f32::from(bounds.size.width) - gutter - SCROLLMAP_WIDTH)
+                        / cell_width_estimate)
+                        .floor()
                         as usize)
                         .max(10)
                 }
@@ -2976,8 +3079,9 @@ impl Element for EditorElement {
             px((f32::from(sample.width) + GUTTER_PADDING * 2.0).max(GUTTER_MIN_WIDTH))
         };
 
+        let scrollmap_width = if plain { px(0.) } else { px(SCROLLMAP_WIDTH) };
         let content_origin = point(bounds.left() + gutter_width, bounds.top());
-        let content_width = (bounds.size.width - gutter_width).max(px(0.));
+        let content_width = (bounds.size.width - gutter_width - scrollmap_width).max(px(0.));
         let content_bounds = Bounds::new(content_origin, size(content_width, bounds.size.height));
 
         // 仮想化は**表示行**で回す（wrap off は恒等マップ = 従来と同一・M10-12）。
@@ -3227,6 +3331,103 @@ impl Element for EditorElement {
             carets.clear();
         }
 
+        // 右端のスクロールバー（mock `.scrollmap`）。マークはファイル全体の位置で置く。
+        let scrollmap = (!plain).then(|| {
+            let track = Bounds::new(
+                point(bounds.right() - scrollmap_width, bounds.top()),
+                size(scrollmap_width, bounds.size.height),
+            );
+            let track_height = f32::from(track.size.height);
+            let border = fill(
+                Bounds::new(track.origin, size(px(1.), track.size.height)),
+                theme.border,
+            );
+            let thumb = scrollbar_thumb_geometry(
+                track_height,
+                f32::from(bounds.size.height),
+                line_height_value * total_display as f32,
+                f32::from(scroll_top),
+            )
+            .map(|(top, height)| {
+                fill(
+                    Bounds::new(
+                        point(track.left() + px(1.), track.top() + px(top)),
+                        size(track.size.width - px(2.), px(height)),
+                    ),
+                    theme.fg0.alpha(0.09),
+                )
+                .corner_radii(px(3.))
+            });
+            let mut marks = Vec::new();
+            let mut push_mark = |rows: Range<usize>, color: gpui::Hsla| {
+                let (top, height) = scrollmap_mark_span(rows, total_display, track_height);
+                marks.push(
+                    fill(
+                        Bounds::new(
+                            point(track.left() + px(2.), track.top() + px(top)),
+                            size(track.size.width - px(4.), px(height)),
+                        ),
+                        color,
+                    )
+                    .corner_radii(px(2.)),
+                );
+            };
+            // 下から 検索 → diff → 診断 の順に重ねる（重要な物が上）。
+            // 検索は数千件になりうるので、同じ 1px 行に落ちる物は 1 つに畳む。
+            let mut last_search_row = None;
+            for range in &search_ranges {
+                let point_at = snapshot.byte_to_point(range.start);
+                let display_row = wrap_map.logical_to_display(point_at.row, point_at.column);
+                let pixel_row = scrollmap_mark_span(
+                    display_row..display_row + 1,
+                    total_display,
+                    track_height,
+                )
+                .0 as i32;
+                if last_search_row == Some(pixel_row) {
+                    continue;
+                }
+                last_search_row = Some(pixel_row);
+                push_mark(display_row..display_row + 1, theme.warn.alpha(0.6));
+            }
+            for hunk in &diff_hunks {
+                let start = wrap_map.logical_to_display(hunk.new_range.start as usize, 0);
+                match hunk.kind {
+                    project::HunkKind::Added | project::HunkKind::Modified => {
+                        let last_row = hunk.new_range.end.saturating_sub(1) as usize;
+                        let end = wrap_map
+                            .logical_to_display(last_row.max(hunk.new_range.start as usize), 0)
+                            + 1;
+                        let color = agent_mark_color.unwrap_or(
+                            if hunk.kind == project::HunkKind::Added {
+                                theme.ok
+                            } else {
+                                theme.warn
+                            },
+                        );
+                        push_mark(start..end, color);
+                    }
+                    project::HunkKind::Removed => push_mark(start..start + 1, theme.err),
+                }
+            }
+            for (line, severity) in &diagnostics {
+                let color = match severity {
+                    lang::lsp::Severity::Error => theme.err,
+                    lang::lsp::Severity::Warning => theme.warn,
+                    _ => continue,
+                };
+                let display_row = wrap_map.logical_to_display(*line as usize, 0);
+                push_mark(display_row..display_row + 1, color);
+            }
+            ScrollmapPrepaint {
+                bounds: track,
+                hitbox: window.insert_hitbox(track, gpui::HitboxBehavior::Normal),
+                border,
+                thumb,
+                marks,
+            }
+        });
+
         // この frame のハイライト（版 + 範囲）を控える。ヒットテスト（クリック/ドラッグ/hover/IME）は
         // これで描画と同じ run 構成を組み、幅を測る（[`EditorView::visible_highlights`]）。
         self.editor.update(cx, |view, _| {
@@ -3246,6 +3447,7 @@ impl Element for EditorElement {
             diff_marks,
             diagnostic_marks,
             search_marks,
+            scrollmap,
             content_bounds,
             gutter_width,
             viewport_height: bounds.size.height,
@@ -3332,6 +3534,18 @@ impl Element for EditorElement {
         for caret in prepaint.carets.drain(..) {
             window.paint_quad(caret);
         }
+        let scrollmap_bounds = prepaint.scrollmap.as_ref().map(|scrollmap| scrollmap.bounds);
+        if let Some(scrollmap) = prepaint.scrollmap.take() {
+            // 親 div の IBeam を、スクロールバーの上だけ矢印に戻す。
+            window.set_cursor_style(CursorStyle::Arrow, &scrollmap.hitbox);
+            window.paint_quad(scrollmap.border);
+            if let Some(thumb) = scrollmap.thumb {
+                window.paint_quad(thumb);
+            }
+            for mark in scrollmap.marks {
+                window.paint_quad(mark);
+            }
+        }
 
         let content_origin = prepaint.content_bounds.origin;
         let viewport_height = prepaint.viewport_height;
@@ -3342,6 +3556,7 @@ impl Element for EditorElement {
             view.content_origin = Some(content_origin);
             view.viewport_height = viewport_height;
             view.gutter_width = gutter_width;
+            view.scrollmap_bounds = scrollmap_bounds;
             view.caret_bounds = caret_bounds;
             // 点滅の start/stop を focus・window activation・親の許可へ連動させる。
             // 停止時は blink_visible=true に戻し、キャレットを静止表示する。
@@ -3373,6 +3588,50 @@ fn visible_rows(
     let first = (scroll_top / line_height).floor().max(0.0) as usize;
     let last = ((scroll_top + viewport_height) / line_height).ceil() as usize;
     first.min(line_count)..last.min(line_count)
+}
+
+/// スクロールバーの表示範囲の帯（track 内の上端, 高さ）。内容が viewport に収まっていれば None。
+/// 高さは viewport / 総高 の比（最小 [`SCROLLMAP_MIN_THUMB`]）、位置は scroll_top / 最大スクロール の比。
+fn scrollbar_thumb_geometry(
+    track_height: f32,
+    viewport_height: f32,
+    content_height: f32,
+    scroll_top: f32,
+) -> Option<(f32, f32)> {
+    if track_height <= 0.0 || viewport_height <= 0.0 || content_height <= viewport_height {
+        return None;
+    }
+    let height = (track_height * viewport_height / content_height)
+        .max(SCROLLMAP_MIN_THUMB)
+        .min(track_height);
+    let max_scroll = content_height - viewport_height;
+    let ratio = (scroll_top / max_scroll).clamp(0.0, 1.0);
+    Some(((track_height - height) * ratio, height))
+}
+
+/// 帯の上端（track 内）から scroll_top を逆算する（[`scrollbar_thumb_geometry`] の逆）。
+fn scroll_top_for_thumb(
+    thumb_top: f32,
+    track_height: f32,
+    thumb_height: f32,
+    max_scroll: f32,
+) -> f32 {
+    let travel = track_height - thumb_height;
+    if travel <= 0.0 {
+        return 0.0;
+    }
+    (thumb_top / travel).clamp(0.0, 1.0) * max_scroll
+}
+
+/// 表示行の範囲 `rows` をスクロールバー上のマーク（track 内の上端, 高さ）へ写す。
+/// 位置はファイル全体に対する比で、高さは最小 [`SCROLLMAP_MARK_HEIGHT`]（はみ出さないよう下端で止める）。
+fn scrollmap_mark_span(rows: Range<usize>, total_rows: usize, track_height: f32) -> (f32, f32) {
+    let total = total_rows.max(1) as f32;
+    let top = rows.start as f32 / total * track_height;
+    let bottom = rows.end.max(rows.start + 1) as f32 / total * track_height;
+    let height = (bottom - top).max(SCROLLMAP_MARK_HEIGHT);
+    let top = top.min((track_height - height).max(0.0));
+    (top, height)
 }
 
 /// `ranges`（start 昇順・非重複）のうち `start..=end` に重なる部分列を二分探索で切り出す。
@@ -3957,6 +4216,48 @@ mod tests {
             "次の行の行頭で終わる選択はその行を含めない"
         );
         assert_eq!(selection_line_span((4, 3), (4, 9)), (5, 5));
+    }
+
+    #[test]
+    fn scrollbar_thumb_follows_viewport_ratio_and_scroll() {
+        // 収まっている内容には帯を出さない
+        assert_eq!(scrollbar_thumb_geometry(500.0, 500.0, 400.0, 0.0), None);
+        // 内容 1000・viewport 500 → 帯は track の半分。先頭で上端、末尾で下端
+        assert_eq!(
+            scrollbar_thumb_geometry(500.0, 500.0, 1000.0, 0.0),
+            Some((0.0, 250.0))
+        );
+        assert_eq!(
+            scrollbar_thumb_geometry(500.0, 500.0, 1000.0, 500.0),
+            Some((250.0, 250.0))
+        );
+        // 長大なファイルでも最小の高さを保つ
+        let (_, height) = scrollbar_thumb_geometry(500.0, 500.0, 1_000_000.0, 0.0)
+            .expect("スクロールできる内容");
+        assert_eq!(height, SCROLLMAP_MIN_THUMB);
+    }
+
+    #[test]
+    fn scroll_top_for_thumb_inverts_the_thumb_geometry() {
+        let (top, height) =
+            scrollbar_thumb_geometry(500.0, 500.0, 2000.0, 900.0).expect("スクロールできる内容");
+        let scroll = scroll_top_for_thumb(top, 500.0, height, 1500.0);
+        assert!((scroll - 900.0).abs() < 0.01);
+        // track の外へ引いても範囲内に止まる
+        assert_eq!(scroll_top_for_thumb(-50.0, 500.0, height, 1500.0), 0.0);
+        assert_eq!(scroll_top_for_thumb(9999.0, 500.0, height, 1500.0), 1500.0);
+    }
+
+    #[test]
+    fn scrollmap_marks_are_placed_by_file_position_and_stay_inside() {
+        // 100 行中の 50 行目 → 中央・最小 3px
+        assert_eq!(scrollmap_mark_span(50..51, 100, 400.0), (200.0, 4.0));
+        assert_eq!(scrollmap_mark_span(50..51, 1000, 400.0), (20.0, 3.0));
+        // 複数行の hunk は行数ぶんの高さ
+        assert_eq!(scrollmap_mark_span(0..25, 100, 400.0), (0.0, 100.0));
+        // 最終行のマークは下端からはみ出さない
+        let (top, height) = scrollmap_mark_span(999..1000, 1000, 400.0);
+        assert!(top + height <= 400.0);
     }
 
     #[test]
