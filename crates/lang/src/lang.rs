@@ -67,6 +67,7 @@ pub enum LanguageId {
     CMake,
     Protobuf,
     GraphQl,
+    CSharp,
 }
 
 impl LanguageId {
@@ -98,6 +99,7 @@ impl LanguageId {
             Self::CMake => "CMake",
             Self::Protobuf => "Protocol Buffers",
             Self::GraphQl => "GraphQL",
+            Self::CSharp => "C#",
         }
     }
 
@@ -131,6 +133,7 @@ impl LanguageId {
             Self::CMake => "cmake",
             Self::Protobuf => "proto",
             Self::GraphQl => "graphql",
+            Self::CSharp => "csharp",
         }
     }
 
@@ -164,6 +167,7 @@ impl LanguageId {
             "cmake" => Self::CMake,
             "proto" => Self::Protobuf,
             "graphql" | "graphqls" | "gql" => Self::GraphQl,
+            "cs" | "csx" => Self::CSharp,
             _ => return None,
         })
     }
@@ -204,6 +208,7 @@ impl LanguageId {
             "cmake" => Self::CMake,
             "proto" | "protobuf" => Self::Protobuf,
             "graphql" | "gql" => Self::GraphQl,
+            "csharp" | "c#" | "cs" | "csx" => Self::CSharp,
             _ => return Self::from_extension(&name),
         })
     }
@@ -537,6 +542,7 @@ mod tests {
             LanguageId::CMake,
             LanguageId::Protobuf,
             LanguageId::GraphQl,
+            LanguageId::CSharp,
         ];
         // 全角文字（コメント・文字列・記号）が識別子/記号に隣接する断片。クラッシュログの
         // ` TextRun（=` / `のまま）` を含め、境界が全角の内側へ落ちやすい形を各言語へ通す。
@@ -646,6 +652,8 @@ mod tests {
             ("api/user.proto", LanguageId::Protobuf),
             ("schema.graphql", LanguageId::GraphQl),
             ("queries/user.gql", LanguageId::GraphQl),
+            ("src/Program.cs", LanguageId::CSharp),
+            ("scripts/build.csx", LanguageId::CSharp),
         ];
         for (path, expected) in paths {
             assert_eq!(language_for_path(Path::new(path)), Some(expected), "{path}");
@@ -674,6 +682,9 @@ mod tests {
             ("cmake", LanguageId::CMake),
             ("protobuf", LanguageId::Protobuf),
             ("graphql", LanguageId::GraphQl),
+            ("csharp", LanguageId::CSharp),
+            ("c#", LanguageId::CSharp),
+            ("cs", LanguageId::CSharp),
         ];
         for (name, expected) in fences {
             assert_eq!(LanguageId::from_name(name), Some(expected), "{name}");
@@ -830,6 +841,12 @@ fn grammar(language_id: LanguageId) -> Option<Grammar> {
         LanguageId::GraphQl => Grammar::highlights_only(
             arborium_graphql::language().into(),
             arborium_graphql::HIGHLIGHTS_QUERY,
+        ),
+        // 上流のクエリ（tree-sitter 本家）。`@module`（名前空間）・`@property.definition` は
+        // HIGHLIGHT_NAMES に無い＝既定色。
+        LanguageId::CSharp => Grammar::highlights_only(
+            tree_sitter_c_sharp::LANGUAGE.into(),
+            tree_sitter_c_sharp::HIGHLIGHTS_QUERY,
         ),
         LanguageId::Markdown => return None,
     })
@@ -1666,6 +1683,32 @@ mod multilang_tests {
     fn added_languages_highlight_keywords_strings_comments_and_numbers() {
         use HighlightKind::{Comment, Function, Keyword, Number, String, Type};
         let cases: &[(LanguageId, &str, &[Expectation])] = &[
+            (
+                LanguageId::CSharp,
+                "// greet the user
+namespace Neco;
+
+public class Greeter
+{
+    private const int Count = 42;
+    public string Greet(string name)
+    {
+        return $\"Hello, {name}\";
+    }
+}
+",
+                &[
+                    ("// greet", Some(Comment)),
+                    ("public class", Some(Keyword)),
+                    ("Greeter
+", Some(Type)),
+                    ("42", Some(Number)),
+                    ("string Greet", Some(Type)),
+                    ("Greet(", Some(Function)),
+                    ("return", Some(Keyword)),
+                    ("$\"Hello", Some(String)),
+                ],
+            ),
             (
                 LanguageId::Java,
                 "// greet the user\npublic class Greeter {\n    private static final int COUNT = 42;\n    public String greet(String name) {\n        return \"Hello, \" + name;\n    }\n}\n",

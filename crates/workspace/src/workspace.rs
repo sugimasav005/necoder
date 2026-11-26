@@ -1961,7 +1961,8 @@ fn file_type_color(name: &str, theme: &Theme) -> Hsla {
             | lang::LanguageId::Make
             | lang::LanguageId::CMake
             | lang::LanguageId::Protobuf
-            | lang::LanguageId::GraphQl,
+            | lang::LanguageId::GraphQl
+            | lang::LanguageId::CSharp,
         ) => theme.fg1,
         None if matches!(
             extension.as_str(),
@@ -2024,7 +2025,8 @@ fn file_icon_path(name: &str, is_dir: bool, is_expanded: bool) -> &'static str {
             | lang::LanguageId::Make
             | lang::LanguageId::CMake
             | lang::LanguageId::Protobuf
-            | lang::LanguageId::GraphQl,
+            | lang::LanguageId::GraphQl
+            | lang::LanguageId::CSharp,
         ) => "icons/file-generic.svg",
         None if matches!(
             extension,
