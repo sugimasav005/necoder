@@ -204,7 +204,7 @@ pub fn settings_file() / keymap_file() / db_file() / blobs_dir()
 | 意図 | mac | Windows |
 |---|---|---|
 | シェルで 1 行実行 | `sh -c <script>` | `cmd.exe /C` もしくは `powershell -NoProfile -Command` |
-| ファイルを OS で開く | `/usr/bin/open` | **実装済み**: `ShellExecuteW` の "open"（`project/src/windows_shell.rs`・2026-11-28） |
+| ファイルを OS で開く | `/usr/bin/open` | **実装済み**: `explorer.exe "<path>"`（`project/src/windows_shell.rs`・2026-11-28）。**`ShellExecuteW` は使わない**: UI スレッドでメッセージを回し、GPUI のマウスの処理に necoder の窓の処理が再入して `RefCell already borrowed` で落ちた（ファイルツリーのダブルクリック）。同じ理由で `SHFileOperationW` は専用のスレッドで回す |
 | Finder/エクスプローラで表示 | `open -R` | **実装済み**: `explorer.exe /select,"<path>"`（`raw_arg`・空白を含むパスのため。explorer は成功でも 1 を返すので終了コードは見ない） |
 | ゴミ箱へ | `/usr/bin/trash` | **実装済み**: `SHFileOperationW`（`FOF_ALLOWUNDO`・完全削除になる場所では `FOF_WANTNUKEWARNING` で Windows が確認を出す）。ごみ箱の中の場所は分からないので ⌘Z では戻せない（`undo_trash_unknown_windows` でエクスプローラーのごみ箱から戻すよう案内）。メニューの「Finder で表示」は i18n の `<キー>_windows` で「エクスプローラーで表示」に出し分ける |
 | 通知音（完了 / 入力待ち） | `agent_panel/src/sound.rs` が同梱 wav を一時ファイルへ展開して `afplay` | **`rodio` へ差し替える**（wav は既に `assets/sounds/` にある・`play()` の cfg 分岐 1 箇所で済む）。現状 macOS 以外では黙る |
