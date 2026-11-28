@@ -1271,6 +1271,10 @@ explorer:
   ctx_open_default: 既定のアプリで開く
   ctx_open_web_tab: Web タブで開く（Design モード）
   ctx_reveal: Finder で表示
+  ctx_reveal_windows: エクスプローラーで表示
+  trash_failed: "ゴミ箱に入れられませんでした: %{error}"
+  reveal_failed: "表示できませんでした: %{error}"
+  open_default_failed: "既定のアプリで開けませんでした: %{error}"
   ctx_new_file: 新規ファイル
   ctx_new_dir: 新規フォルダ
   drop_exists: 同じ名前の項目が移動先にあります
@@ -1306,6 +1310,7 @@ explorer:
   undid_trash: "「%{name}」をゴミ箱から戻しました"
   undid_many: "%{n} 件のファイル操作を取り消しました"
   undo_trash_unknown: "「%{name}」はゴミ箱内の場所が分からないため元に戻せません"
+  undo_trash_unknown_windows: "「%{name}」は necoder からは戻せません。エクスプローラーのごみ箱で「元に戻す」を選んでください"
   undo_not_in_trash: "「%{name}」がゴミ箱に見つからないため戻せません（ゴミ箱を空にしたか、Finder で戻した）"
   undo_exists: "「%{name}」と同じ名前の項目があるため戻せません"
   undo_missing: "「%{name}」が見つからないため戻せません"
@@ -1545,6 +1550,7 @@ link:
 toast:
   open_details: 全文 ›
   reveal: Finder で表示 ›
+  reveal_windows: エクスプローラーで表示 ›
 review:
   tab_title: 変更レビュー
   compare: 比較

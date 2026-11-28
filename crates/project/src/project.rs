@@ -12,6 +12,9 @@ pub mod review;
 pub mod file_operations;
 pub mod todos;
 pub mod transfer;
+/// Windows のごみ箱・エクスプローラー・既定のアプリ（macOS の trash / open の代わり）。
+#[cfg(windows)]
+mod windows_shell;
 
 use anyhow::{Context as _, Result};
 use host::{CommandOutput, CommandSpec, Host, LocalHost};
@@ -2830,7 +2833,7 @@ fn copy_dir_recursive(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// OS のゴミ箱へ入れる（macOS: `/usr/bin/trash`、無ければ Finder 経由）。完全削除はしない。
+/// OS のゴミ箱へ入れる（macOS: `/usr/bin/trash`、無ければ Finder 経由・Windows: ごみ箱）。完全削除はしない。
 pub fn trash_local(path: &Path) -> Result<()> {
     move_to_trash_local(path).map(|_location| ())
 }
@@ -2841,12 +2844,24 @@ pub fn trash_local(path: &Path) -> Result<()> {
 /// `-v` を付けると標準出力へ `# Moved "<元>" to "<ゴミ箱の中>"` を書く（名前が重なると
 /// ゴミ箱側で別名になるので、場所は出力から読むしかない）。Finder 経由（それより古い macOS）は
 /// `delete` が返す項目から読む。どちらも読めなければ `None`（ゴミ箱には入ったが戻せない）。
+///
+/// Windows はごみ箱の中の場所が分からないので、常に `None`（ごみ箱には入ったが ⌘Z では戻せない）。
 pub fn move_to_trash_local(path: &Path) -> Result<Option<PathBuf>> {
     anyhow::ensure!(
         path.symlink_metadata().is_ok(),
         "存在しない: {}",
         path.display()
     );
+    #[cfg(windows)]
+    let trashed = windows_shell::move_to_recycle_bin(path).map(|()| None);
+    #[cfg(not(windows))]
+    let trashed = move_to_trash_macos(path);
+    trashed
+}
+
+/// macOS のゴミ箱へ（[`move_to_trash_local`] の中身）。
+#[cfg(not(windows))]
+fn move_to_trash_macos(path: &Path) -> Result<Option<PathBuf>> {
     if Path::new("/usr/bin/trash").exists() {
         let output = child_process::command("/usr/bin/trash")
             .arg("-v")
@@ -2896,8 +2911,9 @@ pub fn move_to_trash_local(path: &Path) -> Result<Option<PathBuf>> {
         .filter(|location| location.symlink_metadata().is_ok()))
 }
 
-/// `/usr/bin/trash -v` の出力からゴミ箱の中での場所を読む。書式は `# Moved "<元>" to "<先>"`
+/// `/usr/bin/trash -v` の出力からゴミ箱の中での場所を読む（Windows では試験だけが使う）。書式は `# Moved "<元>" to "<先>"`
 /// （引用符はエスケープされない）。元のパスが分かっているので、その後ろを切り出す。
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_trash_destination(printed: &str, original: &Path) -> Option<PathBuf> {
     let prefix = format!("# Moved \"{}\" to \"", original.display());
     printed.lines().find_map(|line| {
@@ -2914,8 +2930,18 @@ fn parse_trash_destination(printed: &str, original: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Finder で対象を表示（親フォルダを開いて選択状態にする）。macOS の `open -R`。
+/// Finder で対象を表示（親フォルダを開いて選択状態にする）。macOS の `open -R`・Windows は
+/// エクスプローラーの `/select`。
 pub fn reveal_in_finder_local(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let revealed = windows_shell::reveal_in_explorer(path);
+    #[cfg(not(windows))]
+    let revealed = reveal_in_finder_macos(path);
+    revealed
+}
+
+#[cfg(not(windows))]
+fn reveal_in_finder_macos(path: &Path) -> Result<()> {
     anyhow::ensure!(path.exists(), "存在しない: {}", path.display());
     let status = child_process::command("/usr/bin/open")
         .arg("-R")
@@ -2926,8 +2952,18 @@ pub fn reveal_in_finder_local(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// OS の既定アプリで開く（ファイル=関連付けアプリ / フォルダ=Finder）。macOS の `open`。
+/// OS の既定アプリで開く（ファイル=関連付けアプリ / フォルダ=Finder・エクスプローラー）。macOS の `open`・
+/// Windows は `ShellExecuteW` の "open"。
 pub fn open_with_default_app_local(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let opened = windows_shell::open_with_default_app(path);
+    #[cfg(not(windows))]
+    let opened = open_with_default_app_macos(path);
+    opened
+}
+
+#[cfg(not(windows))]
+fn open_with_default_app_macos(path: &Path) -> Result<()> {
     anyhow::ensure!(path.exists(), "存在しない: {}", path.display());
     let status = child_process::command("/usr/bin/open")
         .arg(path)

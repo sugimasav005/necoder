@@ -1270,6 +1270,10 @@ explorer:
   ctx_open_default: Open with default app
   ctx_open_web_tab: Open in Web tab (Design mode)
   ctx_reveal: Reveal in Finder
+  ctx_reveal_windows: Show in File Explorer
+  trash_failed: "Couldn't move to the Trash: %{error}"
+  reveal_failed: "Couldn't show it: %{error}"
+  open_default_failed: "Couldn't open with the default app: %{error}"
   ctx_new_file: New file
   ctx_new_dir: New folder
   drop_exists: An item with the same name already exists at the destination
@@ -1305,6 +1309,7 @@ explorer:
   undid_trash: "Restored “%{name}” from the Trash"
   undid_many: "Undid %{n} file operations"
   undo_trash_unknown: "Can't restore “%{name}”: where it went in the Trash is unknown"
+  undo_trash_unknown_windows: "necoder can't restore “%{name}”. Open the Recycle Bin in File Explorer and choose Restore"
   undo_not_in_trash: "Can't restore “%{name}”: it is no longer in the Trash (emptied, or put back from Finder)"
   undo_exists: "Can't undo: an item named “%{name}” is already there"
   undo_missing: "Can't undo: “%{name}” was not found"
@@ -1544,6 +1549,7 @@ link:
 toast:
   open_details: Details ›
   reveal: Reveal in Finder ›
+  reveal_windows: Show in File Explorer ›
 review:
   tab_title: Review
   compare: Compare
