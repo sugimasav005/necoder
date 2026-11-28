@@ -1121,19 +1121,38 @@ impl Workspace {
             });
         }
         // 開発用: NECODER_NAMING=1 でルートへの新規ファイル命名入力を開いた状態で撮る。
-        if std::env::var_os("NECODER_NAMING").is_some() {
+        // `1` 以外の値はその名前を入れて撮る（長い名前・日本語で入力欄の幅を確かめる）。
+        if let Some(requested) = std::env::var_os("NECODER_NAMING") {
+            let requested = requested.to_string_lossy().to_string();
+            let value = if requested == "1" {
+                "new_file.rs".to_string()
+            } else {
+                requested
+            };
             if let Some(root) = workspace
                 .active_worktree()
                 .map(|worktree| worktree.root().to_path_buf())
             {
+                let accent = workspace.accent();
+                let theme = workspace.theme.clone();
+                let input = cx.new(|cx| {
+                    let mut view = EditorView::plain(theme, accent, true, cx);
+                    view.set_typography(super::explorer_controller::NAMING_FONT_SIZE, 4, cx);
+                    view.set_plain_text(&value, cx);
+                    view
+                });
+                cx.subscribe(&input, |_workspace, _input, _event: &ComposerEvent, cx| cx.notify())
+                    .detach();
+                let focus = input.read(cx).focus_handle(cx);
+                workspace.chrome.explorer_naming_input = Some(input);
                 workspace.explorer.update(cx, |explorer, cx| {
                     explorer.set_naming(
                         ExplorerNaming {
                             kind: NamingKind::NewFile,
                             parent: root,
                             target: None,
-                            value: "new_file.rs".to_string(),
-                            focus: cx.focus_handle(),
+                            value,
+                            focus,
                         },
                         cx,
                     )

@@ -441,12 +441,14 @@ impl Workspace {
             view.select_byte_range(selection, cx);
             view
         });
-        cx.subscribe_in(&input, window, |workspace, _input, event, window, cx| {
-            if let ComposerEvent::Submit = event {
-                workspace.confirm_naming(window, cx);
-            }
+        cx.subscribe_in(&input, window, |workspace, _input, event, window, cx| match event {
+            ComposerEvent::Submit => workspace.confirm_naming(window, cx),
+            // 長い名前で折り返した＝入力欄を下へ伸ばす（高さは描き直しの時に読む）。
+            ComposerEvent::ContentHeightChanged => cx.notify(),
         })
         .detach();
+        // 打つたびにツリーを描き直す（入力欄の幅とアイコン表示のアイコンが、打っている名前に追従する）。
+        cx.observe(&input, |_workspace, _input, cx| cx.notify()).detach();
         let focus = input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         self.chrome.explorer_naming_input = Some(input);

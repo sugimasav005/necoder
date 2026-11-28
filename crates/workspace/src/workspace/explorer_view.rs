@@ -94,12 +94,23 @@ impl Workspace {
             NamingKind::NewDir => "▸",
             _ => " ",
         };
+        // ツリーの行は中身なりの幅（横スクロールは最長の行で測る）で、エディタは自分では幅を持たない
+        // （親いっぱいに広がる）。幅を決めないと 1 文字分に潰れる（2026-11-28）。打っている名前に
+        // 合わせて広げ、ドックの幅で止める。それより長い名前は折り返し、入力欄を下へ伸ばす。行の高さは
+        // 揃っている（仮想化のリスト）ので、伸びた入力欄は下の行の上に重ねて描く（`deferred`）。
+        let indent = 8. + depth as f32 * INDENT;
+        let field_left = indent + 12. + 4.;
+        let available = (self.chrome.explorer_width - field_left - 12.).max(120.);
+        let typed = self.naming_text(cx).unwrap_or_else(|| naming.value.clone());
+        let width = naming_field_width(&typed).min(available);
+        let height = self.naming_field_height(cx);
         div()
+            .relative()
             .flex()
             .items_center()
             .gap(px(4.))
             .h(ui::row_height(cx, ROW_HEIGHT))
-            .pl(px(8. + depth as f32 * INDENT))
+            .pl(px(indent))
             .pr(px(8.))
             .child(
                 div()
@@ -109,8 +120,31 @@ impl Workspace {
                     .text_color(self.theme.fg2)
                     .child(icon),
             )
-            .child(self.render_naming_field(&naming.value).flex_1())
+            // 行の中で入力欄の場所を取っておく（ツリーの横幅の計算と、行の並びのため）。
+            .child(div().flex_none().w(px(width)).h(px(22.)))
+            .child(
+                gpui::deferred(
+                    self.render_naming_field(&naming.value)
+                        .absolute()
+                        .top(px(0.5))
+                        .left(px(field_left))
+                        .w(px(width))
+                        .h(px(height)),
+                )
+                .with_priority(1),
+            )
             .into_any_element()
+    }
+
+    /// 命名の入力欄の高さ（px）。1 行なら 22px、折り返したら行数ぶん伸ばす（上限 6 行ほど）。
+    fn naming_field_height(&self, cx: &App) -> f32 {
+        let content = self
+            .chrome
+            .explorer_naming_input
+            .as_ref()
+            .map(|input| f32::from(input.read(cx).content_height()))
+            .unwrap_or(0.0);
+        (content + 4.0).clamp(22.0, 130.0)
     }
 
     /// 命名の入力欄（アクセント枠の中に 1 行のエディタ）。行・セル共通で、幅は置く側が決める。
@@ -131,7 +165,8 @@ impl Workspace {
             .text_color(theme.fg0)
             .overflow_hidden();
         match &self.chrome.explorer_naming_input {
-            Some(input) => field.child(div().flex_1().min_w_0().child(input.clone())),
+            // エディタは親いっぱいに広がる（自分では大きさを持たない）。幅・高さとも決めて渡す。
+            Some(input) => field.child(div().flex_1().min_w_0().h_full().child(input.clone())),
             None => field
                 .child(
                     div()
@@ -620,7 +655,11 @@ impl Workspace {
                         &self.theme,
                     )),
             )
-            .child(self.render_naming_field(&naming.value).w_full())
+            .child(
+                self.render_naming_field(&naming.value)
+                    .w_full()
+                    .h(px(self.naming_field_height(cx))),
+            )
             .into_any_element()
     }
 
@@ -1606,4 +1645,15 @@ impl Workspace {
     }
 
     // hot exit の復元/破棄バー（起動時に前回の未保存スナップショットが見つかったとき・M10）。
+}
+
+/// 命名の入力欄の幅（px）。打っている名前の長さの見積もり（半角 ≈ 7.5px・全角 ≈ 12.5px・文字 11.5px）
+/// に余白とキャレットぶんを足し、160〜800px に収める。描くたびに文字を shape しないための見積もりで、
+/// 広めに取る（入力欄は横にスクロールせず折り返すので、狭いと末尾が 2 行目へ隠れる）。
+fn naming_field_width(name: &str) -> f32 {
+    let text: f32 = name
+        .chars()
+        .map(|character| if character.is_ascii() { 7.5 } else { 12.5 })
+        .sum();
+    (text + 32.0).clamp(160.0, 800.0)
 }
