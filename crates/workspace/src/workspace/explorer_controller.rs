@@ -367,7 +367,15 @@ impl Workspace {
     ) {
         cx.stop_propagation();
         self.focus_explorer(window, cx);
+        // メニューを開く前に、右クリックした項目を選ぶ（どの項目に対するメニューかが見える・
+        // 2026-11-29 本人要望。以前は前に選んでいた項目が選ばれたままだった）。開きはしない
+        // （Finder / VS Code と同じ）。
+        let active = self.project_sessions.active;
+        if let Some(slot) = self.project_sessions.slot_mut(active) {
+            slot.explorer.selected = Some(path.clone());
+        }
         self.show_context_menu(path, is_dir, event.position, cx);
+        cx.notify();
     }
 
     /// 余白（行の外）の右クリック = そのビューの文脈フォルダのメニュー。空のフォルダには行が
@@ -2329,6 +2337,47 @@ mod tests {
                 .explorer_context_menu(cx)
                 .map(|menu| (menu.path, menu.background))
         })
+    }
+
+    /// 行を右クリックすると、メニューを開く前にその行が選ばれる（2026-11-29 本人要望: 前に選んでいた
+    /// 行が選ばれたままで、どの項目へのメニューか分かりにくかった）。開きはしない。
+    #[gpui::test]
+    fn right_clicking_a_row_selects_it_before_the_menu(cx: &mut gpui::TestAppContext) {
+        let (root, canonical_root, workspace, cx) =
+            open_empty_project("necoder_right_click_select", cx);
+        let first = canonical_root.join("a.txt");
+        let second = canonical_root.join("b.txt");
+        std::fs::write(&first, "a").expect("a.txt");
+        std::fs::write(&second, "b").expect("b.txt");
+        workspace.update_in(cx, |workspace, _window, cx| {
+            let active = workspace.project_sessions.active;
+            if let Some(slot) = workspace.project_sessions.slot_mut(active) {
+                slot.explorer.selected = Some(first.clone());
+            }
+            workspace.refresh_active_explorer(cx);
+        });
+        draw_explorer(cx);
+        let selected = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, _cx| {
+                workspace
+                    .active_slot()
+                    .and_then(|slot| slot.explorer.selected.clone())
+            })
+        };
+        assert_eq!(selected(cx), Some(first.clone()));
+
+        // 2 行目（b.txt）を右クリック。
+        let second_row = gpui::point(
+            px(RAIL_WIDTH + 60.),
+            px(TITLEBAR_HEIGHT + 28. + ROW_HEIGHT + ROW_HEIGHT / 2. + 2.),
+        );
+        right_click(second_row, cx);
+        assert_eq!(open_menu(&workspace, cx), Some((second.clone(), false)));
+        assert_eq!(selected(cx), Some(second.clone()), "右クリックした行が選ばれる");
+        let tabs = workspace.read_with(cx, |workspace, _cx| workspace.tabs.len());
+        assert_eq!(tabs, 0, "右クリックでは開かない");
+
+        let _removed = std::fs::remove_dir_all(&root);
     }
 
     /// メニューの「新規フォルダ」をマウスで押し、`name` を打って ⏎（入力欄にフォーカスがあること）。

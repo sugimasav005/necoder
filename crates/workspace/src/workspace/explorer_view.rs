@@ -513,12 +513,17 @@ impl Workspace {
         // controller refresh が事前構築した cache だけを読む。cache miss は空表示で、I/O はしない。
         let entries = slot.listed_dir(&dir);
         let selected = slot.explorer.selected.clone();
-        // インライン命名: 新規 = 先頭のセル・名前の変更 = 対象のセルの代わり（`start_naming` が
+        // インライン命名: 新規 = フォルダの後ろ・ファイルの先頭のセル（新規フォルダは先頭）・名前の変更 = 対象のセルの代わり（`start_naming` が
         // 作る場所へ入ってから始めるので、新規の入力はいつもこのフォルダに出る）。
         let naming = self.explorer_naming(cx);
-        let creating_here = naming
+        // 新規の入力を差す位置（フォルダの後ろ・ファイルの先頭 = ツリーと同じ・2026-11-29）。
+        let naming_at = naming
             .as_ref()
-            .is_some_and(|naming| naming.kind != NamingKind::Rename && naming.parent == dir);
+            .filter(|naming| naming.kind != NamingKind::Rename && naming.parent == dir)
+            .and_then(|naming| {
+                let is_dir = entries.iter().map(|entry| entry.is_dir);
+                explorer::naming_insert_index(naming.kind, is_dir)
+            });
         let renaming = naming
             .as_ref()
             .filter(|naming| naming.kind == NamingKind::Rename)
@@ -545,94 +550,98 @@ impl Workspace {
             )
             // D&D の受け（Finder 風・接続先はアップロード）: セルの外（余白）へ落とす = 現在フォルダへ。
             .map(|element| Self::drop_into(element, dir.clone(), color, false, is_local, cx))
-            .when(creating_here, |element| {
-                element.child(self.render_naming_cell(None, cx))
-            })
-            .children(entries.into_iter().enumerate().map(|(index, entry)| {
-                if renaming.as_ref() == Some(&entry.path) {
-                    return self.render_naming_cell(Some(entry.is_dir), cx);
-                }
-                let is_dir = entry.is_dir;
-                let is_ignored = entry.ignored;
-                let path = entry.path.clone();
-                let is_selected = selected.as_ref() == Some(&entry.path);
-                div()
-                    .id(("icon-cell", index))
-                    // ドラッグできる（composer へ @メンション / フォルダセルへ落として移動）。
-                    .on_drag(
-                        DraggedFile {
-                            path: entry
-                                .path
-                                .strip_prefix(&root)
-                                .unwrap_or(&entry.path)
-                                .to_string_lossy()
-                                .to_string()
-                                .into(),
-                            source: entry.path.clone(),
-                            theme: theme.clone(),
-                        },
-                        |dragged, _offset, _window, cx| cx.new(|_| dragged.clone()),
-                    )
-                    // フォルダセル = その中へ（濃い面）。ファイルセルは背景（現在フォルダ）に任せる。
-                    .when(is_dir, |element| {
-                        Self::drop_into(element, entry.path.clone(), color, true, is_local, cx)
-                    })
-                    .w(px(84.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(4.))
-                    .px(px(4.))
-                    .py(px(8.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme.bg3))
-                    .when(is_selected, |element| element.bg(theme.bg3))
-                    .when(is_ignored, |element| element.opacity(0.45))
-                    // 大きめアイコン（グリッド用に 2 倍スケール）
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(30.))
-                            .child(icon_large(&entry.name, is_dir, &theme)),
-                    )
-                    .child(
-                        div()
-                            .max_w_full()
-                            .text_size(px(11.))
-                            .text_color(theme.fg1)
-                            .text_center()
-                            .overflow_hidden()
-                            .child(SharedString::from(entry.name.clone())),
-                    )
-                    // click で開く/中に入る（on_click = ドラッグ成立時は発火しない・ツリーと同じ理由）。
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        if is_dir {
-                            this.enter_dir(path.clone(), cx);
-                        } else {
-                            this.click_explorer_file(
-                                path.clone(),
-                                event.click_count(),
-                                is_local,
-                                window,
-                                cx,
-                            );
-                            cx.stop_propagation(); // フォーカスはエディタへ
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener({
-                            let path = entry.path.clone();
-                            move |this, event: &MouseDownEvent, window, cx| {
-                                this.right_click_entry(path.clone(), is_dir, event, window, cx)
+            .children({
+                let cells = entries.into_iter().enumerate().map(|(index, entry)| {
+                    if renaming.as_ref() == Some(&entry.path) {
+                        return self.render_naming_cell(Some(entry.is_dir), cx);
+                    }
+                    let is_dir = entry.is_dir;
+                    let is_ignored = entry.ignored;
+                    let path = entry.path.clone();
+                    let is_selected = selected.as_ref() == Some(&entry.path);
+                    div()
+                        .id(("icon-cell", index))
+                        // ドラッグできる（composer へ @メンション / フォルダセルへ落として移動）。
+                        .on_drag(
+                            DraggedFile {
+                                path: entry
+                                    .path
+                                    .strip_prefix(&root)
+                                    .unwrap_or(&entry.path)
+                                    .to_string_lossy()
+                                    .to_string()
+                                    .into(),
+                                source: entry.path.clone(),
+                                theme: theme.clone(),
+                            },
+                            |dragged, _offset, _window, cx| cx.new(|_| dragged.clone()),
+                        )
+                        // フォルダセル = その中へ（濃い面）。ファイルセルは背景（現在フォルダ）に任せる。
+                        .when(is_dir, |element| {
+                            Self::drop_into(element, entry.path.clone(), color, true, is_local, cx)
+                        })
+                        .w(px(84.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(4.))
+                        .py(px(8.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.bg3))
+                        .when(is_selected, |element| element.bg(theme.bg3))
+                        .when(is_ignored, |element| element.opacity(0.45))
+                        // 大きめアイコン（グリッド用に 2 倍スケール）
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(30.))
+                                .child(icon_large(&entry.name, is_dir, &theme)),
+                        )
+                        .child(
+                            div()
+                                .max_w_full()
+                                .text_size(px(11.))
+                                .text_color(theme.fg1)
+                                .text_center()
+                                .overflow_hidden()
+                                .child(SharedString::from(entry.name.clone())),
+                        )
+                        // click で開く/中に入る（on_click = ドラッグ成立時は発火しない・ツリーと同じ理由）。
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if is_dir {
+                                this.enter_dir(path.clone(), cx);
+                            } else {
+                                this.click_explorer_file(
+                                    path.clone(),
+                                    event.click_count(),
+                                    is_local,
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation(); // フォーカスはエディタへ
                             }
-                        }),
-                    )
-                    .into_any_element()
-            }))
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener({
+                                let path = entry.path.clone();
+                                move |this, event: &MouseDownEvent, window, cx| {
+                                    this.right_click_entry(path.clone(), is_dir, event, window, cx)
+                                }
+                            }),
+                        )
+                        .into_any_element()
+                });
+                let mut cells: Vec<gpui::AnyElement> = cells.collect();
+                if let Some(at) = naming_at {
+                    cells.insert(at.min(cells.len()), self.render_naming_cell(None, cx));
+                }
+                cells
+            })
             .into_any_element()
     }
 
@@ -701,17 +710,18 @@ impl Workspace {
         chain.reverse();
         // 460px に収まるよう末尾 3 段（＝現在フォルダ + 親 2 つ）だけ見せる。
         let visible_start = chain.len().saturating_sub(3);
-        // インライン命名: 新規 = 作る段の先頭の行・名前の変更 = 対象の行の代わり（`start_naming` が
+        // インライン命名: 新規 = 作る段のフォルダの後ろ・ファイルの先頭の行（新規フォルダは先頭）・名前の変更 = 対象の行の代わり（`start_naming` が
         // 作る場所へ入ってから始めるので、新規の入力はいつも最後の段に出る）。
         let naming = self.explorer_naming(cx);
         let renaming = naming
             .as_ref()
             .filter(|naming| naming.kind == NamingKind::Rename)
             .and_then(|naming| naming.target.clone());
-        let creating_in = naming
+        // 新規を作るフォルダと種類（入力はその段の、フォルダの後ろ・ファイルの先頭に出す）。
+        let creating = naming
             .as_ref()
             .filter(|naming| naming.kind != NamingKind::Rename)
-            .map(|naming| naming.parent.clone());
+            .map(|naming| (naming.parent.clone(), naming.kind));
 
         div()
             .flex_1()
@@ -762,113 +772,124 @@ impl Workspace {
                             .map(|element| {
                                 Self::drop_into(element, dir.clone(), color, false, is_local, cx)
                             })
-                            .when(creating_in.as_ref() == Some(dir), |element| {
-                                element.child(self.render_naming_row(0, cx))
-                            })
-                            .children(entries.into_iter().enumerate().map(|(row_index, entry)| {
-                                if renaming.as_ref() == Some(&entry.path) {
-                                    return self.render_naming_row(0, cx);
-                                }
-                                let is_dir = entry.is_dir;
-                                let is_ignored = entry.ignored;
-                                let path = entry.path.clone();
-                                let on_path = selected_child.as_ref() == Some(&entry.path);
-                                div()
-                                    .id(("col", column_index * 1000 + row_index))
-                                    // ドラッグできる（composer へ @メンション / フォルダ行へ落として移動）。
-                                    .on_drag(
-                                        DraggedFile {
-                                            path: entry
-                                                .path
-                                                .strip_prefix(&root)
-                                                .unwrap_or(&entry.path)
-                                                .to_string_lossy()
-                                                .to_string()
-                                                .into(),
-                                            source: entry.path.clone(),
-                                            theme: theme.clone(),
-                                        },
-                                        |dragged, _offset, _window, cx| cx.new(|_| dragged.clone()),
-                                    )
-                                    // フォルダ行 = その中へ（濃い面）。ファイル行はカラム背景（この段）に任せる。
-                                    .when(is_dir, |element| {
-                                        Self::drop_into(
-                                            element,
-                                            entry.path.clone(),
-                                            color,
-                                            true,
-                                            is_local,
-                                            cx,
+                            .children({
+                                let naming_at = creating
+                                    .as_ref()
+                                    .filter(|(parent, _)| parent == dir)
+                                    .and_then(|(_, kind)| {
+                                        let is_dir = entries.iter().map(|entry| entry.is_dir);
+                                        explorer::naming_insert_index(*kind, is_dir)
+                                    });
+                                let cells = entries.into_iter().enumerate().map(|(row_index, entry)| {
+                                    if renaming.as_ref() == Some(&entry.path) {
+                                        return self.render_naming_row(0, cx);
+                                    }
+                                    let is_dir = entry.is_dir;
+                                    let is_ignored = entry.ignored;
+                                    let path = entry.path.clone();
+                                    let on_path = selected_child.as_ref() == Some(&entry.path);
+                                    div()
+                                        .id(("col", column_index * 1000 + row_index))
+                                        // ドラッグできる（composer へ @メンション / フォルダ行へ落として移動）。
+                                        .on_drag(
+                                            DraggedFile {
+                                                path: entry
+                                                    .path
+                                                    .strip_prefix(&root)
+                                                    .unwrap_or(&entry.path)
+                                                    .to_string_lossy()
+                                                    .to_string()
+                                                    .into(),
+                                                source: entry.path.clone(),
+                                                theme: theme.clone(),
+                                            },
+                                            |dragged, _offset, _window, cx| cx.new(|_| dragged.clone()),
                                         )
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .h(ui::row_height(cx, ROW_HEIGHT))
-                                    .px(px(7.))
-                                    .text_size(px(12.))
-                                    .text_color(if on_path { theme.fg0 } else { theme.fg1 })
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(theme.bg3).text_color(theme.fg0))
-                                    .when(on_path, |element| element.bg(theme.bg3))
-                                    .when(is_ignored, |element| element.opacity(0.45))
-                                    .child(file_icon(
-                                        &entry.name,
-                                        is_dir,
-                                        is_dir && on_path,
-                                        &theme,
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(SharedString::from(entry.name.clone())),
-                                    )
-                                    // フォルダは中に入る合図の ›
-                                    .when(is_dir, |element| {
-                                        element.child(
+                                        // フォルダ行 = その中へ（濃い面）。ファイル行はカラム背景（この段）に任せる。
+                                        .when(is_dir, |element| {
+                                            Self::drop_into(
+                                                element,
+                                                entry.path.clone(),
+                                                color,
+                                                true,
+                                                is_local,
+                                                cx,
+                                            )
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .h(ui::row_height(cx, ROW_HEIGHT))
+                                        .px(px(7.))
+                                        .text_size(px(12.))
+                                        .text_color(if on_path { theme.fg0 } else { theme.fg1 })
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(theme.bg3).text_color(theme.fg0))
+                                        .when(on_path, |element| element.bg(theme.bg3))
+                                        .when(is_ignored, |element| element.opacity(0.45))
+                                        .child(file_icon(
+                                            &entry.name,
+                                            is_dir,
+                                            is_dir && on_path,
+                                            &theme,
+                                        ))
+                                        .child(
                                             div()
-                                                .flex_none()
-                                                .text_size(px(9.))
-                                                .text_color(theme.fg2)
-                                                .child("›"),
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(SharedString::from(entry.name.clone())),
                                         )
-                                    })
-                                    // click で開く/中に入る（on_click = ドラッグ成立時は発火しない・ツリーと同じ理由）。
-                                    .on_click(cx.listener(
-                                        move |this, event: &ClickEvent, window, cx| {
-                                            if is_dir {
-                                                this.enter_dir(path.clone(), cx);
-                                            } else {
-                                                this.click_explorer_file(
-                                                    path.clone(),
-                                                    event.click_count(),
-                                                    is_local,
-                                                    window,
-                                                    cx,
-                                                );
-                                                cx.stop_propagation(); // フォーカスはエディタへ
-                                            }
-                                        },
-                                    ))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener({
-                                            let path = entry.path.clone();
-                                            move |this, event: &MouseDownEvent, window, cx| {
-                                                this.right_click_entry(
-                                                    path.clone(),
-                                                    is_dir,
-                                                    event,
-                                                    window,
-                                                    cx,
-                                                )
-                                            }
-                                        }),
-                                    )
-                                    .into_any_element()
-                            }))
+                                        // フォルダは中に入る合図の ›
+                                        .when(is_dir, |element| {
+                                            element.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_size(px(9.))
+                                                    .text_color(theme.fg2)
+                                                    .child("›"),
+                                            )
+                                        })
+                                        // click で開く/中に入る（on_click = ドラッグ成立時は発火しない・ツリーと同じ理由）。
+                                        .on_click(cx.listener(
+                                            move |this, event: &ClickEvent, window, cx| {
+                                                if is_dir {
+                                                    this.enter_dir(path.clone(), cx);
+                                                } else {
+                                                    this.click_explorer_file(
+                                                        path.clone(),
+                                                        event.click_count(),
+                                                        is_local,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation(); // フォーカスはエディタへ
+                                                }
+                                            },
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener({
+                                                let path = entry.path.clone();
+                                                move |this, event: &MouseDownEvent, window, cx| {
+                                                    this.right_click_entry(
+                                                        path.clone(),
+                                                        is_dir,
+                                                        event,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                }
+                                            }),
+                                        )
+                                        .into_any_element()
+                                });
+                                let mut cells: Vec<gpui::AnyElement> = cells.collect();
+                                if let Some(at) = naming_at {
+                                    cells.insert(at.min(cells.len()), self.render_naming_row(0, cx));
+                                }
+                                cells
+                            })
                     }),
             )
             .into_any_element()
