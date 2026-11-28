@@ -233,7 +233,6 @@ impl Workspace {
             naming.as_ref().map(ExplorerNaming::placement),
             &root,
         );
-        let widest_row = explorer::widest_display_row(&slot.explorer.rows, &display_rows);
         let row_count = display_rows.len();
         let list = gpui::uniform_list(
             "explorer-tree",
@@ -242,11 +241,10 @@ impl Workspace {
                 this.render_tree_range(&display_rows, range, cx)
             }),
         )
-        // 横スクロール可（VSCode/Zed 方式）。深い階層はインデントで右に押し出されるが、
-        // 行は自然幅（min_w_full）＝切らずに全部並べ、あふれた分は横スクロールで読む。
-        // 幅は見えていない行も含めて最も長くなりそうな行で測る（`widest_display_row`）。
-        .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
-        .with_width_from_item(widest_row)
+        // 行はドックの幅に収める（2026-11-28 本人判断）。入りきらない名前は真ん中を … で省く
+        // （Finder と同じ・先頭と拡張子が残る）。以前は自然幅で横スクロールさせていたが、長い名前の
+        // 行が右端で切れ、git の状態の印（U 等）まで押し出されて見えなかった。
+        .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::FitList)
         .track_scroll(&self.chrome.explorer_scroll)
         .size_full();
         let is_local = !slot.worktree.is_remote();
@@ -360,9 +358,8 @@ impl Workspace {
             div()
                 .id(("tree-row", index))
                 .flex()
-                // 横スクロール時も選択/hover 背景が幅いっぱいに伸びるよう最低でもビューポート幅。
-                // 名前が長ければこの下限を超えて伸び、ツリーの横スクロールで読める。
-                .min_w_full()
+                // 行はドックの幅いっぱい（名前は下で省いて収める）。
+                .w_full()
                 .items_center()
                 .gap(px(4.))
                 .h(ui::row_height(cx, ROW_HEIGHT))
@@ -415,17 +412,29 @@ impl Workspace {
                 )
                 .child(file_icon(&row.name, is_dir, row.is_expanded, &theme))
                 .child(
-                    // 名前は自然幅＝深い階層でも切らない（従来は flex_1 + overflow_hidden で
-                    // インデントに幅を食われると名前が消えていた）。あふれは親の横スクロールで読む。
+                    // 名前は残りの幅いっぱい（バッジを右端へ寄せる）。入りきらなければ真ん中を … で
+                    // 省く。深い階層でインデントに幅を食われても、最低 40px は名前に残す（以前、
+                    // 切り詰めで名前が消えたため自然幅にしていた経緯がある）。省いた時は全体をツールチップで。
                     div()
-                        .flex_none()
+                        .id(("tree-name", index))
+                        .flex_1()
+                        .min_w(px(40.))
+                        .overflow_hidden()
                         .whitespace_nowrap()
+                        .text_ellipsis_middle()
                         .text_color(name_color)
-                        .child(row.name.clone()),
+                        .child(row.name.clone())
+                        .when(
+                            tree_name_may_be_cut(
+                                &row.name,
+                                self.chrome.explorer_width,
+                                row.depth,
+                            ),
+                            |element| {
+                                element.tooltip(Tooltip::text(row.name.clone(), theme.clone()))
+                            },
+                        ),
                 )
-                // 名前と右バッジの間の伸縮スペーサ。名前が短い時はバッジを右端へ寄せ、
-                // 名前が長い時は 0 に潰れて行が伸びる（横スクロール発火）。
-                .child(div().flex_1())
                 // git バッジ（ファイル=状態文字・フォルダ=変更あり ●）
                 .when_some(file_status, |element, status| {
                     element.child(
@@ -1656,4 +1665,17 @@ fn naming_field_width(name: &str) -> f32 {
         .map(|character| if character.is_ascii() { 7.5 } else { 12.5 })
         .sum();
     (text + 32.0).clamp(160.0, 800.0)
+}
+
+/// ツリーの名前が幅に入りきらず省かれていそうか（省いた時だけツールチップを付けるため）。描くたびに
+/// 文字を shape しないための見積もり（12.5px の文字で 半角 ≈ 7.2px・全角 ≈ 12.8px）。行の左
+/// （インデント・▸・アイコン）と右（バッジ）の分を引いた幅と比べる。少し早めに付くのは構わない。
+fn tree_name_may_be_cut(name: &str, dock_width: f32, depth: usize) -> bool {
+    let text: f32 = name
+        .chars()
+        .map(|character| if character.is_ascii() { 7.2 } else { 12.8 })
+        .sum();
+    let left = 6.0 + depth as f32 * INDENT + 9.0 + 4.0 + 16.0 + 4.0;
+    let right = 8.0 + 30.0;
+    text > dock_width - left - right
 }
