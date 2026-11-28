@@ -1125,10 +1125,7 @@ impl Workspace {
                     NamingKind::NewFile
                 };
                 self.start_naming(kind, target, name == "newfile", window, cx);
-                let value = value.to_string();
-                self.explorer.update(cx, |explorer, cx| {
-                    explorer.update_naming(|naming| naming.value = value, cx)
-                });
+                self.set_naming_text(value, cx);
                 self.confirm_naming(window, cx);
             }
             // 右クリックメニューを行の位置に出す（スクロールしていないツリー前提の見た目確認用）。

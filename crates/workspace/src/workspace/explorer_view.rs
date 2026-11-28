@@ -83,9 +83,9 @@ impl Workspace {
             )
     }
 
-    /// インライン命名の入力行（ツリー内に splice する・M10 ファイル操作）。見た目だけを持ち、
-    /// キーの受け口（`naming.focus`）はツリーの外枠が持つ（[`Self::render_tree`]）。行は見えている
-    /// 範囲でしか描かれないので、行に持たせるとスクロールで入力行が外れた瞬間にフォーカスを失う。
+    /// インライン命名の入力行（ツリー内に splice する・M10 ファイル操作）。入力は `EditorView::plain`
+    /// （[`Workspace::start_naming`] が作る）。Esc はツリーの外枠が受ける（[`Self::render_tree`]）。
+    /// 行は見えている範囲でしか描かれないので、始める時に入力行を見える位置へ寄せる。
     pub(crate) fn render_naming_row(&self, depth: usize, cx: &App) -> gpui::AnyElement {
         let Some(naming) = self.explorer_naming(cx) else {
             return div().h(ui::row_height(cx, ROW_HEIGHT)).into_any_element();
@@ -113,29 +113,34 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// 命名の入力欄の見た目（アクセント枠 + 末尾のキャレットバー）。行・セル共通で、幅は置く側が決める。
+    /// 命名の入力欄（アクセント枠の中に 1 行のエディタ）。行・セル共通で、幅は置く側が決める。
+    /// 入力欄が無い時（開発用の撮影フックで命名だけを立てた時）は、名前を文字で出す。
     fn render_naming_field(&self, value: &str) -> gpui::Div {
         let theme = &self.theme;
         let accent = self.accent();
-        div()
+        let field = div()
             .flex()
             .items_center()
-            .h(px(19.))
-            .px(px(6.))
+            .h(px(22.))
+            .px(px(5.))
             .rounded(px(4.))
             .bg(theme.bg1)
             .border_1()
             .border_color(accent)
-            .text_size(px(12.))
+            .text_size(px(super::explorer_controller::NAMING_FONT_SIZE))
             .text_color(theme.fg0)
-            .overflow_hidden()
-            .child(
-                div()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(SharedString::from(value.to_string())),
-            )
-            .child(div().flex_none().w(px(1.5)).h(px(13.)).bg(accent))
+            .overflow_hidden();
+        match &self.chrome.explorer_naming_input {
+            Some(input) => field.child(div().flex_1().min_w_0().child(input.clone())),
+            None => field
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(SharedString::from(value.to_string())),
+                )
+                .child(div().flex_none().w(px(1.5)).h(px(13.)).bg(accent)),
+        }
     }
 
     /// D&D の受け面を付ける（エクスプローラ内の移動 = [`DraggedFile`] / Finder からの追加 =
@@ -217,10 +222,8 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             // 命名の入力のキーはここで受ける（入力行がスクロールで描かれなくなっても外れない）。
-            .when_some(naming.map(|naming| naming.focus), |element, focus| {
-                element
-                    .track_focus(&focus)
-                    .on_key_down(cx.listener(Self::on_naming_key_down))
+            .when(naming.is_some(), |element| {
+                element.on_key_down(cx.listener(Self::on_naming_key_down))
             })
             // 余白の右クリック = ルートのメニュー（空のフォルダでも新規作成・Finder へ行ける）。
             // 行の右クリックは行の側で止まる（`right_click_entry`）。
@@ -486,10 +489,8 @@ impl Workspace {
             .gap(px(2.))
             .p(px(6.))
             // 命名の入力のキーはグリッドの外枠で受ける（ツリーと同じ）。
-            .when_some(naming.map(|naming| naming.focus), |element, focus| {
-                element
-                    .track_focus(&focus)
-                    .on_key_down(cx.listener(Self::on_naming_key_down))
+            .when(naming.is_some(), |element| {
+                element.on_key_down(cx.listener(Self::on_naming_key_down))
             })
             // 余白の右クリック = 現在フォルダのメニュー（セルの右クリックはセルの側で止まる）。
             .on_mouse_down(
@@ -612,7 +613,12 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .h(px(30.))
-                    .child(icon_large(&naming.value, is_dir, &self.theme)),
+                    // アイコンは打っている名前から引く（拡張子が変われば絵も変わる）。
+                    .child(icon_large(
+                        &self.naming_text(cx).unwrap_or_else(|| naming.value.clone()),
+                        is_dir,
+                        &self.theme,
+                    )),
             )
             .child(self.render_naming_field(&naming.value).w_full())
             .into_any_element()
@@ -664,10 +670,8 @@ impl Workspace {
             .flex()
             .overflow_hidden()
             // 命名の入力のキーはカラム全体の外枠で受ける（ツリーと同じ）。
-            .when_some(naming.map(|naming| naming.focus), |element, focus| {
-                element
-                    .track_focus(&focus)
-                    .on_key_down(cx.listener(Self::on_naming_key_down))
+            .when(naming.is_some(), |element| {
+                element.on_key_down(cx.listener(Self::on_naming_key_down))
             })
             // 段より右の余白の右クリック = 現在フォルダのメニュー（段の中は段の側で受ける）。
             .on_mouse_down(
