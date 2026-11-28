@@ -96,23 +96,92 @@ pub fn tree_display_rows(
     let renaming = naming
         .filter(|naming| naming.kind == NamingKind::Rename)
         .and_then(|naming| naming.target);
+    // 新規の入力行を差す場所（rows の添字・その前に差す）と深さ。
+    let insert = creating.and_then(|naming| creating_row_position(rows, naming, root));
     let mut display = Vec::with_capacity(rows.len() + 1);
-    if creating.is_some_and(|naming| naming.parent == root) {
-        display.push(TreeDisplayRow::Naming { depth: 0 });
-    }
     for (index, row) in rows.iter().enumerate() {
+        if let Some((at, depth)) = insert {
+            if at == index {
+                display.push(TreeDisplayRow::Naming { depth });
+            }
+        }
         if renaming == Some(row.path.as_path()) {
             display.push(TreeDisplayRow::Naming { depth: row.depth });
             continue;
         }
         display.push(TreeDisplayRow::Entry(index));
-        if row.is_dir && creating.is_some_and(|naming| naming.parent == row.path) {
-            display.push(TreeDisplayRow::Naming {
-                depth: row.depth + 1,
-            });
+    }
+    if let Some((at, depth)) = insert {
+        if at >= rows.len() {
+            display.push(TreeDisplayRow::Naming { depth });
         }
     }
     display
+}
+
+/// 新規の入力行を、作るフォルダの中のどこに差すか（rows の添字・その前に差す, 深さ）。
+/// フォルダは先・ファイルは後に並ぶので、新規フォルダは中身の先頭、**新規ファイルは中のファイルの
+/// 先頭**（フォルダの後ろ）に出す（2026-11-29 本人要望: 先頭に出ると、フォルダが多い時に入力前 → 入力中 →
+/// 確定後の視線の移動が大きい）。中にファイルが無ければ、中身（開いているフォルダの子孫も含む）の後ろ。
+/// 作るフォルダがツリーに無い（閉じた先祖の下）なら `None`。
+fn creating_row_position(
+    rows: &[TreeRow],
+    naming: NamingPlacement<'_>,
+    root: &Path,
+) -> Option<(usize, usize)> {
+    // 作るフォルダの中身が rows のどこからどこまでか（子孫は親より深い）。
+    let (start, child_depth) = if naming.parent == root {
+        (0, 0)
+    } else {
+        let parent = rows
+            .iter()
+            .position(|row| row.is_dir && row.path == naming.parent)?;
+        (parent + 1, rows[parent].depth + 1)
+    };
+    let end = rows[start..]
+        .iter()
+        .position(|row| row.depth < child_depth)
+        .map_or(rows.len(), |offset| start + offset);
+    let at = match naming.kind {
+        NamingKind::NewFile => naming_insert_index(
+            naming.kind,
+            rows[start..end]
+                .iter()
+                .filter(|row| row.depth == child_depth)
+                .map(|row| row.is_dir),
+        )
+        .and_then(|nth_child| {
+            rows[start..end]
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.depth == child_depth)
+                .nth(nth_child)
+                .map(|(offset, _)| start + offset)
+        })
+        .unwrap_or(end),
+        _ => start,
+    };
+    Some((at, child_depth))
+}
+
+/// フォルダの直下の並び（フォルダが先・ファイルが後。`true` = フォルダ）の中で、新規の入力を差す
+/// 位置（その項目の前に差す）。新規フォルダは先頭、新規ファイルは最初のファイルの前（ファイルが無ければ
+/// 末尾 = 並びの数）。カラム・アイコン表示もこれで同じ位置に出す。
+pub fn naming_insert_index(kind: NamingKind, is_dir: impl Iterator<Item = bool>) -> Option<usize> {
+    match kind {
+        NamingKind::NewFile => {
+            let mut count = 0;
+            for (index, is_dir) in is_dir.enumerate() {
+                if !is_dir {
+                    return Some(index);
+                }
+                count = index + 1;
+            }
+            Some(count)
+        }
+        NamingKind::NewDir => Some(0),
+        NamingKind::Rename => None,
+    }
 }
 
 /// 横スクロールの幅を測らせる行（D25）。仮想化すると見えている行しか描かないので、
@@ -504,6 +573,78 @@ mod tests {
                 TreeDisplayRow::Naming { depth: 1 },
                 TreeDisplayRow::Entry(2)
             ]
+        );
+    }
+
+    /// 新規ファイルの入力行は、作るフォルダの中の**ファイルの先頭**（フォルダの後ろ）に出る
+    /// （2026-11-29 本人要望）。開いているフォルダの中身も飛ばす。新規フォルダは中身の先頭のまま。
+    #[test]
+    fn a_new_file_row_goes_before_the_first_file_after_the_folders() {
+        let root = Path::new("/p");
+        let rows = vec![
+            row("/p/assets", 0, true),
+            row("/p/crates", 0, true),
+            row("/p/crates/a", 1, true),
+            row("/p/crates/a/lib.rs", 2, false),
+            row("/p/docs", 0, true),
+            row("/p/Cargo.toml", 0, false),
+            row("/p/README.md", 0, false),
+        ];
+        let at_root = |kind| NamingPlacement {
+            kind,
+            parent: root,
+            target: None,
+        };
+        // ルートに新規ファイル: docs（最後のフォルダ）の後・Cargo.toml の前。
+        let display = tree_display_rows(&rows, Some(at_root(NamingKind::NewFile)), root);
+        let naming = display
+            .iter()
+            .position(|row| matches!(row, TreeDisplayRow::Naming { .. }))
+            .expect("入力行がある");
+        assert_eq!(display[naming], TreeDisplayRow::Naming { depth: 0 });
+        assert_eq!(display[naming - 1], TreeDisplayRow::Entry(4), "フォルダの後ろ");
+        assert_eq!(display[naming + 1], TreeDisplayRow::Entry(5), "ファイルの先頭");
+        // ルートに新規フォルダ: 先頭のまま。
+        assert_eq!(
+            tree_display_rows(&rows, Some(at_root(NamingKind::NewDir)), root).first(),
+            Some(&TreeDisplayRow::Naming { depth: 0 })
+        );
+        // フォルダしか無いフォルダ（crates）に新規ファイル: 開いている a の中身（lib.rs）の後ろ。
+        let in_crates = NamingPlacement {
+            kind: NamingKind::NewFile,
+            parent: Path::new("/p/crates"),
+            target: None,
+        };
+        let display = tree_display_rows(&rows, Some(in_crates), root);
+        let naming = display
+            .iter()
+            .position(|row| matches!(row, TreeDisplayRow::Naming { .. }))
+            .expect("入力行がある");
+        assert_eq!(display[naming], TreeDisplayRow::Naming { depth: 1 });
+        assert_eq!(display[naming - 1], TreeDisplayRow::Entry(3), "a の中身の後ろ");
+        assert_eq!(display[naming + 1], TreeDisplayRow::Entry(4), "次の docs の前");
+        // ファイルしか無い空でないフォルダも、フォルダだけのフォルダも、空のフォルダも数え方は同じ。
+        let only_files = [false, false];
+        let only_dirs = [true, true];
+        assert_eq!(
+            naming_insert_index(NamingKind::NewFile, only_files.into_iter()),
+            Some(0)
+        );
+        assert_eq!(
+            naming_insert_index(NamingKind::NewFile, only_dirs.into_iter()),
+            Some(2)
+        );
+        assert_eq!(
+            naming_insert_index(NamingKind::NewFile, std::iter::empty()),
+            Some(0)
+        );
+        assert_eq!(
+            naming_insert_index(NamingKind::NewDir, only_files.into_iter()),
+            Some(0)
+        );
+        assert_eq!(
+            naming_insert_index(NamingKind::Rename, only_files.into_iter()),
+            None
         );
     }
 
