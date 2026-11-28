@@ -1275,6 +1275,7 @@ explorer:
   trash_failed: "ゴミ箱に入れられませんでした: %{error}"
   reveal_failed: "表示できませんでした: %{error}"
   open_default_failed: "既定のアプリで開けませんでした: %{error}"
+  file_operation_failed: "ファイル操作に失敗しました: %{error}"
   ctx_new_file: 新規ファイル
   ctx_new_dir: 新規フォルダ
   drop_exists: 同じ名前の項目が移動先にあります

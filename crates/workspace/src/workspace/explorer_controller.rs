@@ -57,6 +57,57 @@ impl Workspace {
         }
     }
 
+    /// アクティブ project の host でファイル操作を走らせ、終わったら `finish` を呼ぶ。手元はその場で
+    /// （従来どおり）、接続先は背景で回す（UI スレッドで SSH を往復しない）。背景で回している間に
+    /// 別の project へ移ったら、`finish` は呼ばずにその project のツリーだけ読み直す（取り消しの履歴や
+    /// 選択を、今見ている別の project へ混ぜない）。
+    fn run_file_operation<R: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&dyn host::Host) -> R + Send + 'static,
+        finish: impl FnOnce(&mut Self, R, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(worktree) = self.active_worktree() else {
+            return;
+        };
+        let host = worktree.host().clone();
+        if !host.is_remote() {
+            let result = work(host.as_ref());
+            finish(self, result, window, cx);
+            return;
+        }
+        let index = self.project_sessions.active;
+        cx.spawn_in(window, async move |workspace, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { work(host.as_ref()) })
+                .await;
+            let finished = workspace.update_in(cx, |workspace, window, cx| {
+                if workspace.project_sessions.active == index {
+                    finish(workspace, result, window, cx);
+                } else {
+                    workspace.refresh_explorer_for(index, cx);
+                }
+            });
+            if let Err(error) = finished {
+                eprintln!("ファイル操作の後始末ができない: {error:#}");
+            }
+        })
+        .detach();
+    }
+
+    /// ファイル操作の失敗を画面で知らせる（以前はコンソールだけで、押しても何も起きないように見えた）。
+    fn report_file_operation_failure(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
+        self.push_failure_toast(
+            SharedString::from(
+                i18n::t!("explorer.file_operation_failed", "error" => format!("{error:#}")),
+            ),
+            None,
+            cx,
+        );
+    }
+
     /// ⌘Z（エクスプローラにフォーカスがある時だけ・H30）: 直前のファイル操作を 1 手戻す。
     /// 戻せない時（ゴミ箱に無い・戻し先に同名がある 等）は理由をトーストで出す。
     pub(crate) fn undo_file_operation(
@@ -111,7 +162,24 @@ impl Workspace {
         {
             self.close_tab_at(index, window, cx);
         }
-        let result = project::file_operations::undo_file_operations_local(&step);
+        let operations = step.clone();
+        self.run_file_operation(
+            move |host| project::host_file_operations::undo_file_operations_on(host, &operations),
+            move |workspace, result, window, cx| workspace.finish_undo(step, result, window, cx),
+            window,
+            cx,
+        );
+    }
+
+    /// 取り消しの結果を反映する（戻った先を選び、結果をトーストで出す）。
+    fn finish_undo(
+        &mut self,
+        step: Vec<FileOperation>,
+        result: Result<(), project::file_operations::UndoError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.project_sessions.active;
         let message = match &result {
             Ok(()) => undo_done_message(&step),
             Err(error) => {
@@ -317,7 +385,7 @@ impl Workspace {
     }
 
     /// 右クリックメニューを閉じる（外側クリック・アクション実行後）。
-    // ── ツリーのファイル操作（M10。local のみ・remote は M13 の Host 拡張と一緒に） ──
+    // ── ツリーのファイル操作（M10。接続先も同じ操作・host_file_operations が手元と接続先を分ける） ──
 
     /// インライン命名を開始する（新規ファイル/フォルダ = base の中 or 横・リネーム = target の名前）。
     pub(crate) fn start_naming(
@@ -418,21 +486,45 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let destination = naming.parent.join(name);
-        let result = match naming.kind {
-            NamingKind::NewFile => project::create_file_local(&destination),
-            NamingKind::NewDir => project::create_dir_local(&destination),
-            NamingKind::Rename => match &naming.target {
-                Some(target) => {
-                    // 開いているタブはリネーム前に閉じる（旧パスへの保存＝ファイル復活を防ぐ・v1）。
-                    if let Some(index) = self.tabs.iter().position(|tab| &tab.path == target) {
-                        self.close_tab_at(index, window, cx);
+        let destination = self.join_in_active_host(&naming.parent, name);
+        if let (NamingKind::Rename, Some(target)) = (naming.kind, &naming.target) {
+            // 開いているタブはリネーム前に閉じる（旧パスへの保存＝ファイル復活を防ぐ・v1）。
+            if let Some(index) = self.tabs.iter().position(|tab| &tab.path == target) {
+                self.close_tab_at(index, window, cx);
+            }
+        }
+        let kind = naming.kind;
+        let target = naming.target.clone();
+        let work_destination = destination.clone();
+        self.run_file_operation(
+            move |host| {
+                use project::host_file_operations as operations;
+                match (kind, &target) {
+                    (NamingKind::NewFile, _) => operations::create_file_on(host, &work_destination),
+                    (NamingKind::NewDir, _) => operations::create_dir_on(host, &work_destination),
+                    (NamingKind::Rename, Some(target)) => {
+                        operations::rename_on(host, target, &work_destination)
                     }
-                    project::rename_local(target, &destination)
+                    (NamingKind::Rename, None) => Ok(()),
                 }
-                None => Ok(()),
             },
-        };
+            move |workspace, result, window, cx| {
+                workspace.finish_naming(naming, destination, result, window, cx)
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 命名で作った・名前を変えたものを反映する（取り消しの履歴・選択・新規ファイルを開く）。
+    fn finish_naming(
+        &mut self,
+        naming: ExplorerNaming,
+        destination: PathBuf,
+        result: anyhow::Result<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match result {
             Ok(()) => {
                 let operation = match (naming.kind, naming.target) {
@@ -458,9 +550,23 @@ impl Workspace {
                 self.refresh_active_explorer(cx);
                 self.refresh_git_status(cx);
             }
-            Err(error) => eprintln!("ファイル操作に失敗: {error:#}"),
+            Err(error) => self.report_file_operation_failure(&error, cx),
         }
         cx.notify();
+    }
+
+    /// アクティブ project の host の流儀で `parent` の下に `name` をつなぐ（接続先は Windows からでも
+    /// `/`。`PathBuf::join` の `\` が混ざると、ツリーの選択や開いたタブのパスと一致しない）。
+    fn join_in_active_host(&self, parent: &Path, name: &str) -> PathBuf {
+        let remote = self
+            .active_worktree()
+            .is_some_and(|worktree| worktree.host().is_remote());
+        if remote && cfg!(windows) {
+            let parent = parent.to_string_lossy().replace('\\', "/");
+            PathBuf::from(format!("{}/{name}", parent.trim_end_matches('/')))
+        } else {
+            parent.join(name)
+        }
     }
 
     /// インライン命名の中止（Esc・外側クリック）。
@@ -620,9 +726,23 @@ impl Workspace {
     }
 
     /// 複製（`name copy.ext`）→ ツリー更新。
-    pub(crate) fn duplicate_entry(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(crate) fn duplicate_entry(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.hide_context_menu(cx);
-        match project::duplicate_local(&path) {
+        self.run_file_operation(
+            move |host| project::host_file_operations::duplicate_on(host, &path),
+            |workspace, result, _window, cx| workspace.finish_duplicate(result, cx),
+            window,
+            cx,
+        );
+    }
+
+    fn finish_duplicate(&mut self, result: anyhow::Result<PathBuf>, cx: &mut Context<Self>) {
+        match result {
             Ok(copy) => {
                 self.record_file_operations(vec![FileOperation::Created { path: copy.clone() }]);
                 let active = self.project_sessions.active;
@@ -632,7 +752,7 @@ impl Workspace {
                 self.refresh_active_explorer(cx);
                 self.refresh_git_status(cx);
             }
-            Err(error) => eprintln!("複製に失敗: {error:#}"),
+            Err(error) => self.report_file_operation_failure(&error, cx),
         }
         cx.notify();
     }
@@ -648,7 +768,23 @@ impl Workspace {
         if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
             self.close_tab_at(index, window, cx);
         }
-        match project::move_to_trash_local(&path) {
+        let work_path = path.clone();
+        self.run_file_operation(
+            move |host| project::host_file_operations::move_to_trash_on(host, &work_path),
+            move |workspace, result, _window, cx| workspace.finish_trash(path, result, cx),
+            window,
+            cx,
+        );
+    }
+
+    /// ゴミ箱に入れた結果を反映する（取り消しの履歴・選択・ツリー）。
+    fn finish_trash(
+        &mut self,
+        path: PathBuf,
+        result: anyhow::Result<Option<PathBuf>>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
             Ok(trashed) => {
                 // ゴミ箱の中の場所を覚えておく（⌘Z で戻す。分からなければ戻せないと出す）。
                 self.record_file_operations(vec![FileOperation::Trashed {

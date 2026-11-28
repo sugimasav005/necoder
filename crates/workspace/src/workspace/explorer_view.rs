@@ -1148,7 +1148,8 @@ impl Workspace {
         // 複製・ゴミ箱・ダウンロードのような項目そのものへの操作は出さない（ツリーの余白 = ルートなので、
         // プロジェクトごと消す入口を余白に置かない）。
         if menu.background {
-            if is_local {
+            // 新規ファイル / 新規フォルダは接続先でも出す（接続先は背景で作る・host_file_operations）。
+            {
                 for (id, label, kind) in [
                     (
                         "ctx-new-file",
@@ -1169,6 +1170,8 @@ impl Workspace {
                         }),
                     ));
                 }
+            }
+            if is_local {
                 let reveal_path = path.clone();
                 menu_box = menu_box.child(
                     item("ctx-reveal", i18n::t!("explorer.ctx_reveal")).on_mouse_down(
@@ -1366,8 +1369,8 @@ impl Workspace {
                 ));
             }
         }
-        // ── ファイル操作（M10・local のみ） ──
-        if is_local {
+        // ── ファイル操作（M10・接続先も。接続先は背景で回す・ゴミ箱は接続先の freedesktop.org のゴミ箱） ──
+        {
             let base = path.clone();
             menu_box = menu_box.child(
                 item("ctx-new-file", i18n::t!("explorer.ctx_new_file")).on_mouse_down(
@@ -1399,7 +1402,9 @@ impl Workspace {
             menu_box = menu_box.child(
                 item("ctx-duplicate", i18n::t!("explorer.ctx_duplicate")).on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _window, cx| this.duplicate_entry(base.clone(), cx)),
+                    cx.listener(move |this, _, window, cx| {
+                        this.duplicate_entry(base.clone(), window, cx)
+                    }),
                 ),
             );
             let base = path.clone();

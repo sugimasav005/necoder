@@ -10,6 +10,8 @@
 
 pub mod review;
 pub mod file_operations;
+/// ファイル操作を手元と接続先のどちらでも（エクスプローラの右クリック・⌘Z）。
+pub mod host_file_operations;
 pub mod todos;
 pub mod transfer;
 /// Windows のごみ箱・エクスプローラー・既定のアプリ（macOS の trash / open の代わり）。
@@ -2745,7 +2747,7 @@ fn format_unix_date(unix: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-// ── ツリーのファイル操作（M10・local のみ。remote 版は M13 の Host 拡張と一緒に） ──
+// ── ツリーのファイル操作（M10・local。接続先も同じ操作は host_file_operations.rs） ──
 
 /// 空ファイルを作る（既存ならエラー＝上書きしない）。
 pub fn create_file_local(path: &Path) -> Result<()> {
@@ -2794,22 +2796,9 @@ pub fn copy_into_local(source: &Path, target_dir: &Path) -> Result<PathBuf> {
 /// 複製する。`name.ext` → `name copy.ext`（衝突したら `name copy 2.ext`…）。フォルダは再帰コピー。
 pub fn duplicate_local(path: &Path) -> Result<PathBuf> {
     let parent = path.parent().context("親フォルダが無い")?;
-    let stem = path.file_stem().and_then(OsStr::to_str).unwrap_or("copy");
-    let extension = path.extension().and_then(OsStr::to_str);
-    let mut candidate = None;
-    for index in 0..100 {
-        let name = match (index, extension) {
-            (0, Some(ext)) => format!("{stem} copy.{ext}"),
-            (0, None) => format!("{stem} copy"),
-            (n, Some(ext)) => format!("{stem} copy {}.{ext}", n + 1),
-            (n, None) => format!("{stem} copy {}", n + 1),
-        };
-        let target = parent.join(name);
-        if !target.exists() {
-            candidate = Some(target);
-            break;
-        }
-    }
+    let candidate = duplicate_names(path)
+        .map(|name| parent.join(name))
+        .find(|target| !target.exists());
     let target = candidate.context("複製先の名前を決められない（copy が多すぎる）")?;
     if path.is_dir() {
         copy_dir_recursive(path, &target)?;
@@ -2817,6 +2806,18 @@ pub fn duplicate_local(path: &Path) -> Result<PathBuf> {
         std::fs::copy(path, &target).with_context(|| format!("複製に失敗: {}", path.display()))?;
     }
     Ok(target)
+}
+
+/// 複製の名前の候補を順に（`name copy.ext`・`name copy 2.ext`… 100 件まで）。手元と接続先で共有する。
+pub(crate) fn duplicate_names(path: &Path) -> impl Iterator<Item = String> + '_ {
+    let stem = path.file_stem().and_then(OsStr::to_str).unwrap_or("copy");
+    let extension = path.extension().and_then(OsStr::to_str);
+    (0..100).map(move |index| match (index, extension) {
+        (0, Some(ext)) => format!("{stem} copy.{ext}"),
+        (0, None) => format!("{stem} copy"),
+        (n, Some(ext)) => format!("{stem} copy {}.{ext}", n + 1),
+        (n, None) => format!("{stem} copy {}", n + 1),
+    })
 }
 
 fn copy_dir_recursive(from: &Path, to: &Path) -> Result<()> {

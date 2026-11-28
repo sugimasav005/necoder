@@ -1182,7 +1182,7 @@ impl Workspace {
                     picker.update(cx, |picker, cx| picker.confirm_selected(cx));
                 }
             }
-            "duplicate" => self.duplicate_entry(target, cx),
+            "duplicate" => self.duplicate_entry(target, window, cx),
             "trash" => self.trash_entry(target, window, cx),
             "undo" => {
                 self.focus_explorer(window, cx);

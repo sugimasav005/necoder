@@ -1274,6 +1274,7 @@ explorer:
   trash_failed: "Couldn't move to the Trash: %{error}"
   reveal_failed: "Couldn't show it: %{error}"
   open_default_failed: "Couldn't open with the default app: %{error}"
+  file_operation_failed: "The file operation failed: %{error}"
   ctx_new_file: New file
   ctx_new_dir: New folder
   drop_exists: An item with the same name already exists at the destination
