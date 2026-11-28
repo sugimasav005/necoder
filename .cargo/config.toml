@@ -1,0 +1,8 @@
+# for-me（自分用ビルド）専用。fork 元の main には入れない。
+#
+# remote-server の版に付ける名札（crates/host/build.rs・docs/REMOTE-CHANNEL.md §3）。
+# サーバ側（crates/host の daemon）を直したら数字を 1 つ上げる（me.1 → me.2）。
+# 版が変わると、次の接続で新しいサーバが送られ、古い daemon とは別に起動する
+# （接続先で古いサーバを止めて消す作業が要らない）。本体と remote-server の両方に同じ値が入る。
+[env]
+NECODER_BUILD_TAG = "me.1"
