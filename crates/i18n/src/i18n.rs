@@ -33,8 +33,30 @@ static LOCALES: LazyLock<HashMap<&'static str, HashMap<String, String>>> = LazyL
 static CURRENT_LOCALE: LazyLock<RwLock<String>> =
     LazyLock::new(|| RwLock::new(FALLBACK_LOCALE.to_string()));
 
+/// Windows で先に探す、キーの後ろに付ける印（`explorer.ctx_reveal` → `explorer.ctx_reveal_windows`）。
+pub const WINDOWS_KEY_SUFFIX: &str = "_windows";
+
 /// キーを現在ロケールで翻訳する。無ければ en、それも無ければキー自身を返す（画面が空にならない）。
+///
+/// Windows では先に `<キー>_windows` を探す（「Finder で表示」→「エクスプローラーで表示」のように、
+/// OS で呼び名が違う文言を呼び出し側の分岐なしで出し分ける）。無ければ元のキー（mac / Linux と同じ文）。
 pub fn translate(key: &str) -> String {
+    if cfg!(windows) {
+        if let Some(text) = translate_for_platform(key, WINDOWS_KEY_SUFFIX) {
+            return text;
+        }
+    }
+    translate_common(key)
+}
+
+/// `<キー><suffix>` があれば、その訳（現在ロケール → en の順）。
+fn translate_for_platform(key: &str, suffix: &str) -> Option<String> {
+    let platform_key = format!("{key}{suffix}");
+    let locale = current_locale();
+    lookup(&locale, &platform_key).or_else(|| lookup(FALLBACK_LOCALE, &platform_key))
+}
+
+fn translate_common(key: &str) -> String {
     let locale = current_locale();
     lookup(&locale, key)
         .or_else(|| lookup(FALLBACK_LOCALE, key))
@@ -200,6 +222,27 @@ mod tests {
     fn both_locales_parse() {
         assert!(parse_locale(include_str!("../../../locales/ja.yml")).is_ok());
         assert!(parse_locale(include_str!("../../../locales/en.yml")).is_ok());
+    }
+
+    /// Windows 向けの文（`<キー>_windows`）は、その OS でだけ元の文に代わる。無いキーは元のまま。
+    #[test]
+    fn windows_wording_replaces_the_common_one_only_on_windows() {
+        for locale in ["ja", "en"] {
+            let common = translate_in(locale, "explorer.ctx_reveal").expect("共通の文");
+            let windows =
+                translate_in(locale, "explorer.ctx_reveal_windows").expect("Windows の文");
+            assert_ne!(common, windows);
+            set_locale(locale);
+            let shown = translate("explorer.ctx_reveal");
+            let expected = if cfg!(windows) { &windows } else { &common };
+            assert_eq!(&shown, expected, "{locale}");
+            // Windows 版の無いキーは、どの OS でも元の文。
+            assert_eq!(
+                translate("explorer.ctx_new_file"),
+                translate_common("explorer.ctx_new_file")
+            );
+        }
+        set_locale(FALLBACK_LOCALE);
     }
 
     #[test]

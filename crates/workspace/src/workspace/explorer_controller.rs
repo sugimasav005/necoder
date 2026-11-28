@@ -664,7 +664,13 @@ impl Workspace {
                 self.refresh_active_explorer(cx);
                 self.refresh_git_status(cx);
             }
-            Err(error) => eprintln!("ゴミ箱に入れられない: {error:#}"),
+            // 以前はコンソールに書くだけで、押しても何も起きないように見えた（Windows に実装が
+            // 無かった時・2026-11-28）。失敗は必ず画面で知らせる。
+            Err(error) => self.push_failure_toast(
+                SharedString::from(i18n::t!("explorer.trash_failed", "error" => format!("{error:#}"))),
+                None,
+                cx,
+            ),
         }
         cx.notify();
     }
@@ -1442,17 +1448,28 @@ impl Workspace {
     }
 
     /// Finder で表示（親フォルダを開いて選択・ローカルのみ）。
+    /// 失敗は画面で知らせる（以前はコンソールだけで、Windows では押しても何も起きなかった）。
     pub(crate) fn reveal_in_finder(&mut self, path: &Path, cx: &mut Context<Self>) {
         if let Err(error) = project::reveal_in_finder_local(path) {
-            eprintln!("Finder 表示に失敗: {error:#}");
+            self.push_failure_toast(
+                SharedString::from(i18n::t!("explorer.reveal_failed", "error" => format!("{error:#}"))),
+                None,
+                cx,
+            );
         }
         self.hide_context_menu(cx);
     }
 
-    /// OS の既定アプリで開く（ファイル=関連付けアプリ / フォルダ=Finder・ローカルのみ）。
+    /// OS の既定アプリで開く（ファイル=関連付けアプリ / フォルダ=Finder・エクスプローラー・ローカルのみ）。
     pub(crate) fn open_with_default_app(&mut self, path: &Path, cx: &mut Context<Self>) {
         if let Err(error) = project::open_with_default_app_local(path) {
-            eprintln!("既定アプリで開けない: {error:#}");
+            self.push_failure_toast(
+                SharedString::from(
+                    i18n::t!("explorer.open_default_failed", "error" => format!("{error:#}")),
+                ),
+                None,
+                cx,
+            );
         }
         self.hide_context_menu(cx);
     }
