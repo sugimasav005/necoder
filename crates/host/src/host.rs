@@ -36,7 +36,9 @@ pub use stream::{HostPty, ProcessExit, PtyExitWatch, PtySize};
 
 /// v4: ストリーム（プロセス・PTY・TCP）を同じ接続に載せた（docs/REMOTE-CHANNEL.md §2）。
 pub const PROTOCOL_VERSION: u16 = 4;
-pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// remote-server の版。パッケージの版に、ビルド時の `NECODER_BUILD_TAG` を `-<tag>` で付けたもの
+/// （無ければパッケージの版そのもの・`build.rs`）。接続先のサーバの照合・置き場・ソケット名に使う。
+pub const SERVER_VERSION: &str = env!("NECODER_SERVER_VERSION");
 
 const FRAME_MAGIC: [u8; 4] = *b"SHRS";
 const FRAME_HEADER_LEN: usize = 28;
@@ -6136,6 +6138,25 @@ mod tests {
     }
 
     static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
+
+    /// 版はパッケージの版で始まり（タグは `-` の後ろ）、接続先のパス・ソケット名・bootstrap の
+    /// `/bin/sh -c '…'` にそのまま入れて安全な文字だけでできている。
+    #[test]
+    fn server_version_is_the_package_version_with_a_safe_tag() {
+        let package = env!("CARGO_PKG_VERSION");
+        assert!(SERVER_VERSION.starts_with(package), "{SERVER_VERSION}");
+        let tag = &SERVER_VERSION[package.len()..];
+        assert!(
+            tag.is_empty() || tag.starts_with('-'),
+            "タグは - で区切る: {SERVER_VERSION}"
+        );
+        assert!(
+            SERVER_VERSION.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+            }),
+            "{SERVER_VERSION}"
+        );
+    }
 
     /// O37（G01）: 接続先の登録は config の末尾に足すだけ。同じ名前・書けない値は断り、元の行は触らない。
     #[test]
