@@ -383,6 +383,11 @@ impl Workspace {
         cx.observe(&input, |_workspace, _input, cx| cx.notify()).detach();
         let focus = input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        // ほかの行を押した・エディタへ移ったなど、入力欄からフォーカスが外れたら Enter と同じく確定する
+        // （2026-11-29 本人要望・Finder / VS Code と同じ）。空のままなら作らずに閉じる（`confirm_naming`）。
+        self.chrome.explorer_naming_blur = Some(cx.on_blur(&focus, window, |workspace, window, cx| {
+            workspace.confirm_naming(window, cx)
+        }));
         self.chrome.explorer_naming_input = Some(input);
         self.explorer.update(cx, |explorer, cx| {
             explorer.set_naming(
@@ -429,6 +434,8 @@ impl Workspace {
     pub(crate) fn confirm_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.naming_text(cx);
         self.chrome.explorer_naming_input = None;
+        // 確定の後でフォーカスが動いても、もう一度確定しない（ここで購読ごと外す）。
+        self.chrome.explorer_naming_blur = None;
         let Some(naming) = self
             .explorer
             .update(cx, |explorer, cx| explorer.take_naming(cx))
@@ -444,6 +451,12 @@ impl Workspace {
             return;
         }
         let destination = naming.parent.join(name);
+        // 名前を変えずに確定した（Enter・ほかを押して外れた）＝何もしない。そのまま渡すと「移す先が既に
+        // ある」で失敗の知らせが出る。
+        if naming.kind == NamingKind::Rename && naming.target.as_ref() == Some(&destination) {
+            cx.notify();
+            return;
+        }
         let result = match naming.kind {
             NamingKind::NewFile => project::create_file_local(&destination),
             NamingKind::NewDir => project::create_dir_local(&destination),
@@ -490,6 +503,8 @@ impl Workspace {
 
     /// インライン命名の中止（Esc・外側クリック）。
     pub(crate) fn cancel_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 先に「外れたら確定」を外す（下でフォーカスをエディタへ戻すと、取り消しが確定になってしまう）。
+        self.chrome.explorer_naming_blur = None;
         self.chrome.explorer_naming_input = None;
         let naming = self
             .explorer
@@ -2350,6 +2365,73 @@ mod tests {
         });
         assert_eq!(state, (true, true), "Esc で命名が閉じる");
         assert!(canonical_root.join("my-report.md").is_file(), "取り消しでは変えない");
+
+        let _removed = std::fs::remove_dir_all(&root);
+    }
+
+    /// 名前の入力中にほかを押して入力欄からフォーカスが外れたら、Enter と同じく確定する
+    /// （2026-11-29 本人要望）。Esc の取り消しは、その後でフォーカスが動いても確定しない。名前を
+    /// 変えずに外れた名前の変更は、失敗の知らせを出さずに閉じる。
+    #[gpui::test]
+    fn leaving_the_name_field_commits_like_enter(cx: &mut gpui::TestAppContext) {
+        let (root, canonical_root, workspace, cx) = open_empty_project("necoder_naming_blur", cx);
+        // フォーカスの出入りは、窓が前にある時だけ届く（本物の窓で押す時は必ず前にある）。
+        cx.update(|window, _cx| window.activate_window());
+        let notes = canonical_root.join("notes.txt");
+        std::fs::write(&notes, "x").expect("ファイル");
+        // 新規はフォルダ（プロジェクトのルート）の中に作る＝ is_dir を立てて渡す。
+        let start = |kind: NamingKind, base: PathBuf, cx: &mut gpui::VisualTestContext| {
+            let is_dir = base.is_dir();
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.refresh_active_explorer(cx);
+                workspace.start_naming(kind, base, is_dir, window, cx);
+            });
+            draw_explorer(cx);
+        };
+        // フォーカスをエクスプローラ（ほかの行を押した時に付く所）へ移す。
+        let leave = |cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let handle = workspace.chrome.explorer_focus.clone();
+                window.focus(&handle, cx);
+            });
+            draw_explorer(cx);
+        };
+        let naming_open = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| workspace.explorer_naming(cx).is_some())
+        };
+
+        // 名前の変更: 拡張子の前を打ち替えて、外へ → 確定。
+        start(NamingKind::Rename, notes.clone(), cx);
+        cx.simulate_input("memo");
+        leave(cx);
+        let memo = canonical_root.join("memo.txt");
+        assert!(memo.is_file() && !notes.exists(), "外れたら Enter と同じく確定する");
+        assert!(!naming_open(cx), "確定したら入力欄は閉じる");
+
+        // 新規ファイル: 打って外へ → 作られる。
+        start(NamingKind::NewFile, canonical_root.clone(), cx);
+        cx.simulate_input("todo.md");
+        leave(cx);
+        assert!(canonical_root.join("todo.md").is_file(), "新規も外れたら作る");
+
+        // Esc で取り消した後にフォーカスが動いても作らない。
+        start(NamingKind::NewFile, canonical_root.clone(), cx);
+        cx.simulate_input("canceled.md");
+        cx.simulate_keystrokes("escape");
+        draw_explorer(cx);
+        leave(cx);
+        assert!(!canonical_root.join("canceled.md").exists(), "取り消しは確定にならない");
+
+        // 名前を変えずに外れた: 何も起きず、失敗の知らせも出ない。
+        let toasts_before =
+            workspace.read_with(cx, |workspace, _cx| workspace.notifications.toasts.len());
+        start(NamingKind::Rename, memo.clone(), cx);
+        leave(cx);
+        let toasts_after =
+            workspace.read_with(cx, |workspace, _cx| workspace.notifications.toasts.len());
+        assert!(memo.is_file(), "名前はそのまま");
+        assert_eq!(toasts_after, toasts_before, "変えていないのに失敗の知らせを出さない");
+        assert!(!naming_open(cx));
 
         let _removed = std::fs::remove_dir_all(&root);
     }
