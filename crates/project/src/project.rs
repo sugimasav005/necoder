@@ -2953,7 +2953,7 @@ fn reveal_in_finder_macos(path: &Path) -> Result<()> {
 }
 
 /// OS の既定アプリで開く（ファイル=関連付けアプリ / フォルダ=Finder・エクスプローラー）。macOS の `open`・
-/// Windows は `ShellExecuteW` の "open"。
+/// Windows は `explorer.exe "<path>"`（`windows_shell.rs`）。
 pub fn open_with_default_app_local(path: &Path) -> Result<()> {
     #[cfg(windows)]
     let opened = windows_shell::open_with_default_app(path);

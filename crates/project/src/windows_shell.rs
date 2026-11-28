@@ -4,16 +4,21 @@
 //! （WINDOWS-PORT.md「意図の名前で関数を切って中で分岐する」）。呼び出し側は
 //! [`crate::move_to_trash_local`] / [`crate::reveal_in_finder_local`] /
 //! [`crate::open_with_default_app_local`] のまま。
+//!
+//! **UI スレッドでシェルの API を直接呼ばない**: `ShellExecuteW` や `SHFileOperationW` は処理の途中で
+//! そのスレッドのメッセージを回す。GPUI のマウスの処理の中（＝ GPUI の状態を借りている最中）から
+//! 呼ぶと、necoder の窓の処理が再入して `RefCell already borrowed` で落ちる（ファイルツリーの
+//! ダブルクリック = 既定のアプリで開く・2026-11-28）。開く・表示は別プロセス（`explorer.exe`）に頼み、
+//! ゴミ箱は専用のスレッドで回してその終わりを待つ。
 
 use anyhow::{ensure, Context as _, Result};
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::UI::Shell::{
-    SHFileOperationW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
     FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 /// シェルへ渡す形のパス（絶対パス・区切りは `\`）。`\\?\` は付けない（シェルの API が受け付けない）。
 fn shell_path(path: &Path) -> Result<PathBuf> {
@@ -38,6 +43,31 @@ pub(crate) fn move_to_recycle_bin(path: &Path) -> Result<()> {
     let target = shell_path(path)?;
     // pFrom は「0 区切りの一覧・最後は 0 が 2 つ」。1 件なので終端の 0 を 2 つ足す。
     let from = wide(&target, 2);
+    // 専用のスレッドで回す（SHFileOperationW は確認の窓などでメッセージを回す＝UI スレッドで呼ぶと
+    // necoder の窓の処理が再入する）。呼んだ側はこのスレッドの終わりを待つだけで、メッセージは回さない。
+    let (code, aborted) = std::thread::Builder::new()
+        .name("necoder-recycle-bin".to_string())
+        .spawn(move || delete_to_recycle_bin(&from))
+        .context("ごみ箱へ入れるスレッドを起こせない")?
+        .join()
+        .map_err(|_panic| anyhow::anyhow!("ごみ箱へ入れるスレッドが落ちた: {}", path.display()))?;
+    ensure!(
+        code == 0,
+        "ごみ箱へ入れられない（SHFileOperation のコード {code:#x}）: {}",
+        path.display()
+    );
+    ensure!(!aborted, "ごみ箱へ入れるのを取りやめた: {}", path.display());
+    ensure!(
+        path.symlink_metadata().is_err(),
+        "ごみ箱へ入れた後も残っている: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// `SHFileOperationW` の FO_DELETE（ごみ箱へ）。戻り値は（コード, 取りやめたか）。
+/// `from` は二重の 0 で終わる UTF-16。[`move_to_recycle_bin`] の専用スレッドの中で呼ぶ。
+fn delete_to_recycle_bin(from: &[u16]) -> (i32, bool) {
     let flags =
         FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING;
     let mut operation = SHFILEOPSTRUCTW {
@@ -53,22 +83,7 @@ pub(crate) fn move_to_recycle_bin(path: &Path) -> Result<()> {
     };
     // SAFETY: `operation` と `from`（二重の 0 で終わる UTF-16）はこの呼び出しの間ずっと生きている。
     let code = unsafe { SHFileOperationW(&mut operation) };
-    ensure!(
-        code == 0,
-        "ごみ箱へ入れられない（SHFileOperation のコード {code:#x}）: {}",
-        path.display()
-    );
-    ensure!(
-        operation.fAnyOperationsAborted == 0,
-        "ごみ箱へ入れるのを取りやめた: {}",
-        path.display()
-    );
-    ensure!(
-        path.symlink_metadata().is_err(),
-        "ごみ箱へ入れた後も残っている: {}",
-        path.display()
-    );
-    Ok(())
+    (code, operation.fAnyOperationsAborted != 0)
 }
 
 /// エクスプローラーで親フォルダを開き、`path` を選んだ状態にする（`explorer.exe /select,"…"`）。
@@ -85,30 +100,17 @@ pub(crate) fn reveal_in_explorer(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 既定のアプリで開く（ファイル = 関連付けのアプリ・フォルダ = エクスプローラー）。`ShellExecuteW` の "open"。
+/// 既定のアプリで開く（ファイル = 関連付けのアプリ・フォルダ = エクスプローラー）。`explorer.exe "<path>"`
+/// に頼む（エクスプローラーでダブルクリックしたのと同じ。関連付けが無ければ Windows が「このファイルを開く
+/// 方法」を訊く）。`ShellExecuteW` は UI スレッドでメッセージを回して necoder を落としたので使わない
+/// （モジュールの説明）。explorer.exe の終了コードは成功でも 1 なので、起動できたかだけを見る。
 pub(crate) fn open_with_default_app(path: &Path) -> Result<()> {
     ensure!(path.exists(), "存在しない: {}", path.display());
     let target = shell_path(path)?;
-    let file = wide(&target, 1);
-    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: `verb` と `file` は 0 終端の UTF-16 で、呼び出しの間ずっと生きている。ほかは null。
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    // 32 以下はエラーコード（関連付けが無い = 31 など）。
-    let code = result as isize;
-    ensure!(
-        code > 32,
-        "既定のアプリで開けない（ShellExecute のコード {code}）: {}",
-        path.display()
-    );
+    child_process::command("explorer.exe")
+        .raw_arg(format!("\"{}\"", target.display()))
+        .spawn()
+        .context("explorer.exe の起動に失敗")?;
     Ok(())
 }
 
