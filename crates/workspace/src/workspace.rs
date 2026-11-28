@@ -1625,6 +1625,9 @@ struct ChromeState {
     /// IME・キャレット移動・選択・貼り付けの効く `EditorView::plain`（以前は手書きのキー処理で、
     /// 末尾に足す・消すしかできなかった・2026-11-28）。中身の正はこちらで、`Naming::value` は初期値。
     explorer_naming_input: Option<Entity<EditorView>>,
+    /// 命名の入力欄からフォーカスが外れたら確定する購読（ほかの行を押した・エディタへ移った）。
+    /// Esc の取り消しでは、フォーカスを戻す前にこれを外す（取り消しが確定にならないように）。
+    explorer_naming_blur: Option<gpui::Subscription>,
     /// エクスプローラのフォーカス（`explorer_view.rs` の root div が `track_focus` で載せる）。
     /// ここにある間だけ ⌘Z がファイル操作の取り消しになる（keymap の `Explorer` コンテキスト・H30）。
     /// エディタにフォーカスがある時の ⌘Z は従来どおりエディタの undo。

@@ -957,6 +957,7 @@ impl Workspace {
                 resizing_explorer: false,
                 explorer_scroll: gpui::UniformListScrollHandle::new(),
                 explorer_naming_input: None,
+                explorer_naming_blur: None,
                 explorer_focus: cx.focus_handle(),
                 explorer_clicked_file: None,
                 should_move_window: false,
