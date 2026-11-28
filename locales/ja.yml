@@ -1271,6 +1271,7 @@ explorer:
   ctx_open_default: 既定のアプリで開く
   ctx_open_web_tab: Web タブで開く（Design モード）
   ctx_reveal: Finder で表示
+  file_operation_failed: "ファイル操作に失敗しました: %{error}"
   ctx_new_file: 新規ファイル
   ctx_new_dir: 新規フォルダ
   drop_exists: 同じ名前の項目が移動先にあります

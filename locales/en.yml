@@ -1270,6 +1270,7 @@ explorer:
   ctx_open_default: Open with default app
   ctx_open_web_tab: Open in Web tab (Design mode)
   ctx_reveal: Reveal in Finder
+  file_operation_failed: "The file operation failed: %{error}"
   ctx_new_file: New file
   ctx_new_dir: New folder
   drop_exists: An item with the same name already exists at the destination
