@@ -1621,6 +1621,10 @@ struct ChromeState {
     /// エクスプローラのツリー（仮想化した `uniform_list`）のスクロール。命名の入力行を
     /// 見える位置へ寄せるのに使う（見えない行は描かれない＝入力が見えなくなるため）。
     explorer_scroll: gpui::UniformListScrollHandle,
+    /// エクスプローラの命名（新規ファイル / 新規フォルダ / 名前を変更…）の入力欄。命名の間だけ在る。
+    /// IME・キャレット移動・選択・貼り付けの効く `EditorView::plain`（以前は手書きのキー処理で、
+    /// 末尾に足す・消すしかできなかった・2026-11-28）。中身の正はこちらで、`Naming::value` は初期値。
+    explorer_naming_input: Option<Entity<EditorView>>,
     /// エクスプローラのフォーカス（`explorer_view.rs` の root div が `track_focus` で載せる）。
     /// ここにある間だけ ⌘Z がファイル操作の取り消しになる（keymap の `Explorer` コンテキスト・H30）。
     /// エディタにフォーカスがある時の ⌘Z は従来どおりエディタの undo。
@@ -4906,9 +4910,7 @@ mod tests {
                        cx: &mut gpui::VisualTestContext| {
             workspace.update_in(cx, |workspace, window, cx| {
                 workspace.start_naming(kind, base, is_dir, window, cx);
-                workspace.explorer.update(cx, |explorer, cx| {
-                    explorer.update_naming(|naming| naming.value = name.to_string(), cx)
-                });
+                workspace.set_naming_text(name, cx);
                 workspace.confirm_naming(window, cx);
             });
         };

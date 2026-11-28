@@ -361,8 +361,27 @@ impl Workspace {
             }
         }
         self.refresh_active_explorer(cx);
-        let focus = cx.focus_handle();
+        // 入力欄は IME・キャレット移動・選択の効く 1 行のエディタ（Enter = 確定・Esc は入力欄の外枠で
+        // 取り消す）。名前の変更は拡張子を除いた部分を選んで始める（Finder / VS Code と同じ・フォルダは全体）。
+        let accent = self.accent();
+        let selection = rename_selection(&initial, is_dir || kind == NamingKind::NewDir);
+        let input = cx.new(|cx| {
+            let mut view = EditorView::plain(self.theme.clone(), accent, true, cx);
+            // ツリーの行（23px）に収まる大きさ（行高は文字の大きさに比例する）。
+            view.set_typography(NAMING_FONT_SIZE, 4, cx);
+            view.set_plain_text(&initial, cx);
+            view.select_byte_range(selection, cx);
+            view
+        });
+        cx.subscribe_in(&input, window, |workspace, _input, event, window, cx| {
+            if let ComposerEvent::Submit = event {
+                workspace.confirm_naming(window, cx);
+            }
+        })
+        .detach();
+        let focus = input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        self.chrome.explorer_naming_input = Some(input);
         self.explorer.update(cx, |explorer, cx| {
             explorer.set_naming(
                 ExplorerNaming {
@@ -406,13 +425,17 @@ impl Workspace {
 
     /// インライン命名の確定（Enter）。作成/リネームを実行してツリーを更新する。
     pub(crate) fn confirm_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.naming_text(cx);
+        self.chrome.explorer_naming_input = None;
         let Some(naming) = self
             .explorer
             .update(cx, |explorer, cx| explorer.take_naming(cx))
         else {
             return;
         };
-        let name = naming.value.trim();
+        // 1 行目だけ（入力欄は ⇧⏎ や複数行の貼り付けで改行を持てる。名前に改行は入れない）。
+        let typed = typed.unwrap_or(naming.value.clone());
+        let name = typed.lines().next().unwrap_or("").trim();
         if name.is_empty() || name.contains('/') {
             eprintln!("名前が不正: {name:?}");
             cx.notify();
@@ -465,6 +488,7 @@ impl Workspace {
 
     /// インライン命名の中止（Esc・外側クリック）。
     pub(crate) fn cancel_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chrome.explorer_naming_input = None;
         let naming = self
             .explorer
             .update(cx, |explorer, cx| explorer.take_naming(cx));
@@ -480,48 +504,35 @@ impl Workspace {
         }
     }
 
-    /// 命名入力のキー処理（検索パネルと同じ手書き流儀）。
+    /// 命名の入力欄に今入っている文字（入力欄が無ければ `None`）。
+    pub(crate) fn naming_text(&self, cx: &App) -> Option<String> {
+        self.chrome
+            .explorer_naming_input
+            .as_ref()
+            .map(|input| input.read(cx).plain_text())
+    }
+
+    /// 命名の入力欄の中身を置き換える（キャレットは末尾）。開発用のフックと試験が、打った代わりに使う。
+    pub(crate) fn set_naming_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(input) = self.chrome.explorer_naming_input.clone() {
+            input.update(cx, |input, cx| input.set_plain_text(text, cx));
+        }
+        let value = text.to_string();
+        self.explorer
+            .update(cx, |explorer, cx| explorer.update_naming(|naming| naming.value = value, cx));
+    }
+
+    /// 命名の入力欄の外枠で受けるキー。Esc = 取り消し（Enter は入力欄の `Submit` で確定）。
+    /// 外のエクスプローラの Esc（作業面へ戻る）へは渡さない。
     pub(crate) fn on_naming_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match event.keystroke.key.as_str() {
-            "escape" => self.cancel_naming(window, cx),
-            "enter" => self.confirm_naming(window, cx),
-            "backspace" => {
-                self.explorer.update(cx, |explorer, cx| {
-                    explorer.update_naming(
-                        |naming| {
-                            naming.value.pop();
-                        },
-                        cx,
-                    )
-                });
-            }
-            "v" if event.keystroke.modifiers.platform => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.explorer.update(cx, |explorer, cx| {
-                        explorer.update_naming(|naming| naming.value.push_str(text.trim()), cx)
-                    });
-                }
-            }
-            _ => {
-                let modifiers = event.keystroke.modifiers;
-                if modifiers.platform || modifiers.control || modifiers.function {
-                    return;
-                }
-                let Some(text) = &event.keystroke.key_char else {
-                    return;
-                };
-                if text.is_empty() || text.chars().any(char::is_control) {
-                    return;
-                }
-                self.explorer.update(cx, |explorer, cx| {
-                    explorer.update_naming(|naming| naming.value.push_str(text), cx)
-                });
-            }
+        if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+            self.cancel_naming(window, cx);
+            cx.stop_propagation();
         }
     }
 
@@ -1961,6 +1972,21 @@ enum ExplorerFileClick {
 
 /// 押した回数から開き方を決める。1 回目 = プレビュー・ダブルクリック = 既定のアプリ（この Mac の
 /// ファイルだけ）。SSH 先のファイルのダブルクリックと 3 回目以降は普通のタブ（連打でアプリを重ねない）。
+/// 命名の入力欄の文字の大きさ（行高はこれに比例して約 20px・入力欄の枠ごとツリーの行に収まる）。
+pub(crate) const NAMING_FONT_SIZE: f32 = 11.5;
+
+/// 命名を始める時に選んでおく範囲（byte）。ファイルは拡張子の前まで（`report.final.md` → `report.final`・
+/// `.env` のような点で始まる名前は全体）、フォルダは全体。新規（空）は何も選ばない。
+fn rename_selection(name: &str, is_dir: bool) -> std::ops::Range<usize> {
+    if is_dir {
+        return 0..name.len();
+    }
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => 0..dot,
+        _ => 0..name.len(),
+    }
+}
+
 fn explorer_file_click(click_count: usize, is_local: bool) -> ExplorerFileClick {
     match click_count {
         0 | 1 => ExplorerFileClick::Preview,
@@ -2259,6 +2285,8 @@ mod tests {
                 .is_some_and(|naming| naming.focus.is_focused(window))
         });
         assert!(rename_focused, "名前の変更の入力欄にフォーカスが無い");
+        // フォルダは名前全体を選んで始まる。End でキャレットを末尾へ動かしてから足す。
+        cx.simulate_keystrokes("end");
         cx.simulate_input("2");
         cx.simulate_keystrokes("enter");
         draw_explorer(cx);
@@ -2268,6 +2296,71 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 名前の入力欄はキャレットを動かせる（2026-11-28 本人指摘: 以前は末尾に足す・消すしかできず、
+    /// 複製した `name copy.ext` を直すのに全部消して打ち直していた）。ファイルの名前の変更は拡張子の
+    /// 前までを選んで始まり、打てばそこだけが置き換わる。矢印キーで選択を解いて途中にも打てる。
+    #[gpui::test]
+    fn renaming_starts_with_the_stem_selected_and_the_caret_moves(cx: &mut gpui::TestAppContext) {
+        let (root, canonical_root, workspace, cx) =
+            open_empty_project("necoder_rename_caret", cx);
+        let copy = canonical_root.join("report copy.md");
+        std::fs::write(&copy, "# report
+").expect("複製したファイル");
+        let rename = |path: PathBuf, cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.refresh_active_explorer(cx);
+                workspace.start_naming(NamingKind::Rename, path, false, window, cx);
+            });
+            draw_explorer(cx);
+        };
+
+        // 拡張子の前（`report copy`）が選ばれている → 打つとそこだけ置き換わる。
+        rename(copy.clone(), cx);
+        cx.simulate_input("report");
+        cx.simulate_keystrokes("enter");
+        draw_explorer(cx);
+        let renamed = canonical_root.join("report.md");
+        assert!(renamed.is_file() && !copy.exists(), "拡張子は残って名前だけ変わる");
+
+        // ← で選択を解いて先頭へ → 途中（先頭）に打てる。
+        rename(renamed.clone(), cx);
+        cx.simulate_keystrokes("left");
+        cx.simulate_input("my-");
+        cx.simulate_keystrokes("enter");
+        draw_explorer(cx);
+        assert!(
+            canonical_root.join("my-report.md").is_file() && !renamed.exists(),
+            "キャレットを動かした位置に打てる"
+        );
+
+        // Esc は取り消し（名前は変わらず、入力欄も消える）。
+        rename(canonical_root.join("my-report.md"), cx);
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("escape");
+        draw_explorer(cx);
+        let state = workspace.read_with(cx, |workspace, cx| {
+            (
+                workspace.explorer_naming(cx).is_none(),
+                workspace.chrome.explorer_naming_input.is_none(),
+            )
+        });
+        assert_eq!(state, (true, true), "Esc で命名が閉じる");
+        assert!(canonical_root.join("my-report.md").is_file(), "取り消しでは変えない");
+
+        let _removed = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_starts_with_the_name_before_the_extension() {
+        assert_eq!(rename_selection("report copy.md", false), 0..11);
+        assert_eq!(rename_selection("archive.tar.gz", false), 0..11);
+        // 点で始まる名前・拡張子の無い名前・フォルダは全体。
+        assert_eq!(rename_selection(".env", false), 0..4);
+        assert_eq!(rename_selection("Makefile", false), 0..8);
+        assert_eq!(rename_selection("assets.v2", true), 0..9);
+        assert_eq!(rename_selection("", false), 0..0);
     }
 
     /// アイコン表示・カラム表示でも余白の右クリックが効き、アイコン表示では名前の入力がセルに出て
