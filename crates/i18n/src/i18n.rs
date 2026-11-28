@@ -41,26 +41,19 @@ pub const WINDOWS_KEY_SUFFIX: &str = "_windows";
 /// Windows では先に `<キー>_windows` を探す（「Finder で表示」→「エクスプローラーで表示」のように、
 /// OS で呼び名が違う文言を呼び出し側の分岐なしで出し分ける）。無ければ元のキー（mac / Linux と同じ文）。
 pub fn translate(key: &str) -> String {
-    if cfg!(windows) {
-        if let Some(text) = translate_for_platform(key, WINDOWS_KEY_SUFFIX) {
+    translate_on(&current_locale(), key, cfg!(windows))
+}
+
+/// [`translate`] の中身（ロケールと OS を引数で受ける＝共有のロケールに触れずに試せる）。
+/// `windows` なら `<キー>_windows` を先に探す（ロケール → en の順）。無ければ元のキー。
+fn translate_on(locale: &str, key: &str, windows: bool) -> String {
+    let in_locale = |key: &str| lookup(locale, key).or_else(|| lookup(FALLBACK_LOCALE, key));
+    if windows {
+        if let Some(text) = in_locale(&format!("{key}{WINDOWS_KEY_SUFFIX}")) {
             return text;
         }
     }
-    translate_common(key)
-}
-
-/// `<キー><suffix>` があれば、その訳（現在ロケール → en の順）。
-fn translate_for_platform(key: &str, suffix: &str) -> Option<String> {
-    let platform_key = format!("{key}{suffix}");
-    let locale = current_locale();
-    lookup(&locale, &platform_key).or_else(|| lookup(FALLBACK_LOCALE, &platform_key))
-}
-
-fn translate_common(key: &str) -> String {
-    let locale = current_locale();
-    lookup(&locale, key)
-        .or_else(|| lookup(FALLBACK_LOCALE, key))
-        .unwrap_or_else(|| key.to_string())
+    in_locale(key).unwrap_or_else(|| key.to_string())
 }
 
 /// 現在ロケールを設定する（settings やテストから）。
@@ -225,6 +218,7 @@ mod tests {
     }
 
     /// Windows 向けの文（`<キー>_windows`）は、その OS でだけ元の文に代わる。無いキーは元のまま。
+    /// 共有のロケール（`set_locale`）には触れない（並列で走るほかの試験とぶつかって時々落ちていた）。
     #[test]
     fn windows_wording_replaces_the_common_one_only_on_windows() {
         for locale in ["ja", "en"] {
@@ -232,17 +226,15 @@ mod tests {
             let windows =
                 translate_in(locale, "explorer.ctx_reveal_windows").expect("Windows の文");
             assert_ne!(common, windows);
-            set_locale(locale);
-            let shown = translate("explorer.ctx_reveal");
-            let expected = if cfg!(windows) { &windows } else { &common };
-            assert_eq!(&shown, expected, "{locale}");
-            // Windows 版の無いキーは、どの OS でも元の文。
-            assert_eq!(
-                translate("explorer.ctx_new_file"),
-                translate_common("explorer.ctx_new_file")
-            );
+            assert_eq!(translate_on(locale, "explorer.ctx_reveal", true), windows);
+            assert_eq!(translate_on(locale, "explorer.ctx_reveal", false), common);
+            // Windows 版の無いキーは、どちらの OS でも元の文。
+            let new_file = translate_in(locale, "explorer.ctx_new_file").expect("共通の文");
+            assert_eq!(translate_on(locale, "explorer.ctx_new_file", true), new_file);
+            assert_eq!(translate_on(locale, "explorer.ctx_new_file", false), new_file);
         }
-        set_locale(FALLBACK_LOCALE);
+        // 無いキーはキーそのもの（画面が空にならない）。
+        assert_eq!(translate_on("ja", "no.such_key", true), "no.such_key");
     }
 
     #[test]
