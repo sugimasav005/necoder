@@ -119,7 +119,7 @@ impl Workspace {
         if same_project {
             if let Some(destination) = destinations.last().cloned() {
                 if let Some(slot) = self.project_sessions.slot_mut(index) {
-                    slot.explorer.selected = Some(destination);
+                    slot.explorer.selection.select_only(destination);
                 }
                 self.refresh_explorer_for(index, cx);
                 self.refresh_git_status_for(index, cx);
@@ -170,6 +170,83 @@ impl Workspace {
             });
             if let Err(error) = started {
                 eprintln!("アップロードを始められない: {error:#}");
+            }
+        })
+        .detach();
+    }
+
+    /// 右クリックの「ダウンロード…」（選んでいる全部）。1 つなら保存ダイアログ（[`Self::download_entry`]）、
+    /// 2 つ以上なら保存先のフォルダを選ぶダイアログにして、その中へ同じ名前で保存する（保存先に同じ名前が
+    /// あれば 1 本も保存せずに断る・上限は合計で数える・[`transfer::download_many_into_on`]）。
+    pub(crate) fn download_entries(&mut self, sources: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let sources = explorer::top_level_paths(&sources);
+        if let [single] = sources.as_slice() {
+            self.download_entry(single.clone(), cx);
+            return;
+        }
+        self.hide_context_menu(cx);
+        let Some(worktree) = self.active_worktree() else {
+            return;
+        };
+        if !worktree.is_remote() || sources.is_empty() {
+            return;
+        }
+        let host = worktree.host().clone();
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from(i18n::t!(
+                "explorer.download_folder_prompt"
+            ))),
+        });
+        cx.spawn(async move |workspace, cx| {
+            let target_dir = match receiver.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(target_dir) => target_dir,
+                    None => return,
+                },
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(error)) => {
+                    eprintln!("保存先のフォルダを選べない: {error:#}");
+                    return;
+                }
+            };
+            let started = workspace.update(cx, |workspace, cx| {
+                workspace.start_download_many(host, sources, target_dir, cx)
+            });
+            if let Err(error) = started {
+                eprintln!("ダウンロードを始められない: {error:#}");
+            }
+        })
+        .detach();
+    }
+
+    fn start_download_many(
+        &mut self,
+        host: Arc<dyn Host>,
+        sources: Vec<PathBuf>,
+        target_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_toast(
+            SharedString::from(i18n::t!("explorer.downloading_many", "n" => sources.len())),
+            self.accent(),
+            cx,
+        );
+        cx.spawn(async move |workspace, cx| {
+            let saved = target_dir.clone();
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { transfer::download_many_into_on(host.as_ref(), &sources, &saved) },
+                )
+                .await;
+            let finished = workspace.update(cx, |workspace, cx| {
+                workspace.finish_download(target_dir, result, cx)
+            });
+            if let Err(error) = finished {
+                eprintln!("ダウンロードの後始末ができない: {error:#}");
             }
         })
         .detach();
@@ -307,7 +384,7 @@ mod tests {
         workspace.update(cx, |workspace, _cx| {
             let slot = workspace.active_slot().expect("接続先の project");
             assert_eq!(
-                slot.explorer.selected.as_deref(),
+                slot.explorer.selection.primary().map(PathBuf::as_path),
                 Some(remote_root.join("src/notes.txt").as_path()),
                 "送ったものを選ぶ"
             );

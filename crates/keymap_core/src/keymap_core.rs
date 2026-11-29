@@ -358,7 +358,9 @@ pub const DEFAULT_KEYMAP_JSON: &str = r#"[
   {
     "context": "Explorer",
     "bindings": {
-      "cmd-z": "workspace::UndoFileOperation"
+      "cmd-z": "workspace::UndoFileOperation",
+      "cmd-backspace": "workspace::DeleteExplorerSelection",
+      "delete": "workspace::DeleteExplorerSelection"
     }
   },
   {

@@ -741,6 +741,7 @@ impl Workspace {
             "explorer-menu" => self.show_context_menu(
                 PathBuf::from(argument),
                 false,
+                vec![PathBuf::from(argument)],
                 point(px(150.), px(120.)),
                 cx,
             ),

@@ -45,6 +45,16 @@ impl Workspace {
         } else if self.explorer_context_menu(cx).is_some() {
             self.hide_context_menu(cx);
             cx.notify();
+        } else if self
+            .active_slot()
+            .is_some_and(|slot| slot.explorer.selection.len() > 1)
+        {
+            // 複数を選んでいれば、まず 1 件（いま触った項目）に戻す。次の Esc で作業面へ。
+            let active = self.project_sessions.active;
+            if let Some(slot) = self.project_sessions.slot_mut(active) {
+                slot.explorer.selection.collapse_to_primary();
+            }
+            cx.notify();
         } else {
             self.focus_session_surface(false, false, window, cx);
         }
@@ -190,14 +200,17 @@ impl Workspace {
             }
         };
         if result.is_ok() {
-            // 戻った先を選択しておく（ツリーのどこに戻ったかが見える）。
-            let restored = step.first().and_then(|operation| match operation {
-                FileOperation::Moved { from, .. } => Some(from.clone()),
-                FileOperation::Trashed { original, .. } => Some(original.clone()),
-                FileOperation::Created { .. } => None,
-            });
+            // 戻った先を選択しておく（ツリーのどこに戻ったかが見える・まとめて戻した時は全部）。
+            let restored: Vec<PathBuf> = step
+                .iter()
+                .filter_map(|operation| match operation {
+                    FileOperation::Moved { from, .. } => Some(from.clone()),
+                    FileOperation::Trashed { original, .. } => Some(original.clone()),
+                    FileOperation::Created { .. } => None,
+                })
+                .collect();
             if let Some(slot) = self.project_sessions.slot_mut(active) {
-                slot.explorer.selected = restored;
+                slot.explorer.selection.select_all(restored);
             }
         }
         self.refresh_active_explorer(cx);
@@ -283,6 +296,12 @@ impl Workspace {
     /// エクスプローラの表示モードを切り替える（左下スイッチャー）。
     /// カラム表示は幅が要るので、狭ければ広げる（以後ユーザーがドラッグで調整）。
     pub(crate) fn set_explorer_view(&mut self, view: ExplorerView, cx: &mut Context<Self>) {
+        // 複数の選択はツリーだけのもの。カラム・アイコンへ移る時は 1 件に戻す（見えない項目へ
+        // ⌘⌫ が効かないように）。
+        let active = self.project_sessions.active;
+        if let Some(slot) = self.project_sessions.slot_mut(active) {
+            slot.explorer.selection.collapse_to_primary();
+        }
         self.explorer
             .update(cx, |explorer, cx| explorer.set_view(view, cx));
         if view == ExplorerView::Columns && self.chrome.explorer_width < 440.0 {
@@ -302,7 +321,7 @@ impl Workspace {
         let active = self.project_sessions.active;
         if let Some(slot) = self.project_sessions.slot_mut(active) {
             slot.explorer.current_dir = Some(dir.clone());
-            slot.explorer.selected = Some(dir);
+            slot.explorer.selection.select_only(dir);
         }
         self.refresh_active_explorer(cx);
         if outside && self.explorer_mode(cx) == ExplorerView::Tree {
@@ -313,11 +332,12 @@ impl Workspace {
         cx.notify();
     }
 
-    /// エクスプローラの右クリックメニューを出す（対象と位置を記録）。
+    /// エクスプローラの右クリックメニューを出す（対象・選んでいる全部に効く項目の対象・位置を記録）。
     pub(crate) fn show_context_menu(
         &mut self,
         path: PathBuf,
         is_dir: bool,
+        targets: Vec<PathBuf>,
         position: Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
@@ -328,6 +348,7 @@ impl Workspace {
                     is_dir,
                     background: false,
                     position,
+                    targets,
                 },
                 cx,
             )
@@ -349,6 +370,7 @@ impl Workspace {
                     is_dir: true,
                     background: true,
                     position,
+                    targets: Vec::new(),
                 },
                 cx,
             )
@@ -371,12 +393,19 @@ impl Workspace {
         self.focus_explorer(window, cx);
         // メニューを開く前に、右クリックした項目を選ぶ（どの項目に対するメニューかが見える・
         // 2026-11-29 本人要望。以前は前に選んでいた項目が選ばれたままだった）。開きはしない
-        // （Finder / VS Code と同じ）。
+        // （Finder / VS Code と同じ）。ツリーで選んでいる行を右クリックした時は選択をそのままにし、
+        // 複製・ゴミ箱などは選んでいる全部に効かせる（カラム・アイコンは従来どおり 1 件）。
+        let in_tree = self.explorer_mode(cx) == ExplorerView::Tree;
         let active = self.project_sessions.active;
+        let mut targets = vec![path.clone()];
         if let Some(slot) = self.project_sessions.slot_mut(active) {
-            slot.explorer.selected = Some(path.clone());
+            if in_tree && slot.explorer.selection.contains(&path) {
+                targets = slot.explorer.selection.in_row_order(&slot.explorer.rows);
+            } else {
+                slot.explorer.selection.select_only(path.clone());
+            }
         }
-        self.show_context_menu(path, is_dir, event.position, cx);
+        self.show_context_menu(path, is_dir, targets, event.position, cx);
         cx.notify();
     }
 
@@ -593,7 +622,7 @@ impl Workspace {
                 }
                 let active = self.project_sessions.active;
                 if let Some(slot) = self.project_sessions.slot_mut(active) {
-                    slot.explorer.selected = Some(destination);
+                    slot.explorer.selection.select_only(destination);
                 }
                 self.refresh_active_explorer(cx);
                 self.refresh_git_status(cx);
@@ -710,7 +739,7 @@ impl Workspace {
                 }]);
                 let active = self.project_sessions.active;
                 if let Some(slot) = self.project_sessions.slot_mut(active) {
-                    slot.explorer.selected = Some(destination);
+                    slot.explorer.selection.select_only(destination);
                 }
                 self.refresh_active_explorer(cx);
                 self.refresh_git_status(cx);
@@ -752,7 +781,7 @@ impl Workspace {
         if let Some(destination) = copied.pop() {
             let active = self.project_sessions.active;
             if let Some(slot) = self.project_sessions.slot_mut(active) {
-                slot.explorer.selected = Some(destination);
+                slot.explorer.selection.select_only(destination);
             }
             self.refresh_active_explorer(cx);
             self.refresh_git_status(cx);
@@ -763,58 +792,118 @@ impl Workspace {
         cx.notify();
     }
 
-    /// 複製（`name copy.ext`）→ ツリー更新。
-    pub(crate) fn duplicate_entry(
+    /// 複製（`name copy.ext`）→ ツリー更新。複数を選んでいれば全部（フォルダの中のものはフォルダごと）
+    /// を複製して 1 手として積み（⌘Z で全部戻る）、できた複製を選ぶ。
+    pub(crate) fn duplicate_entries(
         &mut self,
-        path: PathBuf,
+        paths: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.hide_context_menu(cx);
+        let paths = explorer::top_level_paths(&paths);
+        if paths.is_empty() {
+            return;
+        }
         self.run_file_operation(
-            move |host| project::host_file_operations::duplicate_on(host, &path),
-            |workspace, result, _window, cx| workspace.finish_duplicate(result, cx),
+            move |host| {
+                paths
+                    .iter()
+                    .map(|path| project::host_file_operations::duplicate_on(host, path))
+                    .collect::<Vec<_>>()
+            },
+            |workspace, results, _window, cx| workspace.finish_duplicate(results, cx),
             window,
             cx,
         );
     }
 
-    fn finish_duplicate(&mut self, result: anyhow::Result<PathBuf>, cx: &mut Context<Self>) {
-        match result {
-            Ok(copy) => {
-                self.record_file_operations(vec![FileOperation::Created { path: copy.clone() }]);
-                let active = self.project_sessions.active;
-                if let Some(slot) = self.project_sessions.slot_mut(active) {
-                    slot.explorer.selected = Some(copy);
-                }
-                self.refresh_active_explorer(cx);
-                self.refresh_git_status(cx);
+    fn finish_duplicate(&mut self, results: Vec<anyhow::Result<PathBuf>>, cx: &mut Context<Self>) {
+        let mut copies = Vec::new();
+        let mut first_error = None;
+        for result in results {
+            match result {
+                Ok(copy) => copies.push(copy),
+                Err(error) => first_error = first_error.or(Some(error)),
             }
-            Err(error) => self.report_file_operation_failure(&error, cx),
+        }
+        if !copies.is_empty() {
+            self.record_file_operations(
+                copies
+                    .iter()
+                    .map(|copy| FileOperation::Created { path: copy.clone() })
+                    .collect(),
+            );
+            let active = self.project_sessions.active;
+            if let Some(slot) = self.project_sessions.slot_mut(active) {
+                slot.explorer.selection.select_all(copies);
+            }
+            self.refresh_active_explorer(cx);
+            self.refresh_git_status(cx);
+        }
+        if let Some(error) = first_error {
+            self.report_file_operation_failure(&error, cx);
         }
         cx.notify();
     }
 
-    /// 右クリック「ゴミ箱に入れる」（手元）/「完全に削除…」（接続先）。手元はその場で OS のゴミ箱へ
-    /// （⌘Z で戻せるので聞かない）。接続先はゴミ箱を使わず完全に消すので、名前を出して確かめる。
-    pub(crate) fn trash_entry(
+    /// `path` がフォルダか（読んであるフォルダの中身から引く・分からなければ false）。
+    fn explorer_entry_is_dir(&self, path: &Path) -> bool {
+        let Some(slot) = self.active_slot() else {
+            return false;
+        };
+        if let Some(row) = slot.explorer.rows.iter().find(|row| row.path == path) {
+            return row.is_dir;
+        }
+        path.parent().is_some_and(|parent| {
+            slot.listed_dir(parent)
+                .iter()
+                .any(|entry| entry.path == path && entry.is_dir)
+        })
+    }
+
+    /// 開いているタブのうち、`paths`（フォルダなら中身も）を開いているものを閉じる（旧パスへの保存で
+    /// ファイルが復活しないように）。端末のタブは触らない。
+    fn close_tabs_under(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| {
+                tab.terminal().is_none() && paths.iter().any(|path| tab.path.starts_with(path))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if !indices.is_empty() {
+            self.close_tabs_asking(indices, window, cx);
+        }
+    }
+
+    /// 右クリック「ゴミ箱に入れる」（手元）/「完全に削除…」（接続先）・⌘⌫ / Delete。手元はその場で
+    /// OS のゴミ箱へ（⌘Z で戻せるので聞かない・複数でも 1 手）。接続先はゴミ箱を使わず完全に消すので、
+    /// 件数と名前を出して確かめる。選んだフォルダの中にあるものはフォルダごと扱う。
+    pub(crate) fn trash_entries(
         &mut self,
-        path: PathBuf,
-        is_dir: bool,
+        paths: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.hide_context_menu(cx);
+        let paths = explorer::top_level_paths(&paths);
+        if paths.is_empty() {
+            return;
+        }
         let Some(worktree) = self.active_worktree() else {
             return;
         };
         if worktree.is_remote() {
             let project_index = self.project_sessions.active;
+            let any_dir = paths.iter().any(|path| self.explorer_entry_is_dir(path));
             self.explorer.update(cx, |explorer, cx| {
                 explorer.set_delete_confirm(
                     Some(explorer::DeleteConfirm {
-                        path,
-                        is_dir,
+                        paths,
+                        any_dir,
                         project_index,
                     }),
                     cx,
@@ -823,13 +912,16 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
-            self.close_tab_at(index, window, cx);
-        }
-        let work_path = path.clone();
+        self.close_tabs_under(&paths, window, cx);
+        let work_paths = paths.clone();
         self.run_file_operation(
-            move |_host| project::move_to_trash_local(&work_path),
-            move |workspace, result, _window, cx| workspace.finish_trash(path, result, cx),
+            move |_host| {
+                work_paths
+                    .iter()
+                    .map(|path| project::move_to_trash_local(path))
+                    .collect::<Vec<_>>()
+            },
+            move |workspace, results, _window, cx| workspace.finish_trash(paths, results, cx),
             window,
             cx,
         );
@@ -851,84 +943,97 @@ impl Workspace {
         // project の根そのもの・根の外は消さない（並びが変わって添字が別の project を指した時も外れる）。
         let still_here = self.active_worktree().is_some_and(|worktree| {
             worktree.is_remote()
-                && confirm.path.starts_with(worktree.root())
-                && confirm.path != worktree.root()
+                && confirm
+                    .paths
+                    .iter()
+                    .all(|path| path.starts_with(worktree.root()) && path != worktree.root())
         });
         if confirm.project_index != self.project_sessions.active || !still_here {
             return;
         }
-        let path = confirm.path;
+        let paths = confirm.paths;
         // 消すもの（フォルダなら配下ごと）の開いているタブは先に閉じる（旧パスへの保存で復活させない）。
-        while let Some(index) = self.tabs.iter().position(|tab| tab.path.starts_with(&path)) {
-            self.close_tab_at(index, window, cx);
-        }
-        let work_path = path.clone();
+        self.close_tabs_under(&paths, window, cx);
+        let work_paths = paths.clone();
         self.run_file_operation(
-            move |host| project::host_file_operations::delete_permanently_on(host, &work_path),
-            move |workspace, result, _window, cx| workspace.finish_delete(path, result, cx),
+            move |host| {
+                work_paths
+                    .iter()
+                    .map(|path| project::host_file_operations::delete_permanently_on(host, path))
+                    .collect::<Vec<_>>()
+            },
+            move |workspace, results, _window, cx| workspace.finish_delete(results, cx),
             window,
             cx,
         );
     }
 
-    fn finish_delete(&mut self, path: PathBuf, result: anyhow::Result<()>, cx: &mut Context<Self>) {
-        match result {
-            Ok(()) => {
-                let active = self.project_sessions.active;
-                if let Some(slot) = self.project_sessions.slot_mut(active) {
-                    if slot
-                        .explorer
-                        .selected
-                        .as_ref()
-                        .is_some_and(|selected| selected.starts_with(&path))
-                    {
-                        slot.explorer.selected = None;
-                    }
-                }
-                self.refresh_active_explorer(cx);
-                self.refresh_git_status(cx);
+    fn finish_delete(&mut self, results: Vec<anyhow::Result<()>>, cx: &mut Context<Self>) {
+        let mut first_error = None;
+        let mut any_deleted = false;
+        for result in results {
+            match result {
+                Ok(()) => any_deleted = true,
+                Err(error) => first_error = first_error.or(Some(error)),
             }
-            Err(error) => self.report_file_operation_failure(&error, cx),
+        }
+        if any_deleted {
+            // 消した後は選択を解除する（消したものの中を選んだままにしない）。
+            let active = self.project_sessions.active;
+            if let Some(slot) = self.project_sessions.slot_mut(active) {
+                slot.explorer.selection.clear();
+            }
+            self.refresh_active_explorer(cx);
+            self.refresh_git_status(cx);
+        }
+        if let Some(error) = first_error {
+            self.report_file_operation_failure(&error, cx);
         }
         cx.notify();
     }
 
-    /// ゴミ箱に入れた結果を反映する（取り消しの履歴・選択・ツリー）。
+    /// ゴミ箱に入れた結果を反映する（取り消しの履歴 = 入れられた全部で 1 手・選択の解除・ツリー）。
     fn finish_trash(
         &mut self,
-        path: PathBuf,
-        result: anyhow::Result<Option<PathBuf>>,
+        paths: Vec<PathBuf>,
+        results: Vec<anyhow::Result<Option<PathBuf>>>,
         cx: &mut Context<Self>,
     ) {
-        match result {
-            Ok(trashed) => {
+        let mut operations = Vec::new();
+        let mut first_error = None;
+        for (path, result) in paths.into_iter().zip(results) {
+            match result {
                 // ゴミ箱の中の場所を覚えておく（⌘Z で戻す。分からなければ戻せないと出す）。
-                self.record_file_operations(vec![FileOperation::Trashed {
-                    original: path.clone(),
+                Ok(trashed) => operations.push(FileOperation::Trashed {
+                    original: path,
                     trashed,
-                }]);
-                let active = self.project_sessions.active;
-                if let Some(slot) = self.project_sessions.slot_mut(active) {
-                    if slot.explorer.selected.as_ref() == Some(&path) {
-                        slot.explorer.selected = None;
-                    }
-                }
-                self.refresh_active_explorer(cx);
-                self.refresh_git_status(cx);
+                }),
+                Err(error) => first_error = first_error.or(Some(error)),
             }
-            // 以前はコンソールに書くだけで、押しても何も起きないように見えた（Windows に実装が
-            // 無かった時・2026-11-28）。失敗は必ず画面で知らせる。
-            Err(error) => self.push_failure_toast(
+        }
+        if !operations.is_empty() {
+            self.record_file_operations(operations);
+            let active = self.project_sessions.active;
+            if let Some(slot) = self.project_sessions.slot_mut(active) {
+                slot.explorer.selection.clear();
+            }
+            self.refresh_active_explorer(cx);
+            self.refresh_git_status(cx);
+        }
+        // 以前はコンソールに書くだけで、押しても何も起きないように見えた（Windows に実装が
+        // 無かった時・2026-11-28）。失敗は必ず画面で知らせる。
+        if let Some(error) = first_error {
+            self.push_failure_toast(
                 SharedString::from(i18n::t!("explorer.trash_failed", "error" => format!("{error:#}"))),
                 None,
                 cx,
-            ),
+            );
         }
         cx.notify();
     }
 
-    /// 右クリック「ステージ」（D16）: `git add -- <path>` を背景で。失敗はトーストで出す。
-    pub(crate) fn stage_from_explorer(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// 右クリック「ステージ」（D16）: `git add -- <path>` を背景で（複数なら順に）。失敗はトーストで出す。
+    pub(crate) fn stage_from_explorer(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.hide_context_menu(cx);
         let Some(worktree) = self.active_worktree() else {
             return;
@@ -938,7 +1043,11 @@ impl Workspace {
         cx.spawn(async move |workspace, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { project::stage_path_on(host.as_ref(), &root, &path) })
+                .spawn(async move {
+                    paths
+                        .iter()
+                        .try_for_each(|path| project::stage_path_on(host.as_ref(), &root, path))
+                })
                 .await;
             let updated = workspace.update(cx, |workspace, cx| {
                 if let Err(error) = result {
@@ -958,16 +1067,18 @@ impl Workspace {
         .detach();
     }
 
-    /// 右クリック「変更を破棄…」: 取り消せない操作なので、確認を出してから行う。
+    /// 右クリック「変更を破棄…」: 取り消せない操作なので、確認を出してから行う（複数なら 1 回で聞く）。
     pub(crate) fn ask_discard(
         &mut self,
-        path: PathBuf,
-        status: StatusKind,
+        items: Vec<(PathBuf, StatusKind)>,
         cx: &mut Context<Self>,
     ) {
         self.hide_context_menu(cx);
+        if items.is_empty() {
+            return;
+        }
         self.explorer.update(cx, |explorer, cx| {
-            explorer.set_discard_confirm(Some(explorer::DiscardConfirm { path, status }), cx)
+            explorer.set_discard_confirm(Some(explorer::DiscardConfirm { items }), cx)
         });
         cx.notify();
     }
@@ -979,7 +1090,8 @@ impl Workspace {
     }
 
     /// 確認の「破棄する」: HEAD の内容へ戻す（`git restore`・背景）。git に戻す先が無いファイル
-    /// （未追跡・add しただけ）はゴミ箱へ入れ、エクスプローラの ⌘Z で戻せる形にしておく。
+    /// （未追跡・add しただけ）はゴミ箱へ入れ、エクスプローラの ⌘Z で戻せる形にしておく
+    /// （複数でも 1 手）。
     pub(crate) fn confirm_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(confirm) = self.explorer.read(cx).discard_confirm() else {
             return;
@@ -994,15 +1106,20 @@ impl Workspace {
         let Some(handle) = window.window_handle().downcast::<Workspace>() else {
             return;
         };
-        let path = confirm.path;
+        let paths: Vec<PathBuf> = confirm.items.into_iter().map(|(path, _)| path).collect();
         cx.spawn(async move |_workspace, cx| {
-            let git_path = path.clone();
-            let result = cx
+            let git_paths = paths.clone();
+            let results = cx
                 .background_executor()
-                .spawn(async move { project::discard_path_on(host.as_ref(), &root, &git_path) })
+                .spawn(async move {
+                    git_paths
+                        .iter()
+                        .map(|path| project::discard_path_on(host.as_ref(), &root, path))
+                        .collect::<Vec<_>>()
+                })
                 .await;
             let updated = handle.update(cx, |workspace, window, cx| {
-                workspace.finish_discard(path, is_local, result, window, cx)
+                workspace.finish_discard(paths, is_local, results, window, cx)
             });
             if let Err(error) = updated {
                 eprintln!("変更の破棄の後始末ができない: {error:#}");
@@ -1013,38 +1130,50 @@ impl Workspace {
 
     fn finish_discard(
         &mut self,
-        path: PathBuf,
+        paths: Vec<PathBuf>,
         is_local: bool,
-        result: anyhow::Result<project::DiscardOutcome>,
+        results: Vec<anyhow::Result<project::DiscardOutcome>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match result {
-            Ok(project::DiscardOutcome::Restored) => {}
-            Ok(project::DiscardOutcome::Untracked) if !is_local => self.push_toast(
+        let mut to_trash = Vec::new();
+        let mut first_error = None;
+        let mut untracked_remote = false;
+        for (path, result) in paths.into_iter().zip(results) {
+            match result {
+                Ok(project::DiscardOutcome::Restored) => {}
+                Ok(project::DiscardOutcome::Untracked) if !is_local => untracked_remote = true,
+                // add しただけで作業ツリーに無い（消した後）なら片付けるものが無い。
+                Ok(project::DiscardOutcome::Untracked) if path.symlink_metadata().is_err() => {}
+                Ok(project::DiscardOutcome::Untracked) => to_trash.push(path),
+                Err(error) => first_error = first_error.or(Some(error)),
+            }
+        }
+        if untracked_remote {
+            self.push_toast(
                 SharedString::from(i18n::t!("explorer.discard_untracked_remote")),
                 self.accent(),
                 cx,
-            ),
-            // add しただけで作業ツリーに無い（消した後）なら片付けるものが無い。
-            Ok(project::DiscardOutcome::Untracked) if path.symlink_metadata().is_err() => {}
-            Ok(project::DiscardOutcome::Untracked) => {
-                while let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
-                    self.close_tab_at(index, window, cx);
-                }
+            );
+        }
+        if !to_trash.is_empty() {
+            self.close_tabs_under(&to_trash, window, cx);
+            let mut operations = Vec::new();
+            for path in to_trash {
                 match project::move_to_trash_local(&path) {
-                    Ok(trashed) => self.record_file_operations(vec![FileOperation::Trashed {
-                        original: path.clone(),
+                    Ok(trashed) => operations.push(FileOperation::Trashed {
+                        original: path,
                         trashed,
-                    }]),
-                    Err(error) => {
-                        self.push_toast(SharedString::from(format!("{error:#}")), self.accent(), cx)
-                    }
+                    }),
+                    Err(error) => first_error = first_error.or(Some(error)),
                 }
             }
-            Err(error) => {
-                self.push_toast(SharedString::from(format!("{error:#}")), self.accent(), cx)
+            if !operations.is_empty() {
+                self.record_file_operations(operations);
             }
+        }
+        if let Some(error) = first_error {
+            self.push_toast(SharedString::from(format!("{error:#}")), self.accent(), cx)
         }
         self.refresh_active_explorer(cx);
         self.refresh_git_status(cx);
@@ -1656,6 +1785,23 @@ impl Workspace {
         }
     }
 
+    /// 複数のパスを 1 行ずつクリップボードへコピーする（⌥⌘C で 2 件以上を選んでいる時）。
+    pub(crate) fn copy_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let text = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.hide_context_menu(cx);
+        let color = self.accent();
+        self.push_toast(
+            i18n::t!("explorer.copied_paths", "n" => paths.len()).into(),
+            color,
+            cx,
+        );
+    }
+
     /// パスをクリップボードへコピー。何も起きないように見えるので、コピーした物をトーストで返す。
     pub(crate) fn copy_path(&mut self, path: &Path, cx: &mut Context<Self>) {
         let text = path.display().to_string();
@@ -1669,12 +1815,80 @@ impl Workspace {
         );
     }
 
+    /// アクティブ project のエクスプローラの選択を解除する（右クリックの新規作成の前など）。
+    pub(crate) fn clear_explorer_selection(&mut self) {
+        let active = self.project_sessions.active;
+        if let Some(slot) = self.project_sessions.slot_mut(active) {
+            slot.explorer.selection.clear();
+        }
+    }
+
     /// アクティブ project のエクスプローラで `path` を選択にする（ツリーのフォルダを押した時）。
     pub(crate) fn select_explorer_entry(&mut self, path: PathBuf) {
         let active = self.project_sessions.active;
         if let Some(slot) = self.project_sessions.slot_mut(active) {
-            slot.explorer.selected = Some(path);
+            slot.explorer.selection.select_only(path);
         }
+    }
+
+    /// ツリーの行を ⌘（Windows は Ctrl）/ Shift 付きで押した: 選択だけを変える（開かない・フォルダも
+    /// 開閉しない）。⌘ = 足す / 外す（起点をここへ）・Shift = 起点からここまで（見えている行の並び・
+    /// 起点は動かさない）。修飾キーが無ければ何もせず false（普通のクリックとして扱う）。
+    pub(crate) fn modified_click_explorer_entry(
+        &mut self,
+        path: PathBuf,
+        modifiers: gpui::Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let toggle = modifiers.secondary();
+        if !toggle && !modifiers.shift {
+            return false;
+        }
+        let active = self.project_sessions.active;
+        if let Some(slot) = self.project_sessions.slot_mut(active) {
+            let explorer = &mut slot.explorer;
+            if modifiers.shift {
+                explorer.selection.select_range(path, &explorer.rows);
+            } else {
+                explorer.selection.toggle(path);
+            }
+        }
+        // 開かないので、キー（⌘⌫ / ⌥⌘C / Esc）の宛先はエクスプローラのまま。
+        self.focus_explorer(window, cx);
+        cx.notify();
+        true
+    }
+
+    /// ⌘⌫ / Delete（エクスプローラにフォーカスがある時）: 選んでいる全部を、手元ならゴミ箱へ・
+    /// 接続先なら確かめてから完全に削除。名前の入力中は入力欄の文字の削除のまま（入力欄の
+    /// 割り当てが先に効くのでここへは来ないが、来ても下へ渡す）。
+    pub(crate) fn delete_explorer_selection(
+        &mut self,
+        _: &DeleteExplorerSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.explorer_naming(cx).is_some() {
+            cx.propagate();
+            return;
+        }
+        let Some(slot) = self.active_slot() else {
+            return;
+        };
+        let root = slot.worktree.root().to_path_buf();
+        // project の根そのもの（カラム表示で根に入った時の選択）・根の外は消さない。
+        let paths: Vec<PathBuf> = slot
+            .explorer
+            .selection
+            .in_row_order(&slot.explorer.rows)
+            .into_iter()
+            .filter(|path| path.starts_with(&root) && *path != root)
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        self.trash_entries(paths, window, cx);
     }
 
     /// エクスプローラでファイルを押した（ツリー / カラム / アイコン共通）。1 回目はプレビュータブ、
@@ -1898,7 +2112,7 @@ impl Workspace {
         self.active_tab = self.tabs.len() - 1;
         let active = self.project_sessions.active;
         if let Some(slot) = self.project_sessions.slot_mut(active) {
-            slot.explorer.selected = Some(path);
+            slot.explorer.selection.select_only(path);
         }
         self.sync_active_slot();
         self.refresh_git_status(cx);
@@ -2027,7 +2241,7 @@ impl Workspace {
 
         let active = self.project_sessions.active;
         if let Some(slot) = self.project_sessions.slot_mut(active) {
-            slot.explorer.selected = Some(path.clone());
+            slot.explorer.selection.select_only(path.clone());
         }
         self.sync_active_slot();
         self.refresh_git_status(cx);
@@ -2435,7 +2649,7 @@ mod tests {
         workspace.update_in(cx, |workspace, _window, cx| {
             let active = workspace.project_sessions.active;
             if let Some(slot) = workspace.project_sessions.slot_mut(active) {
-                slot.explorer.selected = Some(first.clone());
+                slot.explorer.selection.select_only(first.clone());
             }
             workspace.refresh_active_explorer(cx);
         });
@@ -2444,7 +2658,7 @@ mod tests {
             workspace.read_with(cx, |workspace, _cx| {
                 workspace
                     .active_slot()
-                    .and_then(|slot| slot.explorer.selected.clone())
+                    .and_then(|slot| slot.explorer.selection.primary().cloned())
             })
         };
         assert_eq!(selected(cx), Some(first.clone()));
@@ -2787,5 +3001,588 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ツリーの `index` 行目（0 始まり）の真ん中あたり。
+    fn tree_row_point(index: usize) -> Point<gpui::Pixels> {
+        gpui::point(
+            px(RAIL_WIDTH + 60.),
+            px(TITLEBAR_HEIGHT + 28. + ROW_HEIGHT * index as f32 + ROW_HEIGHT / 2. + 2.),
+        )
+    }
+
+    fn selection_of(
+        workspace: &Entity<Workspace>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> explorer::Selection {
+        workspace.read_with(cx, |workspace, _cx| {
+            workspace
+                .active_slot()
+                .map(|slot| slot.explorer.selection.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    fn set_selection(
+        workspace: &Entity<Workspace>,
+        paths: Vec<PathBuf>,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        workspace.update_in(cx, |workspace, window, cx| {
+            let active = workspace.project_sessions.active;
+            if let Some(slot) = workspace.project_sessions.slot_mut(active) {
+                slot.explorer.selection.select_all(paths);
+            }
+            workspace.focus_explorer(window, cx);
+            cx.notify();
+        });
+        draw_explorer(cx);
+    }
+
+    /// ⌘（Windows は Ctrl）+クリック = 足す / 外す・Shift+クリック = 起点から見えている行の並びで範囲
+    /// （閉じたフォルダの中は入らない・起点は動かない）・普通のクリック = 1 件・Esc = 1 件へ戻してから
+    /// 作業面へ・プロジェクトの切り替え = 解除。修飾キー付きのクリックではファイルを開かない。
+    #[gpui::test]
+    fn clicks_with_modifiers_select_many_rows(cx: &mut gpui::TestAppContext) {
+        let root = std::env::temp_dir().join(format!(
+            "necoder_explorer_multi_select_{}",
+            std::process::id()
+        ));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).expect("前回の一時ディレクトリを消す");
+        }
+        let first_project = root.join("first");
+        let second_project = root.join("second");
+        std::fs::create_dir_all(first_project.join("dir")).expect("一時プロジェクト");
+        std::fs::create_dir_all(&second_project).expect("2 つ目のプロジェクト");
+        std::fs::write(first_project.join("dir/inner.txt"), "i").expect("inner.txt");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(first_project.join(name), name).expect("ファイル");
+        }
+        let settings_path = root.join("settings.json");
+        std::fs::write(&settings_path, r#"{"onboarded":true}"#).expect("settings");
+        cx.update(|cx| {
+            settings::init(Some(settings_path), None, cx);
+            let bindings = keymap_core::load_bindings(keymap_core::DEFAULT_KEYMAP_JSON, cx)
+                .expect("既定 keymap がロードできる");
+            cx.bind_keys(bindings);
+        });
+        let (workspace, cx) = cx.add_window_view(|_window, cx| {
+            Workspace::new(
+                vec![first_project.clone(), second_project.clone()],
+                Theme::dark(),
+                None,
+                cx,
+            )
+        });
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            for session in workspace.project_sessions.sessions.iter_mut() {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+        });
+        draw_explorer(cx);
+        let canonical_root = workspace.read_with(cx, |workspace, _cx| {
+            workspace
+                .active_worktree()
+                .map(|worktree| worktree.root().to_path_buf())
+                .expect("プロジェクトが開いている")
+        });
+        // 行: 0 = dir（閉じている）, 1 = a.txt, 2 = b.txt, 3 = c.txt
+        let dir = canonical_root.join("dir");
+        let [a, b, c] = ["a.txt", "b.txt", "c.txt"].map(|name| canonical_root.join(name));
+        let tab_count = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, _cx| workspace.tabs.len())
+        };
+        let secondary = gpui::Modifiers::secondary_key();
+        let shift = gpui::Modifiers::shift();
+
+        // 普通のクリック = 1 件（ファイルは開く）。
+        cx.simulate_click(tree_row_point(1), gpui::Modifiers::none());
+        draw_explorer(cx);
+        assert_eq!(
+            selection_of(&workspace, cx).paths(),
+            std::slice::from_ref(&a)
+        );
+        let tabs_after_open = tab_count(cx);
+
+        // ⌘+クリックで足す（開かない）。
+        cx.simulate_click(tree_row_point(3), secondary);
+        draw_explorer(cx);
+        let selection = selection_of(&workspace, cx);
+        assert_eq!(selection.paths(), &[a.clone(), c.clone()]);
+        assert_eq!(selection.anchor(), Some(&c), "起点は ⌘+クリックした項目");
+        assert_eq!(tab_count(cx), tabs_after_open, "⌘+クリックでは開かない");
+
+        // Shift+クリック（起点 c → dir）= 見えている行の並び。閉じた dir の中身は入らない。
+        cx.simulate_click(tree_row_point(0), shift);
+        draw_explorer(cx);
+        let selection = selection_of(&workspace, cx);
+        assert_eq!(selection.len(), 4);
+        for path in [&dir, &a, &b, &c] {
+            assert!(selection.contains(path), "{path:?} が範囲に入っていない");
+        }
+        assert!(
+            !selection.contains(&dir.join("inner.txt")),
+            "閉じたフォルダの中は入らない"
+        );
+        assert_eq!(
+            selection.anchor(),
+            Some(&c),
+            "Shift+クリックで起点は動かない"
+        );
+        let expanded = workspace.read_with(cx, |workspace, _cx| {
+            workspace
+                .active_slot()
+                .is_some_and(|slot| slot.explorer.expanded.contains(&dir))
+        });
+        assert!(!expanded, "Shift+クリックではフォルダを開閉しない");
+
+        // 続けて Shift+クリック = 同じ起点から選び直す。
+        cx.simulate_click(tree_row_point(2), shift);
+        draw_explorer(cx);
+        let selection = selection_of(&workspace, cx);
+        assert_eq!(selection.in_row_order(&[]).len(), 2);
+        assert!(selection.contains(&b) && selection.contains(&c));
+        assert_eq!(tab_count(cx), tabs_after_open, "Shift+クリックでは開かない");
+
+        // ⌘+クリックで外す。
+        cx.simulate_click(tree_row_point(3), secondary);
+        draw_explorer(cx);
+        assert_eq!(
+            selection_of(&workspace, cx).paths(),
+            std::slice::from_ref(&b)
+        );
+
+        // Esc: 複数なら 1 件に戻す（フォーカスはエクスプローラのまま）。次の Esc で作業面へ。
+        cx.simulate_click(tree_row_point(1), secondary);
+        draw_explorer(cx);
+        assert_eq!(selection_of(&workspace, cx).len(), 2);
+        cx.simulate_keystrokes("escape");
+        draw_explorer(cx);
+        assert_eq!(
+            selection_of(&workspace, cx).paths(),
+            std::slice::from_ref(&a)
+        );
+        let focused = workspace.update_in(cx, |workspace, window, _cx| {
+            workspace.chrome.explorer_focus.is_focused(window)
+        });
+        assert!(focused, "1 回目の Esc は選択だけを戻す");
+        cx.simulate_keystrokes("escape");
+        draw_explorer(cx);
+        let focused = workspace.update_in(cx, |workspace, window, _cx| {
+            workspace.chrome.explorer_focus.is_focused(window)
+        });
+        assert!(!focused, "2 回目の Esc で作業面へ戻る");
+
+        // 普通のクリックは 1 件に戻す（フォルダは開閉する）。
+        set_selection(&workspace, vec![a.clone(), b.clone(), c.clone()], cx);
+        cx.simulate_click(tree_row_point(0), gpui::Modifiers::none());
+        draw_explorer(cx);
+        assert_eq!(
+            selection_of(&workspace, cx).paths(),
+            std::slice::from_ref(&dir)
+        );
+
+        // プロジェクトを切り替えたら解除する（戻っても前の複数選択は残らない）。
+        set_selection(&workspace, vec![a.clone(), b.clone()], cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.switch_project(1, window, cx)
+        });
+        draw_explorer(cx);
+        assert!(
+            selection_of(&workspace, cx).is_empty(),
+            "行き先は何も選んでいない"
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.switch_project(0, window, cx)
+        });
+        draw_explorer(cx);
+        assert!(
+            selection_of(&workspace, cx).len() <= 1,
+            "戻った時に前の複数選択が残っている"
+        );
+
+        let _removed = std::fs::remove_dir_all(&root);
+    }
+
+    /// 選んでいない行の右クリック = その行だけを選んでメニュー。選んでいる行の右クリック = 選択は
+    /// そのままで、複製・ゴミ箱は選んでいる全部（フォルダの中身はフォルダごと）。新規作成は選択を
+    /// 解除してから。手元の複製・ゴミ箱（⌘⌫ / Delete）は ⌘Z の 1 手で全部戻る。⌥⌘C は 2 件以上なら
+    /// 全部のパスを 1 行ずつ。名前の入力中の ⌘⌫ / Delete は文字の削除のまま。
+    #[gpui::test]
+    fn the_menu_and_keys_act_on_every_selected_row(cx: &mut gpui::TestAppContext) {
+        let (root, canonical_root, workspace, cx) =
+            open_empty_project("necoder_explorer_multi_menu", cx);
+        // 本物のゴミ箱（Windows のごみ箱・Finder のゴミ箱）に触れない: この試験の thread のゴミ箱を
+        // 一時フォルダへの移動に差し替える（移した先が分かるので ⌘Z でも戻る）。
+        let trash = root.join("trash");
+        project::redirect_trash_for_tests(Some(trash.clone()));
+        let dir = canonical_root.join("dir");
+        let inner = dir.join("inner.txt");
+        let a = canonical_root.join("a.txt");
+        let b = canonical_root.join("b.txt");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(&inner, "inner").expect("inner.txt");
+        std::fs::write(&a, "a").expect("a.txt");
+        std::fs::write(&b, "b").expect("b.txt");
+        workspace.update_in(cx, |workspace, _window, cx| {
+            workspace.refresh_active_explorer(cx);
+            workspace.toggle_dir(dir.clone(), cx);
+        });
+        draw_explorer(cx);
+        // 行: 0 = dir（開いている）, 1 = dir/inner.txt, 2 = a.txt, 3 = b.txt
+        let menu_targets = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .explorer_context_menu(cx)
+                    .map(|menu| (menu.path, menu.targets))
+            })
+        };
+
+        // 選んでいない行（b）の右クリック = その行だけ。
+        set_selection(&workspace, vec![dir.clone(), inner.clone(), a.clone()], cx);
+        right_click(tree_row_point(3), cx);
+        assert_eq!(menu_targets(cx), Some((b.clone(), vec![b.clone()])));
+        assert_eq!(
+            selection_of(&workspace, cx).paths(),
+            std::slice::from_ref(&b)
+        );
+
+        // 選んでいる行（a）の右クリック = 選択はそのまま・対象は選んでいる全部（行の並び）。
+        set_selection(&workspace, vec![a.clone(), dir.clone(), inner.clone()], cx);
+        right_click(tree_row_point(2), cx);
+        assert_eq!(
+            menu_targets(cx),
+            Some((a.clone(), vec![dir.clone(), inner.clone(), a.clone()]))
+        );
+        assert_eq!(selection_of(&workspace, cx).len(), 3, "選択はそのまま");
+
+        // 「新規ファイル」は選択を解除してから始める。
+        let new_file = cx.debug_bounds("ctx-new-file").expect("新規ファイル");
+        cx.simulate_click(new_file.center(), gpui::Modifiers::none());
+        draw_explorer(cx);
+        assert!(
+            selection_of(&workspace, cx).is_empty(),
+            "新規作成は選択を解除する"
+        );
+        cx.simulate_keystrokes("escape");
+        draw_explorer(cx);
+
+        // 複製（dir と中身と a）: dir は中身ごと 1 回・中身を二重に複製しない。できた複製を選ぶ。
+        set_selection(&workspace, vec![dir.clone(), inner.clone(), a.clone()], cx);
+        right_click(tree_row_point(2), cx);
+        let duplicate = cx.debug_bounds("ctx-duplicate").expect("複製");
+        cx.simulate_click(duplicate.center(), gpui::Modifiers::none());
+        draw_explorer(cx);
+        let dir_copy = canonical_root.join("dir copy");
+        let a_copy = canonical_root.join("a copy.txt");
+        assert!(
+            dir_copy.join("inner.txt").is_file(),
+            "フォルダは中身ごと複製される"
+        );
+        assert!(a_copy.is_file());
+        assert!(
+            !dir.join("inner copy.txt").exists(),
+            "中身を二重に複製しない"
+        );
+        let selection = selection_of(&workspace, cx);
+        assert_eq!(selection.len(), 2);
+        assert!(
+            selection.contains(&dir_copy) && selection.contains(&a_copy),
+            "複製を選ぶ"
+        );
+
+        // ⌘Z の 1 手で全部戻る。
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus_explorer(window, cx)
+        });
+        cx.simulate_keystrokes("cmd-z");
+        draw_explorer(cx);
+        assert!(
+            !dir_copy.exists() && !a_copy.exists(),
+            "複製が 1 手で全部戻る"
+        );
+
+        // ⌥⌘C: 2 件以上なら全部のパスを 1 行ずつ（行の並び）。
+        set_selection(&workspace, vec![b.clone(), a.clone()], cx);
+        cx.simulate_keystrokes("cmd-alt-c");
+        let clipboard =
+            cx.update(|_window, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(
+            clipboard,
+            Some(format!("{}\n{}", a.display(), b.display())),
+            "全部のパスを 1 行ずつ"
+        );
+
+        // ⌘⌫: 選んでいる全部（dir と中身と a）をゴミ箱へ → 選択は解除 → ⌘Z の 1 手で全部戻る。
+        let history_len = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, _cx| {
+                workspace
+                    .active_slot()
+                    .map_or(0, |slot| slot.explorer.history.len())
+            })
+        };
+        set_selection(&workspace, vec![dir.clone(), inner.clone(), a.clone()], cx);
+        let steps_before = history_len(cx);
+        cx.simulate_keystrokes("cmd-backspace");
+        draw_explorer(cx);
+        let failures = workspace.read_with(cx, |workspace, _cx| {
+            workspace
+                .notifications
+                .toasts
+                .iter()
+                .map(|toast| toast.text.to_string())
+                .filter(|text| text.contains(&i18n::t!("explorer.trash_failed", "error" => "")))
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            failures.is_empty(),
+            "フォルダと中身を一緒に選んでも失敗しない: {failures:?}"
+        );
+        assert!(!dir.exists() && !a.exists(), "選んでいる全部がゴミ箱へ");
+        assert!(b.exists(), "選んでいないものは残る");
+        assert!(selection_of(&workspace, cx).is_empty(), "ゴミ箱の後は解除");
+        assert_eq!(history_len(cx), steps_before + 1, "まとめて 1 手として積む");
+        // 直前の 1 手の操作の数（見たら積み直す）。
+        let last_step_len = |cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, _window, _cx| {
+                let active = workspace.project_sessions.active;
+                let slot = workspace.project_sessions.slot_mut(active)?;
+                let step = slot.explorer.history.pop()?;
+                let len = step.len();
+                slot.explorer.history.record(step);
+                Some(len)
+            })
+        };
+        assert_eq!(
+            last_step_len(cx),
+            Some(2),
+            "dir と a で 1 手（dir の中身は dir ごと）"
+        );
+        assert!(
+            trash.join("0-dir/inner.txt").is_file() && trash.join("0-a.txt").is_file(),
+            "差し替えたゴミ箱（一時フォルダ）へ入る＝本物のゴミ箱には入らない"
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus_explorer(window, cx)
+        });
+        cx.simulate_keystrokes("cmd-z");
+        draw_explorer(cx);
+        assert!(inner.is_file() && a.is_file(), "⌘Z の 1 手で全部戻る");
+
+        // Delete も同じ（b だけ）→ ⌘Z で戻る。
+        set_selection(&workspace, vec![b.clone()], cx);
+        cx.simulate_keystrokes("delete");
+        draw_explorer(cx);
+        assert!(!b.exists(), "Delete でもゴミ箱へ");
+        assert_eq!(last_step_len(cx), Some(1));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus_explorer(window, cx)
+        });
+        cx.simulate_keystrokes("cmd-z");
+        draw_explorer(cx);
+        assert!(b.is_file(), "⌘Z で戻る");
+
+        // 名前の入力中: ⌘⌫ / Delete は入力欄の文字の削除（ファイルは消えない）。
+        set_selection(&workspace, vec![a.clone(), b.clone()], cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.start_naming(NamingKind::Rename, a.clone(), false, window, cx)
+        });
+        draw_explorer(cx);
+        cx.simulate_keystrokes("end");
+        cx.simulate_keystrokes("cmd-backspace");
+        cx.simulate_keystrokes("delete");
+        draw_explorer(cx);
+        let typed = workspace.read_with(cx, |workspace, cx| workspace.naming_text(cx));
+        assert_eq!(typed.as_deref(), Some(""), "⌘⌫ は入力欄の行頭まで削除");
+        assert!(
+            a.is_file() && b.is_file(),
+            "名前の入力中はファイルを消さない"
+        );
+        cx.simulate_keystrokes("escape");
+        draw_explorer(cx);
+
+        project::redirect_trash_for_tests(None);
+        let _removed = std::fs::remove_dir_all(&root);
+    }
+
+    /// 接続先: 複数の「完全に削除…」は件数と名前の一覧で確かめる（キャンセル・Esc では消えない）。
+    /// ダウンロードは保存先のフォルダを選び、同じ名前があれば 1 本も保存しない。
+    #[gpui::test]
+    fn remote_bulk_delete_asks_with_names_and_download_picks_a_folder(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::workspace::tests::RenderAuditHost;
+        let base = std::env::temp_dir().join(format!(
+            "necoder_explorer_multi_remote_{}",
+            std::process::id()
+        ));
+        if base.exists() {
+            std::fs::remove_dir_all(&base).expect("前回の一時ディレクトリを消す");
+        }
+        std::fs::create_dir_all(base.join("remote/logs")).expect("接続先");
+        std::fs::create_dir_all(base.join("local")).expect("手元");
+        let base = paths::canonicalize(&base).expect("正規化");
+        let remote_root = base.join("remote");
+        let local = base.join("local");
+        let logs = remote_root.join("logs");
+        let app_log = logs.join("app.log");
+        let notes = remote_root.join("notes.txt");
+        std::fs::write(&app_log, "log").expect("app.log");
+        std::fs::write(&notes, "notes").expect("notes.txt");
+        let settings_path = base.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"onboarded":true,"agent_prewarm":false}"#,
+        )
+        .expect("settings");
+        cx.update(|cx| {
+            settings::init(Some(settings_path), None, cx);
+            let bindings = keymap_core::load_bindings(keymap_core::DEFAULT_KEYMAP_JSON, cx)
+                .expect("既定 keymap がロードできる");
+            cx.bind_keys(bindings);
+        });
+        let host: Arc<dyn Host> = Arc::new(RenderAuditHost::new(true));
+        let sources = vec![ProjectSource::new(host, remote_root.clone())];
+        let (workspace, cx) = cx.add_window_view(|_window, cx| {
+            Workspace::new_sources(sources, Theme::dark(), None, cx)
+        });
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            for session in workspace.project_sessions.sessions.iter_mut() {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+        });
+        draw_explorer(cx);
+        workspace.update_in(cx, |workspace, _window, cx| {
+            workspace.toggle_dir(logs.clone(), cx)
+        });
+        draw_explorer(cx);
+        // 行: 0 = logs（開いている）, 1 = logs/app.log, 2 = notes.txt
+        let confirm = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.explorer.read(cx).delete_confirm()
+            })
+        };
+        let open_delete_confirm = |cx: &mut gpui::VisualTestContext| {
+            set_selection(
+                &workspace,
+                vec![logs.clone(), app_log.clone(), notes.clone()],
+                cx,
+            );
+            right_click(tree_row_point(2), cx);
+            let delete = cx.debug_bounds("ctx-trash").expect("完全に削除…");
+            cx.simulate_click(delete.center(), gpui::Modifiers::none());
+            draw_explorer(cx);
+        };
+
+        open_delete_confirm(cx);
+        let asked = confirm(cx).expect("確かめるダイアログが出る");
+        assert_eq!(
+            asked.paths,
+            vec![logs.clone(), notes.clone()],
+            "フォルダの中身はフォルダごと"
+        );
+        assert!(asked.any_dir, "フォルダを含む＝中身ごと消えると言う");
+        let detail = workspace.read_with(cx, |workspace, _cx| {
+            workspace.confirm_detail_text(&asked.paths)
+        });
+        assert_eq!(detail, "logs\nnotes.txt", "名前の一覧を出す");
+        assert!(cx.debug_bounds("explorer-delete-confirm").is_some());
+        // Esc で閉じる（消えない）。
+        cx.simulate_keystrokes("escape");
+        draw_explorer(cx);
+        assert!(confirm(cx).is_none(), "Esc で閉じる");
+        assert!(app_log.is_file() && notes.is_file(), "Esc では消えない");
+        // キャンセルを押す（消えない）。
+        open_delete_confirm(cx);
+        let cancel = cx
+            .debug_bounds("explorer-delete-cancel")
+            .expect("キャンセル");
+        cx.simulate_click(cancel.center(), gpui::Modifiers::none());
+        draw_explorer(cx);
+        assert!(confirm(cx).is_none());
+        assert!(
+            app_log.is_file() && notes.is_file(),
+            "キャンセルでは消えない"
+        );
+
+        // 多い時は先頭の数件と「ほか m 件」。
+        let many: Vec<PathBuf> = (0..8)
+            .map(|index| remote_root.join(format!("{index}.txt")))
+            .collect();
+        let detail = workspace.read_with(cx, |workspace, _cx| workspace.confirm_detail_text(&many));
+        let lines: Vec<&str> = detail.lines().collect();
+        assert_eq!(lines.len(), explorer::CONFIRM_LIST_LIMIT + 1);
+        assert_eq!(
+            lines.last().copied(),
+            Some(i18n::t!("explorer.confirm_more", "n" => 3).as_str())
+        );
+
+        // ダウンロード（2 項目）= 保存先のフォルダを選ぶ → その中へ同じ名前で。
+        set_selection(&workspace, vec![logs.clone(), notes.clone()], cx);
+        right_click(tree_row_point(2), cx);
+        let download = cx.debug_bounds("ctx-download").expect("ダウンロード…");
+        cx.simulate_click(download.center(), gpui::Modifiers::none());
+        draw_explorer(cx);
+        let chosen = local.clone();
+        cx.simulate_path_prompt_response(move |options| {
+            assert!(
+                options.directories && !options.files,
+                "フォルダを選ぶダイアログ"
+            );
+            Some(vec![chosen])
+        });
+        draw_explorer(cx);
+        assert_eq!(
+            std::fs::read_to_string(local.join("logs/app.log"))
+                .ok()
+                .as_deref(),
+            Some("log")
+        );
+        assert_eq!(
+            std::fs::read_to_string(local.join("notes.txt"))
+                .ok()
+                .as_deref(),
+            Some("notes")
+        );
+
+        // もう一度: 同じ名前がある → 1 本も保存しない（中身を変えた notes も上書きしない）。
+        std::fs::write(&notes, "changed").expect("notes を変える");
+        std::fs::remove_dir_all(local.join("logs")).expect("logs を消す");
+        set_selection(&workspace, vec![logs.clone(), notes.clone()], cx);
+        right_click(tree_row_point(2), cx);
+        let download = cx.debug_bounds("ctx-download").expect("ダウンロード…");
+        cx.simulate_click(download.center(), gpui::Modifiers::none());
+        draw_explorer(cx);
+        let chosen = local.clone();
+        cx.simulate_path_prompt_response(move |_options| Some(vec![chosen]));
+        draw_explorer(cx);
+        assert!(
+            !local.join("logs").exists(),
+            "同じ名前があれば 1 本も保存しない"
+        );
+        assert_eq!(
+            std::fs::read_to_string(local.join("notes.txt"))
+                .ok()
+                .as_deref(),
+            Some("notes"),
+            "上書きしない"
+        );
+        let failure = workspace.read_with(cx, |workspace, _cx| {
+            workspace
+                .notifications
+                .toasts
+                .last()
+                .map(|toast| toast.text.to_string())
+                .unwrap_or_default()
+        });
+        assert!(
+            failure.contains(&i18n::t!("explorer.download_failed", "error" => "")),
+            "断ったことを知らせる: {failure}"
+        );
+
+        let _removed = std::fs::remove_dir_all(&base);
     }
 }

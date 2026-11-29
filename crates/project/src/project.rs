@@ -2839,6 +2839,50 @@ pub fn trash_local(path: &Path) -> Result<()> {
     move_to_trash_local(path).map(|_location| ())
 }
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    static TEST_TRASH_FOLDER: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 試験だけ: この thread の [`move_to_trash_local`] を、本物のゴミ箱ではなく `folder` への移動にする
+/// （`None` で元に戻す）。移した先を返すので ⌘Z でも戻せる。手元のファイル操作は UI の thread で
+/// その場で回るので、gpui の試験の thread に掛ければほかの試験には効かない。
+#[cfg(feature = "test-support")]
+pub fn redirect_trash_for_tests(folder: Option<PathBuf>) {
+    TEST_TRASH_FOLDER.with(|cell| *cell.borrow_mut() = folder);
+}
+
+/// [`redirect_trash_for_tests`] が掛かっていれば、`path` をそのフォルダへ（重ならない名前で）移す。
+#[cfg(feature = "test-support")]
+fn trash_into_test_folder(path: &Path) -> Result<Option<PathBuf>> {
+    let Some(folder) = TEST_TRASH_FOLDER.with(|cell| cell.borrow().clone()) else {
+        return Ok(None);
+    };
+    std::fs::create_dir_all(&folder)
+        .with_context(|| format!("試験のゴミ箱を作れない: {}", folder.display()))?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "item".to_string());
+    let mut index = 0usize;
+    let destination = loop {
+        let candidate = folder.join(format!("{index}-{name}"));
+        if candidate.symlink_metadata().is_err() {
+            break candidate;
+        }
+        index += 1;
+    };
+    std::fs::rename(path, &destination).with_context(|| {
+        format!(
+            "試験のゴミ箱へ移せない: {} → {}",
+            path.display(),
+            destination.display()
+        )
+    })?;
+    Ok(Some(destination))
+}
+
 /// [`trash_local`] と同じくゴミ箱へ入れ、**ゴミ箱の中での場所**を返す（⌘Z で戻すため・H30）。
 ///
 /// macOS 15 からの `/usr/bin/trash` は `NSFileManager trashItemAtURL:resultingItemURL:` を呼び、
@@ -2853,6 +2897,10 @@ pub fn move_to_trash_local(path: &Path) -> Result<Option<PathBuf>> {
         "存在しない: {}",
         path.display()
     );
+    #[cfg(feature = "test-support")]
+    if let Some(trashed) = trash_into_test_folder(path)? {
+        return Ok(Some(trashed));
+    }
     #[cfg(windows)]
     let trashed = windows_shell::move_to_recycle_bin(path).map(|()| None);
     #[cfg(not(windows))]

@@ -8,6 +8,11 @@ publish = false
 [lib]
 path = "src/project.rs"
 
+[features]
+# 試験だけ: 手元の「ゴミ箱に入れる」を、試験の一時フォルダへの移動に差し替える
+# （[`redirect_trash_for_tests`]）。出荷するビルドには入れない（workspace の dev-dependencies だけが有効にする）。
+test-support = []
+
 [dependencies]
 child_process.workspace = true
 paths.workspace = true

@@ -565,7 +565,7 @@ impl Workspace {
         let selected = self.tabs.get(self.active_tab).map(|tab| tab.path.clone());
         let active = self.project_sessions.active;
         if let Some(slot) = self.project_sessions.slot_mut(active) {
-            slot.explorer.selected = selected;
+            slot.explorer.selection.set_single(selected);
         }
         self.sync_active_slot();
         self.push_active_diagnostics(cx);
@@ -647,7 +647,7 @@ impl Workspace {
         if let Some(slot) = self.project_sessions.slot_mut(active) {
             if !terminal {
                 slot.explorer.note_opened(&path); // ⌘P の「最近開いた」の先頭へ（D19）
-                slot.explorer.selected = Some(path);
+                slot.explorer.selection.select_only(path);
             }
             // タブ列の位置ではなく、ファイルの並びの中の位置（端末のタブを数えない・O24）。
             slot.active_file = file_position;
