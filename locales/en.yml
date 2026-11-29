@@ -1281,6 +1281,7 @@ explorer:
   ctx_rename: Rename…
   ctx_duplicate: Duplicate
   ctx_trash: Move to trash
+  ctx_delete_permanently: Delete permanently…
   ctx_copy_path: Copy path
   copied_path: "Copied path: %{path}"
   ctx_download: Download…
@@ -1303,6 +1304,11 @@ explorer:
   discard_body_untracked: "This file is untracked, so it goes to the Trash (%{key} restores it)"
   discard_confirm: Discard
   discard_cancel: Cancel
+  delete_title: "Permanently delete “%{name}”?"
+  delete_body: The remote host has no Trash here, so this is deleted right away. This can't be undone.
+  delete_body_dir: Everything inside the folder is deleted too. The remote host has no Trash here, so this can't be undone.
+  delete_confirm: Delete permanently
+  delete_cancel: Cancel
   discard_untracked_remote: Can't clean up untracked files on a remote host (the file was removed from git's index)
   undo_empty: No file operation to undo
   undid_create: "Undid creating “%{name}”"
@@ -1314,6 +1320,7 @@ explorer:
   undo_not_in_trash: "Can't restore “%{name}”: it is no longer in the Trash (emptied, or put back from Finder)"
   undo_exists: "Can't undo: an item named “%{name}” is already there"
   undo_missing: "Can't undo: “%{name}” was not found"
+  undo_not_empty: "Not deleting “%{name}” on undo because it has contents (use Delete permanently… from the right-click menu)"
   undo_dirty: "Not undoing: “%{name}” has unsaved changes (save or close it first)"
   undo_failed: "Couldn't undo: %{error}"
 searchpanel:

@@ -1180,7 +1180,10 @@ impl Workspace {
                 }
             }
             "duplicate" => self.duplicate_entry(target, window, cx),
-            "trash" => self.trash_entry(target, window, cx),
+            "trash" => {
+                let is_dir = target.is_dir();
+                self.trash_entry(target, is_dir, window, cx)
+            }
             "undo" => {
                 self.focus_explorer(window, cx);
                 self.undo_file_operation(&UndoFileOperation, window, cx);

@@ -1442,7 +1442,7 @@ impl Workspace {
                 ));
             }
         }
-        // ── ファイル操作（M10・接続先も。接続先は背景で回す・ゴミ箱は接続先の freedesktop.org のゴミ箱） ──
+        // ── ファイル操作（M10・接続先も。接続先は背景で回す・接続先はゴミ箱を使わず確かめてから完全に削除） ──
         {
             let base = path.clone();
             menu_box = menu_box.child(
@@ -1482,10 +1482,19 @@ impl Workspace {
             );
             let base = path.clone();
             menu_box = menu_box.child(
-                item("ctx-trash", i18n::t!("explorer.ctx_trash")).on_mouse_down(
+                // 接続先はゴミ箱に入れず完全に消す（名前を出して確かめる）ので、文言も変える。
+                item(
+                    "ctx-trash",
+                    if !is_local {
+                        i18n::t!("explorer.ctx_delete_permanently")
+                    } else {
+                        i18n::t!("explorer.ctx_trash")
+                    },
+                )
+                .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
-                        this.trash_entry(base.clone(), window, cx)
+                        this.trash_entry(base.clone(), is_dir, window, cx)
                     }),
                 ),
             );
@@ -1541,29 +1550,79 @@ impl Workspace {
     }
 
     /// 「変更を破棄」の確認（D16）。取り消せない操作なので押した後に一度だけ聞く。
-    /// 既定の強調は安全側（キャンセル）に置く＝勢いで押しても消えない。
     pub(crate) fn render_explorer_discard_confirm(
         &self,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let confirm = self.explorer.read(cx).discard_confirm()?;
-        let theme = self.theme.clone();
-        let name = confirm
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| confirm.path.display().to_string());
-        let relative = self
-            .active_worktree()
-            .and_then(|worktree| confirm.path.strip_prefix(worktree.root()).ok())
-            .map(|relative| relative.display().to_string())
-            .unwrap_or_else(|| confirm.path.display().to_string());
         let body = match confirm.status {
             StatusKind::Untracked | StatusKind::Added => {
                 i18n::t!("explorer.discard_body_untracked", "key" => keymap_core::keystroke_label("cmd-z"))
             }
             _ => i18n::t!("explorer.discard_body"),
         };
+        Some(self.explorer_confirm_dialog(
+            ExplorerConfirmText {
+                title: i18n::t!("explorer.discard_title", "name" => entry_name(&confirm.path)),
+                body,
+                detail: self.project_relative_text(&confirm.path),
+                confirm_id: "explorer-discard-confirm",
+                confirm_label: i18n::t!("explorer.discard_confirm"),
+                cancel_id: "explorer-discard-cancel",
+                cancel_label: i18n::t!("explorer.discard_cancel"),
+            },
+            |this, window, cx| this.confirm_discard(window, cx),
+            |this, cx| this.cancel_discard(cx),
+            cx,
+        ))
+    }
+
+    /// 接続先の「完全に削除…」の確認。接続先はゴミ箱を使わない（取り消せない）ので、消すものの名前と
+    /// project の中の場所を出して聞く。フォルダは中身ごと消えると言う。
+    pub(crate) fn render_explorer_delete_confirm(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let confirm = self.explorer.read(cx).delete_confirm()?;
+        let body = if confirm.is_dir {
+            i18n::t!("explorer.delete_body_dir")
+        } else {
+            i18n::t!("explorer.delete_body")
+        };
+        Some(self.explorer_confirm_dialog(
+            ExplorerConfirmText {
+                title: i18n::t!("explorer.delete_title", "name" => entry_name(&confirm.path)),
+                body,
+                detail: self.project_relative_text(&confirm.path),
+                confirm_id: "explorer-delete-confirm",
+                confirm_label: i18n::t!("explorer.delete_confirm"),
+                cancel_id: "explorer-delete-cancel",
+                cancel_label: i18n::t!("explorer.delete_cancel"),
+            },
+            |this, window, cx| this.confirm_delete(window, cx),
+            |this, cx| this.cancel_delete(cx),
+            cx,
+        ))
+    }
+
+    /// project の根からの場所（根の外なら丸ごと）。確認ダイアログで何を消すかを見せる。
+    fn project_relative_text(&self, path: &Path) -> String {
+        self.active_worktree()
+            .and_then(|worktree| path.strip_prefix(worktree.root()).ok())
+            .map(|relative| relative.display().to_string())
+            .unwrap_or_else(|| path.display().to_string())
+    }
+
+    /// エクスプローラの確認ダイアログ（破棄・完全に削除で共通）。既定の強調は安全側（キャンセル）に
+    /// 置く＝勢いで押しても消えない。外側を押すとキャンセル。
+    fn explorer_confirm_dialog(
+        &self,
+        text: ExplorerConfirmText,
+        on_confirm: fn(&mut Self, &mut Window, &mut Context<Self>),
+        on_cancel: fn(&mut Self, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = self.theme.clone();
         let button = |element_id: &'static str, label: String, primary: bool| {
             div()
                 .id(element_id)
@@ -1601,22 +1660,20 @@ impl Workspace {
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.fg0)
-                    .child(SharedString::from(
-                        i18n::t!("explorer.discard_title", "name" => name),
-                    )),
+                    .child(SharedString::from(text.title)),
             )
             .child(
                 div()
                     .text_size(px(12.))
                     .text_color(theme.fg1)
-                    .child(SharedString::from(body)),
+                    .child(SharedString::from(text.body)),
             )
             .child(
                 div()
                     .text_size(px(11.))
                     .font_family(ui::code_font(cx))
                     .text_color(theme.fg2)
-                    .child(SharedString::from(relative)),
+                    .child(SharedString::from(text.detail)),
             )
             .child(
                 div()
@@ -1625,46 +1682,34 @@ impl Workspace {
                     .gap(px(6.))
                     .pt(px(4.))
                     .child(
-                        button(
-                            "explorer-discard-confirm",
-                            i18n::t!("explorer.discard_confirm"),
-                            false,
-                        )
-                        .on_mouse_down(
+                        button(text.confirm_id, text.confirm_label, false).on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, window, cx| this.confirm_discard(window, cx)),
+                            cx.listener(move |this, _, window, cx| on_confirm(this, window, cx)),
                         ),
                     )
                     .child(
-                        button(
-                            "explorer-discard-cancel",
-                            i18n::t!("explorer.discard_cancel"),
-                            true,
-                        )
-                        .on_mouse_down(
+                        button(text.cancel_id, text.cancel_label, true).on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _window, cx| this.cancel_discard(cx)),
+                            cx.listener(move |this, _, _window, cx| on_cancel(this, cx)),
                         ),
                     ),
             );
-        Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .items_start()
-                .justify_center()
-                .pt(px(140.))
-                .bg(gpui::hsla(0., 0., 0., 0.4))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _window, cx| this.cancel_discard(cx)),
-                )
-                .child(dialog)
-                .into_any_element(),
-        )
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(140.))
+            .bg(gpui::hsla(0., 0., 0., 0.4))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _window, cx| on_cancel(this, cx)),
+            )
+            .child(dialog)
+            .into_any_element()
     }
 
     // プロジェクト横断検索パネル（オーバーレイ・⌘⇧F）。ファイル別に結果をまとめ、クリック/Enter でジャンプ。
@@ -1699,4 +1744,22 @@ fn tree_name_may_be_cut(name: &str, dock_width: f32, depth: usize) -> bool {
     let left = 6.0 + depth as f32 * INDENT + 9.0 + 4.0 + 16.0 + 4.0;
     let right = 8.0 + 30.0;
     text > dock_width - left - right
+}
+
+/// [`Workspace::explorer_confirm_dialog`] に出す文言とボタンの id。
+struct ExplorerConfirmText {
+    title: String,
+    body: String,
+    detail: String,
+    confirm_id: &'static str,
+    confirm_label: String,
+    cancel_id: &'static str,
+    cancel_label: String,
+}
+
+/// 確認の見出しに出す名前（パスの末尾。取れなければパス丸ごと）。
+fn entry_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string())
 }

@@ -40,6 +40,8 @@ impl Workspace {
         }
         if self.explorer.read(cx).discard_confirm().is_some() {
             self.cancel_discard(cx);
+        } else if self.explorer.read(cx).delete_confirm().is_some() {
+            self.cancel_delete(cx);
         } else if self.explorer_context_menu(cx).is_some() {
             self.hide_context_menu(cx);
             cx.notify();
@@ -793,24 +795,102 @@ impl Workspace {
         cx.notify();
     }
 
-    /// OS のゴミ箱へ（完全削除はしない）。開いているタブは先に閉じる。
+    /// 右クリック「ゴミ箱に入れる」（手元）/「完全に削除…」（接続先）。手元はその場で OS のゴミ箱へ
+    /// （⌘Z で戻せるので聞かない）。接続先はゴミ箱を使わず完全に消すので、名前を出して確かめる。
     pub(crate) fn trash_entry(
         &mut self,
         path: PathBuf,
+        is_dir: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.hide_context_menu(cx);
+        let Some(worktree) = self.active_worktree() else {
+            return;
+        };
+        if worktree.is_remote() {
+            let project_index = self.project_sessions.active;
+            self.explorer.update(cx, |explorer, cx| {
+                explorer.set_delete_confirm(
+                    Some(explorer::DeleteConfirm {
+                        path,
+                        is_dir,
+                        project_index,
+                    }),
+                    cx,
+                )
+            });
+            cx.notify();
+            return;
+        }
         if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
             self.close_tab_at(index, window, cx);
         }
         let work_path = path.clone();
         self.run_file_operation(
-            move |host| project::host_file_operations::move_to_trash_on(host, &work_path),
+            move |_host| project::move_to_trash_local(&work_path),
             move |workspace, result, _window, cx| workspace.finish_trash(path, result, cx),
             window,
             cx,
         );
+    }
+
+    pub(crate) fn cancel_delete(&mut self, cx: &mut Context<Self>) {
+        self.explorer
+            .update(cx, |explorer, cx| explorer.set_delete_confirm(None, cx));
+        cx.notify();
+    }
+
+    /// 確認の「完全に削除」: 接続先で中身ごと消す（取り消しの履歴には積まない＝戻せない）。
+    /// 確認を出した後に別の project へ移っていたら消さない（別の接続先の同じパスを消さない）。
+    pub(crate) fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.explorer.read(cx).delete_confirm() else {
+            return;
+        };
+        self.cancel_delete(cx);
+        // project の根そのもの・根の外は消さない（並びが変わって添字が別の project を指した時も外れる）。
+        let still_here = self.active_worktree().is_some_and(|worktree| {
+            worktree.is_remote()
+                && confirm.path.starts_with(worktree.root())
+                && confirm.path != worktree.root()
+        });
+        if confirm.project_index != self.project_sessions.active || !still_here {
+            return;
+        }
+        let path = confirm.path;
+        // 消すもの（フォルダなら配下ごと）の開いているタブは先に閉じる（旧パスへの保存で復活させない）。
+        while let Some(index) = self.tabs.iter().position(|tab| tab.path.starts_with(&path)) {
+            self.close_tab_at(index, window, cx);
+        }
+        let work_path = path.clone();
+        self.run_file_operation(
+            move |host| project::host_file_operations::delete_permanently_on(host, &work_path),
+            move |workspace, result, _window, cx| workspace.finish_delete(path, result, cx),
+            window,
+            cx,
+        );
+    }
+
+    fn finish_delete(&mut self, path: PathBuf, result: anyhow::Result<()>, cx: &mut Context<Self>) {
+        match result {
+            Ok(()) => {
+                let active = self.project_sessions.active;
+                if let Some(slot) = self.project_sessions.slot_mut(active) {
+                    if slot
+                        .explorer
+                        .selected
+                        .as_ref()
+                        .is_some_and(|selected| selected.starts_with(&path))
+                    {
+                        slot.explorer.selected = None;
+                    }
+                }
+                self.refresh_active_explorer(cx);
+                self.refresh_git_status(cx);
+            }
+            Err(error) => self.report_file_operation_failure(&error, cx),
+        }
+        cx.notify();
     }
 
     /// ゴミ箱に入れた結果を反映する（取り消しの履歴・選択・ツリー）。
@@ -2132,6 +2212,9 @@ fn undo_error_message(error: &UndoError) -> String {
         }
         UndoError::SourceMissing { path } => {
             i18n::t!("explorer.undo_missing", "name" => file_label(path))
+        }
+        UndoError::NotEmpty { path } => {
+            i18n::t!("explorer.undo_not_empty", "name" => file_label(path))
         }
         UndoError::Io(error) => i18n::t!("explorer.undo_failed", "error" => format!("{error:#}")),
     }
