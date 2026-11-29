@@ -3214,6 +3214,10 @@ mod tests {
     fn the_menu_and_keys_act_on_every_selected_row(cx: &mut gpui::TestAppContext) {
         let (root, canonical_root, workspace, cx) =
             open_empty_project("necoder_explorer_multi_menu", cx);
+        // 本物のゴミ箱（Windows のごみ箱・Finder のゴミ箱）に触れない: この試験の thread のゴミ箱を
+        // 一時フォルダへの移動に差し替える（移した先が分かるので ⌘Z でも戻る）。
+        let trash = root.join("trash");
+        project::redirect_trash_for_tests(Some(trash.clone()));
         let dir = canonical_root.join("dir");
         let inner = dir.join("inner.txt");
         let a = canonical_root.join("a.txt");
@@ -3340,61 +3344,45 @@ mod tests {
         assert!(b.exists(), "選んでいないものは残る");
         assert!(selection_of(&workspace, cx).is_empty(), "ゴミ箱の後は解除");
         assert_eq!(history_len(cx), steps_before + 1, "まとめて 1 手として積む");
-        // 直前の 1 手の中身（操作の数・ゴミ箱の中の場所が分かっているか）。見たら積み直す。
-        let last_step = |cx: &mut gpui::VisualTestContext| {
+        // 直前の 1 手の操作の数（見たら積み直す）。
+        let last_step_len = |cx: &mut gpui::VisualTestContext| {
             workspace.update_in(cx, |workspace, _window, _cx| {
                 let active = workspace.project_sessions.active;
                 let slot = workspace.project_sessions.slot_mut(active)?;
                 let step = slot.explorer.history.pop()?;
-                let known = step.iter().all(|operation| {
-                    !matches!(operation, FileOperation::Trashed { trashed: None, .. })
-                });
                 let len = step.len();
                 slot.explorer.history.record(step);
-                Some((len, known))
+                Some(len)
             })
         };
-        let (step_len, location_known) = last_step(cx).expect("ゴミ箱の 1 手");
-        assert_eq!(step_len, 2, "dir と a で 1 手（dir の中身は dir ごと）");
+        assert_eq!(
+            last_step_len(cx),
+            Some(2),
+            "dir と a で 1 手（dir の中身は dir ごと）"
+        );
+        assert!(
+            trash.join("0-dir/inner.txt").is_file() && trash.join("0-a.txt").is_file(),
+            "差し替えたゴミ箱（一時フォルダ）へ入る＝本物のゴミ箱には入らない"
+        );
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.focus_explorer(window, cx)
         });
         cx.simulate_keystrokes("cmd-z");
         draw_explorer(cx);
-        if location_known {
-            assert!(inner.is_file() && a.is_file(), "⌘Z の 1 手で全部戻る");
-        } else {
-            // Windows のごみ箱は入れた先の場所が分からず、従来どおり戻せないと知らせる（1 件でも同じ）。
-            // 続きのために作り直す。
-            std::fs::create_dir_all(&dir).expect("dir");
-            std::fs::write(&inner, "inner").expect("inner.txt");
-            std::fs::write(&a, "a").expect("a.txt");
-            workspace.update_in(cx, |workspace, _window, cx| {
-                workspace.refresh_active_explorer(cx)
-            });
-            draw_explorer(cx);
-        }
+        assert!(inner.is_file() && a.is_file(), "⌘Z の 1 手で全部戻る");
 
-        // Delete も同じ（b だけ）。
+        // Delete も同じ（b だけ）→ ⌘Z で戻る。
         set_selection(&workspace, vec![b.clone()], cx);
         cx.simulate_keystrokes("delete");
         draw_explorer(cx);
         assert!(!b.exists(), "Delete でもゴミ箱へ");
-        let (_, location_known) = last_step(cx).expect("ゴミ箱の 1 手");
+        assert_eq!(last_step_len(cx), Some(1));
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.focus_explorer(window, cx)
         });
         cx.simulate_keystrokes("cmd-z");
         draw_explorer(cx);
-        if location_known {
-            assert!(b.is_file());
-        } else {
-            std::fs::write(&b, "b").expect("b.txt");
-            workspace.update_in(cx, |workspace, _window, cx| {
-                workspace.refresh_active_explorer(cx)
-            });
-            draw_explorer(cx);
-        }
+        assert!(b.is_file(), "⌘Z で戻る");
 
         // 名前の入力中: ⌘⌫ / Delete は入力欄の文字の削除（ファイルは消えない）。
         set_selection(&workspace, vec![a.clone(), b.clone()], cx);
@@ -3415,6 +3403,7 @@ mod tests {
         cx.simulate_keystrokes("escape");
         draw_explorer(cx);
 
+        project::redirect_trash_for_tests(None);
         let _removed = std::fs::remove_dir_all(&root);
     }
 
