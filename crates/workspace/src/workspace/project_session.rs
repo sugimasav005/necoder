@@ -695,6 +695,7 @@ impl Workspace {
                 is_dir: true,
                 background: false,
                 position: point(px(120.0), px(210.0)),
+                targets: vec![slot.worktree.root().to_path_buf()],
             })
         });
         // 開発用: NECODER_SEARCH_PANEL=1 で「fn」を横断検索した結果パネルを開いた状態で撮る。

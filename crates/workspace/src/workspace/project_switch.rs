@@ -155,6 +155,13 @@ impl Workspace {
             .contains_focus(window, cx);
         // 編隊モードは全 session のパネルが描画され続ける（フォーカスは迷子にならない）ので触らない。
         let follow_focus = !self.chrome.fleet_mode && !self.chrome_owns_focus(window);
+        // エクスプローラの選択は project ごとのもの。切り替えたら解除する（戻った時に前の複数選択へ
+        // ⌘⌫ が効かないように。行き先は開いているタブのファイルを選び直す）。
+        for index in [self.project_sessions.active, active] {
+            if let Some(slot) = self.project_sessions.slot_mut(index) {
+                slot.explorer.selection.clear();
+            }
+        }
         self.project_sessions.active = active;
         self.load_active_slot(window, cx);
         // 編隊は「このリポジトリの編隊」。跨いだらグリッドを行き先のものへ差し替える。

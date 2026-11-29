@@ -74,6 +74,10 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("editor::Cancel", "key.cancel"),
     // ── エクスプローラ ──
     ("workspace::UndoFileOperation", "key.undo_file_operation"),
+    (
+        "workspace::DeleteExplorerSelection",
+        "key.delete_explorer_selection",
+    ),
     // ── AI チャット ──
     ("agent::SubmitPrompt", "key.submit_prompt"),
     ("agent::CloseActiveThread", "key.close_active_thread"),

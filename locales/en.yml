@@ -1282,6 +1282,15 @@ explorer:
   ctx_duplicate: Duplicate
   ctx_trash: Move to trash
   ctx_delete_permanently: Delete permanently…
+  ctx_duplicate_many: "Duplicate %{n} items"
+  ctx_trash_many: "Move %{n} items to trash"
+  ctx_delete_permanently_many: "Delete %{n} items permanently…"
+  ctx_download_many: "Download %{n} items…"
+  ctx_stage_many: "Stage %{n} files"
+  ctx_discard_many: "Discard changes to %{n} files…"
+  copied_paths: "Copied %{n} paths"
+  download_folder_prompt: Choose a folder to save into
+  downloading_many: "Downloading %{n} items…"
   ctx_copy_path: Copy path
   copied_path: "Copied path: %{path}"
   ctx_download: Download…
@@ -1302,11 +1311,15 @@ explorer:
   discard_title: "Discard changes to “%{name}”?"
   discard_body: Restores the last committed version, including staged changes. This can't be undone.
   discard_body_untracked: "This file is untracked, so it goes to the Trash (%{key} restores it)"
+  discard_title_many: "Discard changes to %{n} files?"
+  discard_body_many_untracked: "Restores the last committed version. Untracked files go to the Trash (%{key} restores them); everything else can't be undone."
+  confirm_more: "and %{n} more"
   discard_confirm: Discard
   discard_cancel: Cancel
   delete_title: "Permanently delete “%{name}”?"
   delete_body: The remote host has no Trash here, so this is deleted right away. This can't be undone.
   delete_body_dir: Everything inside the folder is deleted too. The remote host has no Trash here, so this can't be undone.
+  delete_title_many: "Permanently delete %{n} items?"
   delete_confirm: Delete permanently
   delete_cancel: Cancel
   discard_untracked_remote: Can't clean up untracked files on a remote host (the file was removed from git's index)
@@ -1921,6 +1934,7 @@ key:
   section_global: Global
   section_explorer: Explorer
   undo_file_operation: Undo file operation
+  delete_explorer_selection: Move selected items to trash (delete permanently on a remote host)
   backspace: Delete backward
   delete: Delete forward
   newline: New line

@@ -332,6 +332,9 @@ actions!(
         ToggleWebInspector,
         // エクスプローラのファイル操作を 1 手戻す（⌘Z・Explorer コンテキストだけ・H30）。
         UndoFileOperation,
+        // エクスプローラで選んでいる全部をゴミ箱へ（接続先は確かめてから完全に削除・⌘⌫ / Delete・
+        // Explorer コンテキストだけ）。
+        DeleteExplorerSelection,
         // アクティブな HTML ファイルを内蔵の配信で Web タブに開く（Design Mode が使える）。
         OpenHtmlInWebTab,
     ]
@@ -2567,6 +2570,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(Self::open_file_finder))
             .on_action(cx.listener(Self::undo_file_operation))
+            .on_action(cx.listener(Self::delete_explorer_selection))
             .on_action(cx.listener(Self::open_project_switcher))
             .on_action(cx.listener(Self::open_project_search))
             .on_action(cx.listener(Self::open_buffer_search))
@@ -5052,7 +5056,7 @@ mod tests {
         cx.simulate_click(empty, gpui::Modifiers::none());
         let menu_target = project.join("a.txt");
         workspace.update_in(cx, |workspace, _window, cx| {
-            workspace.show_context_menu(menu_target, false, empty, cx)
+            workspace.show_context_menu(menu_target.clone(), false, vec![menu_target], empty, cx)
         });
         cx.simulate_keystrokes("escape");
         let menu_open = workspace.read_with(cx, |workspace, cx| {

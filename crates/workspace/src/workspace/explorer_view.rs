@@ -286,7 +286,7 @@ impl Workspace {
         };
         let theme = self.theme.clone();
         let color = slot.color;
-        let selected = slot.explorer.selected.clone();
+        let selection = &slot.explorer.selection;
         let git_status = &self.repository.status;
         let root = slot.worktree.root().to_path_buf(); // ドラッグ時の @メンション相対パス用
         range
@@ -297,7 +297,7 @@ impl Workspace {
                     .get(*index)
                     .map(|row| {
                         self.render_tree_row(
-                            slot, *index, row, &theme, color, &selected, git_status, &root, cx,
+                            slot, *index, row, &theme, color, selection, git_status, &root, cx,
                         )
                     })
                     .unwrap_or_else(|| div().h(ui::row_height(cx, ROW_HEIGHT)).into_any_element()),
@@ -318,19 +318,19 @@ impl Workspace {
         row: &TreeRow,
         theme: &Theme,
         color: Hsla,
-        selected: &Option<PathBuf>,
+        selection: &explorer::Selection,
         git_status: &HashMap<PathBuf, StatusKind>,
         root: &Path,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = theme.clone();
-        let selected = selected.clone();
         let root = root.to_path_buf();
         let is_local = !slot.worktree.is_remote();
         {
             let path = row.path.clone();
             let is_dir = row.is_dir;
-            let is_selected = selected.as_ref() == Some(&row.path);
+            // 複数を選んでいれば全部に同じ見た目（bg3 + 左バー）を出す。
+            let is_selected = selection.contains(&row.path);
             // git 色分け: ファイルは自身の状態、フォルダは配下に変更があれば ● を出す。
             let file_status = if is_dir {
                 None
@@ -465,6 +465,15 @@ impl Workspace {
                 // 発火してしまう（Finder 風移動の癖になる）。gpui はドラッグが成立（2px）すると
                 // クリック合成を破棄するので、on_click ならドラッグ時に誤発火しない。
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    // ⌘（Windows は Ctrl）/ Shift 付き = 選択だけを変える（開かない・開閉しない）。
+                    if this.modified_click_explorer_entry(
+                        path.clone(),
+                        event.modifiers(),
+                        window,
+                        cx,
+                    ) {
+                        return;
+                    }
                     if is_dir {
                         // フォルダも押したら選択にする（⌥⌘C でコピーされるのは選択＝最後に押した項目）。
                         this.select_explorer_entry(path.clone());
@@ -512,7 +521,8 @@ impl Workspace {
             .unwrap_or_else(|| slot.worktree.root().to_path_buf());
         // controller refresh が事前構築した cache だけを読む。cache miss は空表示で、I/O はしない。
         let entries = slot.listed_dir(&dir);
-        let selected = slot.explorer.selected.clone();
+        // アイコン表示は 1 件だけを選ぶ（複数の選択はツリーだけ）。
+        let selected = slot.explorer.selection.primary().cloned();
         // インライン命名: 新規 = フォルダの後ろ・ファイルの先頭のセル（新規フォルダは先頭）・名前の変更 = 対象のセルの代わり（`start_naming` が
         // 作る場所へ入ってから始めるので、新規の入力はいつもこのフォルダに出る）。
         let naming = self.explorer_naming(cx);
@@ -1182,6 +1192,13 @@ impl Workspace {
         let path = menu.path.clone();
         let is_dir = menu.is_dir;
         let position = menu.position;
+        // 選んでいる全部に効く項目の対象（選んでいない行を右クリックした時は、その行だけ）。
+        let targets = if menu.targets.is_empty() {
+            vec![path.clone()]
+        } else {
+            menu.targets.clone()
+        };
+        let count = targets.len();
 
         let item = move |id: &'static str, label: String| {
             div()
@@ -1360,36 +1377,47 @@ impl Workspace {
         // 破棄は取り消せないので確認を挟む。未追跡・add しただけのファイルは git に戻す先が無く
         // ゴミ箱へ入れる（local のみ）ので、remote では HEAD へ戻せるもの（変更・削除）だけに出す。
         // 競合中のファイルは破棄を出さない（どちらを残すかは人が決める・ステージ = 解決済みの印）。
-        let change = if is_dir {
-            None
-        } else {
-            self.repository.status.get(&path).copied()
-        };
-        if let Some(status) = change {
-            let stage_path = path.clone();
-            menu_box = menu_box.child(
-                item("ctx-stage", i18n::t!("explorer.ctx_stage")).on_mouse_down(
+        // 複数を選んでいれば、対象のうち変更のあるファイルだけに効かせる（どれかが条件を満たせば出す）。
+        let changes: Vec<(PathBuf, StatusKind)> = targets
+            .iter()
+            .filter_map(|target| {
+                self.repository
+                    .status
+                    .get(target)
+                    .map(|status| (target.clone(), *status))
+            })
+            .collect();
+        if !changes.is_empty() {
+            let stage_paths: Vec<PathBuf> = changes.iter().map(|(path, _)| path.clone()).collect();
+            let label = match stage_paths.len() {
+                1 => i18n::t!("explorer.ctx_stage"),
+                n => i18n::t!("explorer.ctx_stage_many", "n" => n),
+            };
+            menu_box = menu_box.child(item("ctx-stage", label).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _window, cx| {
+                    this.stage_from_explorer(stage_paths.clone(), cx)
+                }),
+            ));
+            let discardable: Vec<(PathBuf, StatusKind)> = changes
+                .into_iter()
+                .filter(|(_, status)| match status {
+                    StatusKind::Conflicted => false,
+                    StatusKind::Modified | StatusKind::Deleted => true,
+                    StatusKind::Added | StatusKind::Untracked => is_local,
+                })
+                .collect();
+            if !discardable.is_empty() {
+                let label = match discardable.len() {
+                    1 => i18n::t!("explorer.ctx_discard"),
+                    n => i18n::t!("explorer.ctx_discard_many", "n" => n),
+                };
+                menu_box = menu_box.child(item("ctx-discard", label).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _window, cx| {
-                        this.stage_from_explorer(stage_path.clone(), cx)
+                        this.ask_discard(discardable.clone(), cx)
                     }),
-                ),
-            );
-            let discardable = match status {
-                StatusKind::Conflicted => false,
-                StatusKind::Modified | StatusKind::Deleted => true,
-                StatusKind::Added | StatusKind::Untracked => is_local,
-            };
-            if discardable {
-                let discard_path = path.clone();
-                menu_box = menu_box.child(
-                    item("ctx-discard", i18n::t!("explorer.ctx_discard")).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _window, cx| {
-                            this.ask_discard(discard_path.clone(), status, cx)
-                        }),
-                    ),
-                );
+                ));
             }
         }
         // ── 既定アプリで開く / Finder で表示（ローカルのみ・シングルクリックで代替できない操作） ──
@@ -1416,15 +1444,17 @@ impl Workspace {
         // ── 接続先とのファイルの受け渡し（O37・remote のみ）: 手元へ保存 / 手元から送る。
         // 送る先はフォルダならその中・ファイルなら同じフォルダ（ルート直下へはファイルの行から）。
         if !is_local {
-            let download_path = path.clone();
-            menu_box = menu_box.child(
-                item("ctx-download", i18n::t!("explorer.ctx_download")).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _window, cx| {
-                        this.download_entry(download_path.clone(), cx)
-                    }),
-                ),
-            );
+            let download_paths = targets.clone();
+            let label = match count {
+                1 => i18n::t!("explorer.ctx_download"),
+                n => i18n::t!("explorer.ctx_download_many", "n" => n),
+            };
+            menu_box = menu_box.child(item("ctx-download", label).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _window, cx| {
+                    this.download_entries(download_paths.clone(), cx)
+                }),
+            ));
             let (upload_dir, label) = if is_dir {
                 (Some(path.clone()), i18n::t!("explorer.ctx_upload_into"))
             } else {
@@ -1443,25 +1473,29 @@ impl Workspace {
             }
         }
         // ── ファイル操作（M10・接続先も。接続先は背景で回す・接続先はゴミ箱を使わず確かめてから完全に削除） ──
+        // 新規ファイル / 新規フォルダは選択を解除してから、右クリックした場所に作る（作ったものを選ぶ）。
         {
-            let base = path.clone();
-            menu_box = menu_box.child(
-                item("ctx-new-file", i18n::t!("explorer.ctx_new_file")).on_mouse_down(
+            for (id, label, kind) in [
+                (
+                    "ctx-new-file",
+                    i18n::t!("explorer.ctx_new_file"),
+                    NamingKind::NewFile,
+                ),
+                (
+                    "ctx-new-dir",
+                    i18n::t!("explorer.ctx_new_dir"),
+                    NamingKind::NewDir,
+                ),
+            ] {
+                let base = path.clone();
+                menu_box = menu_box.child(item(id, label).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
-                        this.start_naming(NamingKind::NewFile, base.clone(), is_dir, window, cx)
+                        this.clear_explorer_selection();
+                        this.start_naming(kind, base.clone(), is_dir, window, cx)
                     }),
-                ),
-            );
-            let base = path.clone();
-            menu_box = menu_box.child(
-                item("ctx-new-dir", i18n::t!("explorer.ctx_new_dir")).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        this.start_naming(NamingKind::NewDir, base.clone(), is_dir, window, cx)
-                    }),
-                ),
-            );
+                ));
+            }
             let base = path.clone();
             menu_box = menu_box.child(
                 item("ctx-rename", i18n::t!("explorer.ctx_rename")).on_mouse_down(
@@ -1471,33 +1505,31 @@ impl Workspace {
                     }),
                 ),
             );
-            let base = path.clone();
-            menu_box = menu_box.child(
-                item("ctx-duplicate", i18n::t!("explorer.ctx_duplicate")).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        this.duplicate_entry(base.clone(), window, cx)
-                    }),
-                ),
-            );
-            let base = path.clone();
-            menu_box = menu_box.child(
-                // 接続先はゴミ箱に入れず完全に消す（名前を出して確かめる）ので、文言も変える。
-                item(
-                    "ctx-trash",
-                    if !is_local {
-                        i18n::t!("explorer.ctx_delete_permanently")
-                    } else {
-                        i18n::t!("explorer.ctx_trash")
-                    },
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        this.trash_entry(base.clone(), is_dir, window, cx)
-                    }),
-                ),
-            );
+            let duplicate_paths = targets.clone();
+            let label = match count {
+                1 => i18n::t!("explorer.ctx_duplicate"),
+                n => i18n::t!("explorer.ctx_duplicate_many", "n" => n),
+            };
+            menu_box = menu_box.child(item("ctx-duplicate", label).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.duplicate_entries(duplicate_paths.clone(), window, cx)
+                }),
+            ));
+            let trash_paths = targets.clone();
+            // 接続先はゴミ箱に入れず完全に消す（名前を出して確かめる）ので、文言も変える。
+            let label = match (is_local, count) {
+                (true, 1) => i18n::t!("explorer.ctx_trash"),
+                (true, n) => i18n::t!("explorer.ctx_trash_many", "n" => n),
+                (false, 1) => i18n::t!("explorer.ctx_delete_permanently"),
+                (false, n) => i18n::t!("explorer.ctx_delete_permanently_many", "n" => n),
+            };
+            menu_box = menu_box.child(item("ctx-trash", label).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.trash_entries(trash_paths.clone(), window, cx)
+                }),
+            ));
         }
         let copy_path = path.clone();
         menu_box = menu_box.child(
@@ -1555,17 +1587,27 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let confirm = self.explorer.read(cx).discard_confirm()?;
-        let body = match confirm.status {
-            StatusKind::Untracked | StatusKind::Added => {
-                i18n::t!("explorer.discard_body_untracked", "key" => keymap_core::keystroke_label("cmd-z"))
-            }
-            _ => i18n::t!("explorer.discard_body"),
+        // 未追跡・add しただけのものが入っていれば、ゴミ箱へ入る（⌘Z で戻せる）と言う。
+        let any_untracked = confirm
+            .items
+            .iter()
+            .any(|(_, status)| matches!(status, StatusKind::Untracked | StatusKind::Added));
+        let key = keymap_core::keystroke_label("cmd-z");
+        let body = match (confirm.items.len(), any_untracked) {
+            (_, false) => i18n::t!("explorer.discard_body"),
+            (1, true) => i18n::t!("explorer.discard_body_untracked", "key" => key),
+            (_, true) => i18n::t!("explorer.discard_body_many_untracked", "key" => key),
+        };
+        let paths: Vec<PathBuf> = confirm.items.iter().map(|(path, _)| path.clone()).collect();
+        let title = match paths.as_slice() {
+            [single] => i18n::t!("explorer.discard_title", "name" => entry_name(single)),
+            _ => i18n::t!("explorer.discard_title_many", "n" => paths.len()),
         };
         Some(self.explorer_confirm_dialog(
             ExplorerConfirmText {
-                title: i18n::t!("explorer.discard_title", "name" => entry_name(&confirm.path)),
+                title,
                 body,
-                detail: self.project_relative_text(&confirm.path),
+                detail: self.confirm_detail_text(&paths),
                 confirm_id: "explorer-discard-confirm",
                 confirm_label: i18n::t!("explorer.discard_confirm"),
                 cancel_id: "explorer-discard-cancel",
@@ -1584,16 +1626,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let confirm = self.explorer.read(cx).delete_confirm()?;
-        let body = if confirm.is_dir {
+        let body = if confirm.any_dir {
             i18n::t!("explorer.delete_body_dir")
         } else {
             i18n::t!("explorer.delete_body")
         };
+        let title = match confirm.paths.as_slice() {
+            [single] => i18n::t!("explorer.delete_title", "name" => entry_name(single)),
+            _ => i18n::t!("explorer.delete_title_many", "n" => confirm.paths.len()),
+        };
         Some(self.explorer_confirm_dialog(
             ExplorerConfirmText {
-                title: i18n::t!("explorer.delete_title", "name" => entry_name(&confirm.path)),
+                title,
                 body,
-                detail: self.project_relative_text(&confirm.path),
+                detail: self.confirm_detail_text(&confirm.paths),
                 confirm_id: "explorer-delete-confirm",
                 confirm_label: i18n::t!("explorer.delete_confirm"),
                 cancel_id: "explorer-delete-cancel",
@@ -1603,6 +1649,19 @@ impl Workspace {
             |this, cx| this.cancel_delete(cx),
             cx,
         ))
+    }
+
+    /// 確認ダイアログの下に出す、対象の場所の一覧（1 行に 1 つ）。多い時は先頭の数件と「ほか m 件」。
+    pub(crate) fn confirm_detail_text(&self, paths: &[PathBuf]) -> String {
+        let names: Vec<String> = paths
+            .iter()
+            .map(|path| self.project_relative_text(path))
+            .collect();
+        let (mut lines, rest) = explorer::confirm_list(&names);
+        if rest > 0 {
+            lines.push(i18n::t!("explorer.confirm_more", "n" => rest));
+        }
+        lines.join("\n")
     }
 
     /// project の根からの場所（根の外なら丸ごと）。確認ダイアログで何を消すかを見せる。
@@ -1626,6 +1685,7 @@ impl Workspace {
         let button = |element_id: &'static str, label: String, primary: bool| {
             div()
                 .id(element_id)
+                .debug_selector(move || element_id.to_string())
                 .px(px(12.))
                 .py(px(5.))
                 .rounded(px(6.))

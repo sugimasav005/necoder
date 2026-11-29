@@ -181,6 +181,104 @@ pub fn download_to_on(host: &dyn Host, source: &Path, target: &Path) -> Result<T
     Ok(summary)
 }
 
+/// `host` の `sources`（ファイル / フォルダ・複数）を、手元の `target_dir` の中へ同じ名前で保存する
+/// （右クリックの「n 項目をダウンロード…」）。
+///
+/// - 保存先に同じ名前があれば（選んだもの同士で名前が重なっても）**1 本も保存せずに**断る（上書きしない）。
+/// - 上限（[`MAX_TRANSFER_FILES`] 件・[`MAX_TRANSFER_FILE_BYTES`]）は**全部の合計**で数える。
+/// - 全部を読んでから書く（途中まで保存して止まった、を作らない）。
+pub fn download_many_into_on(
+    host: &dyn Host,
+    sources: &[PathBuf],
+    target_dir: &Path,
+) -> Result<TransferSummary> {
+    // ① 名前と保存先（同じ名前を断る）。
+    let mut items: Vec<(PathBuf, PathBuf, host::HostMetadata)> = Vec::new();
+    for source in sources {
+        let name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .with_context(|| format!("名前が取れない: {}", source.display()))?;
+        if !is_plain_name(&name) {
+            bail!("手元で使えない名前: {name}");
+        }
+        let target = target_dir.join(&name);
+        if target.symlink_metadata().is_ok() {
+            bail!("既に存在する: {}", target.display());
+        }
+        if items.iter().any(|(_, other, _)| *other == target) {
+            bail!("同じ名前が 2 つある: {name}");
+        }
+        let metadata = host
+            .metadata(source)
+            .with_context(|| format!("読めない: {}", source.display()))?;
+        items.push((source.clone(), target, metadata));
+    }
+    // ② たどって数える（合計の件数で断る）。
+    let mut remote_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut directories: Vec<PathBuf> = Vec::new();
+    let mut skipped = 0;
+    let mut planned_bytes: u64 = 0;
+    for (source, target, metadata) in &items {
+        if !metadata.is_dir {
+            planned_bytes = planned_bytes.saturating_add(metadata.len);
+            remote_files.push((source.clone(), target.clone()));
+        } else {
+            let plan = plan_remote_folder(host, source)?;
+            skipped += plan.skipped;
+            directories.push(target.clone());
+            directories.extend(
+                plan.empty_directories
+                    .iter()
+                    .map(|relative| join_relative(target, relative)),
+            );
+            remote_files.extend(
+                plan.files
+                    .iter()
+                    .map(|(relative, _)| (host.join_path(source, relative), target.join(relative))),
+            );
+        }
+        if remote_files.len() > MAX_TRANSFER_FILES {
+            bail!("ファイルが多すぎる（合計 {MAX_TRANSFER_FILES} 件まで）");
+        }
+        if planned_bytes > MAX_TRANSFER_FILE_BYTES {
+            bail!(
+                "大きすぎる（合計 {} MB まで）",
+                MAX_TRANSFER_FILE_BYTES / 1024 / 1024
+            );
+        }
+    }
+    // ③ 全部を読む（大きさは読んだ合計で数える・接続先のフォルダの中は大きさが前もって分からない）。
+    let mut contents: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(remote_files.len());
+    let mut total_bytes: u64 = 0;
+    for (remote, local) in remote_files {
+        let content = host
+            .read_file(&remote)
+            .with_context(|| format!("受け取れない: {}", remote.display()))?;
+        total_bytes = total_bytes.saturating_add(content.bytes.len() as u64);
+        if total_bytes > MAX_TRANSFER_FILE_BYTES {
+            bail!(
+                "大きすぎる（合計 {} MB まで）",
+                MAX_TRANSFER_FILE_BYTES / 1024 / 1024
+            );
+        }
+        contents.push((local, content.bytes));
+    }
+    // ④ 書く。
+    for directory in &directories {
+        std::fs::create_dir_all(directory)
+            .with_context(|| format!("作れない: {}", directory.display()))?;
+    }
+    for (local, bytes) in &contents {
+        write_local_file(local, bytes)?;
+    }
+    Ok(TransferSummary {
+        files: contents.len(),
+        bytes: total_bytes,
+        skipped,
+    })
+}
+
 /// フォルダをたどった結果（相対パス）。
 #[derive(Debug, Default)]
 struct FolderPlan {
@@ -456,6 +554,48 @@ mod tests {
         for name in ["", ".", "..", "../x", "a/b", "/etc/passwd"] {
             assert!(!is_plain_name(name), "{name:?}");
         }
+    }
+
+    /// 複数のダウンロード: 選んだフォルダの中へ同じ名前で保存する。保存先に同じ名前があれば 1 本も
+    /// 保存しない。上限は合計で数える。
+    #[test]
+    fn many_are_downloaded_into_a_folder_and_a_clash_saves_nothing() {
+        let (local, remote) = scratch("download_many");
+        std::fs::create_dir_all(remote.join("logs/old")).unwrap();
+        std::fs::write(remote.join("logs/a.log"), "a").unwrap();
+        std::fs::write(remote.join("logs/old/b.log"), "bb").unwrap();
+        std::fs::write(remote.join("notes.txt"), "notes").unwrap();
+        let host = LocalHost::shared();
+        let sources = vec![remote.join("logs"), remote.join("notes.txt")];
+        let summary = download_many_into_on(host.as_ref(), &sources, &local).unwrap();
+        assert_eq!(summary.files, 3);
+        assert_eq!(summary.bytes, 8);
+        assert_eq!(
+            std::fs::read_to_string(local.join("logs/old/b.log")).unwrap(),
+            "bb"
+        );
+        assert_eq!(
+            std::fs::read_to_string(local.join("notes.txt")).unwrap(),
+            "notes"
+        );
+
+        // もう一度: notes.txt が既にある → 何も書かない（other.txt も作られない）。
+        std::fs::write(remote.join("other.txt"), "other").unwrap();
+        let again = vec![remote.join("other.txt"), remote.join("notes.txt")];
+        let error = download_many_into_on(host.as_ref(), &again, &local).unwrap_err();
+        assert!(format!("{error:#}").contains("既に存在する"), "{error:#}");
+        assert!(
+            !local.join("other.txt").exists(),
+            "断った時は 1 本も保存しない"
+        );
+
+        // 選んだもの同士で名前が重なる。
+        std::fs::create_dir_all(remote.join("x")).unwrap();
+        std::fs::write(remote.join("x/other.txt"), "x").unwrap();
+        let clash = vec![remote.join("other.txt"), remote.join("x/other.txt")];
+        assert!(download_many_into_on(host.as_ref(), &clash, &local).is_err());
+        assert!(!local.join("other.txt").exists());
+        cleanup(&local);
     }
 
     #[test]

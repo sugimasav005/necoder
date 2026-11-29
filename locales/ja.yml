@@ -1283,6 +1283,15 @@ explorer:
   ctx_duplicate: 複製
   ctx_trash: ゴミ箱に入れる
   ctx_delete_permanently: 完全に削除…
+  ctx_duplicate_many: "%{n} 項目を複製"
+  ctx_trash_many: "%{n} 項目をゴミ箱に入れる"
+  ctx_delete_permanently_many: "%{n} 項目を完全に削除…"
+  ctx_download_many: "%{n} 項目をダウンロード…"
+  ctx_stage_many: "%{n} 件をステージ"
+  ctx_discard_many: "%{n} 件の変更を破棄…"
+  copied_paths: "%{n} 件のパスをコピーしました"
+  download_folder_prompt: 保存先のフォルダを選択
+  downloading_many: "%{n} 項目をダウンロードしています…"
   ctx_copy_path: パスをコピー
   copied_path: "パスをコピーしました: %{path}"
   ctx_download: ダウンロード…
@@ -1303,11 +1312,15 @@ explorer:
   discard_title: "「%{name}」の変更を破棄しますか？"
   discard_body: "最後のコミットの内容に戻します。ステージ済みの変更も失われます。この操作は取り消せません。"
   discard_body_untracked: "未追跡のファイルのため、ゴミ箱に移動します（%{key} で元に戻せます）"
+  discard_title_many: "%{n} 件のファイルの変更を破棄しますか？"
+  discard_body_many_untracked: "最後のコミットの内容に戻します。未追跡のファイルはゴミ箱に移動します（%{key} で元に戻せます）。それ以外は取り消せません。"
+  confirm_more: "ほか %{n} 件"
   discard_confirm: 破棄する
   discard_cancel: キャンセル
   delete_title: "「%{name}」を完全に削除しますか？"
   delete_body: "接続先ではゴミ箱を使わずに削除します。この操作は取り消せません。"
   delete_body_dir: "フォルダの中身もすべて削除します。接続先ではゴミ箱を使わないため、この操作は取り消せません。"
+  delete_title_many: "%{n} 項目を完全に削除しますか？"
   delete_confirm: 完全に削除
   delete_cancel: キャンセル
   discard_untracked_remote: "リモートでは未追跡のファイルを削除できません（git の管理対象からは外しました）"
@@ -1922,6 +1935,7 @@ key:
   section_global: グローバル
   section_explorer: エクスプローラ
   undo_file_operation: ファイル操作を取り消す
+  delete_explorer_selection: 選んでいる項目をゴミ箱に入れる（接続先は完全に削除）
   backspace: 前の文字を削除
   delete: 次の文字を削除
   newline: 改行
