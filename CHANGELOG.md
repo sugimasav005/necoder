@@ -5,6 +5,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ## [Unreleased]
 
+### Fixed
+
+- **Windows: HTML preview, Web tabs and PDF tabs were blank.** The page was loaded, but necoder's own drawing surface was composited on top of it. necoder now turns off GPUI's DirectComposition on Windows (`GPUI_DISABLE_DIRECT_COMPOSITION=1`), so the page shows. If you set `GPUI_DISABLE_DIRECT_COMPOSITION` yourself, your value is used.
+
+### 日本語
+
+### 修正
+
+- **Windows で HTML のプレビュー・Web タブ・PDF タブが空になっていました。** ページは読み込まれていましたが、necoder 自身の描画面がその上に重なっていました。Windows では GPUI の DirectComposition を止める（`GPUI_DISABLE_DIRECT_COMPOSITION=1`）ようにし、ページが見えるようにしました。`GPUI_DISABLE_DIRECT_COMPOSITION` を自分で設定しているときは、その値を使います。
+
 ## [0.1.41] - 2026-11-26
 
 Two Windows crashes are fixed: opening a localhost link, and sending to a thread in a window with no project. Opening a remote folder as a project from a Windows client works again.
