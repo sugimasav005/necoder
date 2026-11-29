@@ -4536,3 +4536,12 @@
 - 残: GUI はこのマシンでビルドできない（`metal` が無い）ので、アプリ本体での確認はしていない。0.108.1 で本物の「接続」の宛先（z.ai など）に繋いだ時のモデルの選択肢は未確認。`probe_providers` の宛先。本人の環境の上書き（launchd の plist）を外すかどうか。
 - 追記（同日）: 本人の指示で、11-13 から未コミットだった 2 件（会話の文字サイズの設定・Codex をスレッドのモデルで起こす）も同じ版（v0.1.40）に入れる。この 2 件の日誌は無い（中身は CHANGELOG・UI-SPEC・ARCHITECTURE）。試験 `a_dead_claude_executable_override_does_not_stop_the_session` の偽エージェントは「空か未設定」を見る（Windows は空の値の変数を子へ見せないことがある）。
 
+## 2026-11-29 — Windows で HTML プレビュー・Web タブ・PDF タブが空の面になる
+
+- 発端: Windows で HTML プレビューを開いても中身が出ない（同じ `webview_view` を使う Web タブ・PDF タブも同じ）。
+- 原因: gpui_windows（rev b2d9c2e）は DirectComposition の合成先を `CreateTargetForHwnd(hwnd, true)`＝**topmost** で作る（`gpui_windows/src/directx_renderer.rs:920`）。wry の `build_as_child` で差し込んだ WebView2 の子窓の**上**に GPUI の不透明な面が合成され、WebView は正しい位置・大きさで動いている（`WRY_WEBVIEW` / `Chrome_RenderWidgetHostHWND` が visible）のに見えない。`GPUI_DISABLE_DIRECT_COMPOSITION=1` で起動すると出る。
+- 直し: `crates/necoder/src/main.rs` の `disable_direct_composition_for_webviews`（`cfg(windows)` だけ）。`application()` の直前に `GPUI_DISABLE_DIRECT_COMPOSITION=1` を立て、gpui が読み終えたら（`WindowsPlatform::new` が 1 回だけ読む）消す＝端末・エージェントなどの子プロセスへ漏らさない。利用者が自分で設定しているとき（`0` を含む）は触らない。mac / Linux は変わらない。gpui の rev と中身には手を入れていない。
+- 検証: 隔離した `NECODER_HOME` / `NECODER_DOCUMENTS_DIR` で起動し、画面を撮って確かめた — HTML プレビュー（`NECODER_HTML_PREVIEW_PROBE=1` + `NECODER_WEB_PREVIEW_PROBE=open-file:…;html-preview`）・Web タブ（`open-html:`）・PDF タブ（`open-file:…pdf`）とも中身が出る。`GPUI_DISABLE_DIRECT_COMPOSITION=0` を自分で付けると空の面に戻る（＝利用者の値が勝つ・この変数が効き所）。
+- 罠: ① 起動引数にファイルを渡しても開かない（プロジェクトだけ開く）。プローブは `open-file:` で開いてから `html-preview`。② ネイティブの WebView は gpui の offscreen 撮影（`--features screenshot`）には写らない。実窓を `SetProcessDPIAware` + `CopyFromScreen` で撮る。③ WebView を埋め込む入口は `webview_view`（necoder 本体）だけ。`bin/hello.rs` と examples には無い。
+- upstream への報告候補: DirectComposition の合成先を topmost=false で作れば、子 HWND（WebView2 など）を GPUI の面の上に出せる。本来はこちらで直すべき。rev を上げるときに確かめて、直っていればこの回避を外す。
+- 残（実機で人が確かめる）: DirectComposition を止めると普通のスワップチェーンで描くので、**窓のリサイズ中のちらつき・描画の重さ**（特に高 DPI・大きな窓）を見る。透過・ぼかし（Mica 等）の窓背景を使う所があれば、その見た目も。
