@@ -37,6 +37,9 @@ pub enum UndoError {
     DestinationExists { path: PathBuf },
     /// 戻す対象がもう無い（外で消された・動かされた）。
     SourceMissing { path: PathBuf },
+    /// 作成を取り消そうとしたが中身がある（接続先はゴミ箱を使わないので、作った後に書いた中身を
+    /// 取り消しで失わせない）。
+    NotEmpty { path: PathBuf },
     /// ファイルシステムの失敗（権限・親フォルダが無い 等）。
     Io(anyhow::Error),
 }
@@ -57,6 +60,9 @@ impl std::fmt::Display for UndoError {
             }
             UndoError::SourceMissing { path } => {
                 write!(formatter, "戻す対象が見つからない: {}", path.display())
+            }
+            UndoError::NotEmpty { path } => {
+                write!(formatter, "中身があるので消さない: {}", path.display())
             }
             UndoError::Io(error) => write!(formatter, "{error:#}"),
         }

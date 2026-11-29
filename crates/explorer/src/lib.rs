@@ -41,6 +41,16 @@ pub struct DiscardConfirm {
     pub status: project::StatusKind,
 }
 
+/// 接続先の「完全に削除…」の確認。接続先はゴミ箱を使わない（取り消せない）ので、名前を出して聞く。
+#[derive(Clone)]
+pub struct DeleteConfirm {
+    pub path: PathBuf,
+    /// フォルダなら「中身ごと消える」と本文で言う。
+    pub is_dir: bool,
+    /// 聞いた時の project。確かめる前に別の project へ移っていたら消さない。
+    pub project_index: usize,
+}
+
 #[derive(Clone)]
 pub struct Naming {
     pub kind: NamingKind,
@@ -323,6 +333,7 @@ pub struct Explorer {
     context_menu: Option<ContextMenu>,
     naming: Option<Naming>,
     discard_confirm: Option<DiscardConfirm>,
+    delete_confirm: Option<DeleteConfirm>,
 }
 
 impl Explorer {
@@ -332,6 +343,7 @@ impl Explorer {
             context_menu: None,
             naming: None,
             discard_confirm: None,
+            delete_confirm: None,
         }
     }
 
@@ -341,6 +353,15 @@ impl Explorer {
 
     pub fn set_discard_confirm(&mut self, confirm: Option<DiscardConfirm>, cx: &mut Context<Self>) {
         self.discard_confirm = confirm;
+        cx.notify();
+    }
+
+    pub fn delete_confirm(&self) -> Option<DeleteConfirm> {
+        self.delete_confirm.clone()
+    }
+
+    pub fn set_delete_confirm(&mut self, confirm: Option<DeleteConfirm>, cx: &mut Context<Self>) {
+        self.delete_confirm = confirm;
         cx.notify();
     }
 
