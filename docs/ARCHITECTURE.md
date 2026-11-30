@@ -37,6 +37,7 @@
 | `workspace` | レール・ドック・ペイン・タブ・statusbar・永続化 | necoder の `ProjectSession` モデルによる独立実装 | M3 |
 | `project` / `explorer` / `search` | FS・worktree・Git・各ビュー | Rust 標準 API、`notify`、Git CLI、`imara-diff`、ripgrep 上の独立実装 | M3-M6 |
 | `acp_client` / `agent_panel` | ACP セッション・transcript・composer | crates.io `agent-client-protocol` と necoder 固有 UI の独立実装 | M4 |
+| `process_watch` | 子孫プロセスの一覧（コマンドライン付き）と、自分の子でないプロセスの終了の見張り（Windows: `OpenProcess` + `WaitForSingleObject` / Linux: `pidfd_open` + `poll` / macOS: `kqueue` の `NOTE_EXIT`）。使い手は idle の弁（下の「バックグラウンドのジョブ」） | Win32 / libc の公開 API 上の独立実装 | 2026-11 |
 | `lang` | tree-sitter ハイライト・LSP クライアント | 公開 LSP 仕様と tree-sitter crates 上の独立実装 | M7 |
 | `git_ui` / `terminal_view` | gutter diff / 統合ターミナル（⌘F バーの入力欄は `editor_view` の 1 行入力を借りる。`editor_view` は端末を知らない） | `imara-diff` / crates.io `alacritty_terminal` 上の独立実装 | M8 |
 | `review_view` | 変更レビュー（worktree の全変更を 1 画面で・可変高リスト・ツリー・畳み）。構造化 diff は `project::review`（git CLI の unified diff を解析・読み込みは `ReviewCancel` で取り消せる）。`editor_view` は構文色の写像だけ借りる（コアは変更レビューを知らない） | GPUI の公開 API・Git CLI 上の独立実装（Orca の機能比較のみ） | parity O6 |
@@ -363,6 +364,32 @@ composer 下のピルは最初の送信まで空で押せない（0.1.14 の実�
   ターン終了だけだと、先張りしたまま 1 度も送らなかったセッションは見回りが来ず、永久に残る
 - **定期ポーリングはしない**。一覧の変化はセッション中に `ConfigOptionUpdate` で push される
 - `settings.agent_prewarm`（既定 on）で off にできる＝ idle メモリを優先する選択肢を残す
+
+**バックグラウンドのジョブを待っているエージェント（2026-11-30）**: Claude Code の `run_in_background` / `Monitor`
+のジョブはターンの後も走り、終わるとエージェントへ `<task-notification>` が届いてエージェントが自分で 1 ターン
+回す。idle の弁がこのエージェントを止めると知らせの受け手が消える（ターン終了 → 止まる → 開き直すまで誰も
+気付かない）。`agent_panel::background_jobs` が扱いを分ける:
+- **ジョブの見分け**（`acp_client::background`）: ツール呼び出しの rawInput の `command` / `run_in_background` と、
+  結果の文（`Command running in background with ID: X. Output is being written to: P.` / `moved to the background
+  (ID: X)` / `Monitor started (task X, …)`）。ACP は道具の名前を運ばないので文の書き出しで見分け、
+  `running in background` の形は `run_in_background` で頼んだ呼び出しだけ認める。claude-agent-acp は結果を
+  `` ```console `` の囲みで送る
+- **印を外す**: 知らせで回った自発のターンの終わりは `usage_update._meta["_claude/origin"].kind ==
+  "task-notification"`（`AgentEvent::BackgroundTaskNotified`）。どのジョブかは載らない（Monitor の途中経過でも
+  来る）ので、その時点でシェルの残っていないジョブの印を外す。自発のターンにはターン終了が来ないので、
+  ここで「使った」に数えて見回りを予約し直す
+- **止め方**: ジョブの無いスレッドは今までどおり。ジョブのあるスレッドは、エージェントの PID
+  （`AgentEvent::AgentProcess`・手元だけ）の子孫から Claude Code のツールのシェル（コマンドラインに
+  `shell-snapshots` か `CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT`・入れ子は上の段だけ）を拾い、コマンドの本文で
+  ジョブと結ぶ（PowerShell は本文を環境変数で渡すので載らない＝残りが 1 対 1 の時だけ結ぶ）。全部の見張りを
+  開けた時だけエージェント本体を止める（開いてから止める＝見失わない・開いた後にコマンドラインを読み直して
+  PID の再利用を弾く）。結べない・開けない・PID が無い（remote）なら止めない
+- **起こし方**: シェルが終わったら necoder の知らせ（`auto_prompt`・出所「バックグラウンドのジョブ」）を 1 通
+  送る＝送信が `session/load` で同じ会話に起こし直す。上限 2 時間（`WATCH_LIMIT`）を過ぎたら「まだ終わって
+  いない」と知らせる。スレッドが動いていればターンの終わりまで溜める（人の送信待ちが先）
+- **OS の差**: 止めた後もジョブのシェルが残るのは Windows で確かめた。mac / Linux は未確認なので `SystemJobWatcher::shells_outlive_agent` が
+  `false`＝ジョブを待つスレッドは止めない（止めるとジョブごと消えて知らせも届かない恐れ）。確かめたら
+  ここを開ける。Unix では自分の子でないプロセスの終了コードは取れないので、成否はエージェントが出力を読んで決める
 
 **起動してすぐ落ちたエージェントの理由（2026-09-27）**: `host::HostProcess` は長寿命の子（ACP エージェント・
 言語サーバ）の stderr を**末尾だけ**メモリに持つ（`host::StderrTail`・最後の 40 行・1 行 1000 バイト・読む側は

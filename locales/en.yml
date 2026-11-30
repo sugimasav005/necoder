@@ -60,6 +60,12 @@ agent:
   input_collapse_tip: Collapse this input
   auto_prompt: Event
   auto_prompt_source: "%{label} (%{source})"
+  # Background jobs (the notice sent after waking a stopped agent; idle.rs / background_jobs.rs)
+  background_job_source: Background job
+  background_job_done: "The background job %{id} (%{command}) has finished. Output: %{output}. Check the result and continue your work."
+  background_job_still_running: "The background job %{id} (%{command}) is still running after %{hours} hours. Output: %{output}. Check on it and continue your work if needed."
+  background_job_unknown_command: unknown command
+  background_job_no_output: none
   jump_to_previous_user: Previous instruction
   jump_to_latest: Jump to latest
   pill_agent: Agent (which AI to talk to)

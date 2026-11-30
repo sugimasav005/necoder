@@ -6,6 +6,7 @@
 //!
 //! 実行時検証: `claude-agent-acp` バイナリ + Claude 認証が要る（実環境で live 検証済み）。
 
+pub mod background;
 pub mod codex_limits;
 pub mod connections;
 pub mod connector;
@@ -230,6 +231,9 @@ pub struct ToolCallInfo {
     /// サブエージェントの手順なら、それを走らせている親のツール呼び出しの相関 ID（O17）。
     /// Claude は `_meta.claudeCode.parentToolUseId` に載せる（Task / Agent ツールの id）。
     pub parent: Option<String>,
+    /// シェルを走らせる道具の実引数（rawInput の `command` / `run_in_background`）。UI はこれと結果の文
+    /// から、バックグラウンドで走り続けるジョブを控える（[`background::background_job`]）。
+    pub shell: Option<background::ShellInput>,
 }
 
 /// プラン 1 項目の状態（ACP `PlanEntryStatus` の写し）。
@@ -389,6 +393,13 @@ pub enum AgentEvent {
     ConnectorsReconnecting,
     /// 起こし直してもコネクタに繋がらなかった。このターンはコネクタ無しで進む。
     ConnectorsUnavailable,
+    /// エージェントのプロセスを手元で起こした（PID・`session/new` より前）。remote では流さない。
+    /// UI はこれを起点に、止める前にバックグラウンドのジョブのシェル（子孫）を探す。
+    AgentProcess { pid: u32 },
+    /// バックグラウンドのジョブの知らせ（`<task-notification>`）を受けたエージェントが、自分で 1 ターン
+    /// 回し終えた（`usage_update._meta["_claude/origin"].kind == "task-notification"`）。どのジョブかは
+    /// 載らない（Monitor の途中経過でも来る）。UI はシェルが残っていないジョブの印を外す。
+    BackgroundTaskNotified,
     /// ターンに使ったトークン（`PromptResponse._meta.quota`・O11）。`TurnEnded` の直前に流す。
     TurnUsage(usage::TurnTokens),
     /// エージェントが広告する権限モード一覧 + 現在モード（セッション開始時）。`(mode_id, 表示名)`。
@@ -2948,6 +2959,13 @@ async fn run_session_attempt(
     let mut process = host
         .spawn_process(&spec)
         .with_context(|| format!("ACP agent を起動できない: {}", command.path.display()))?;
+    // 手元のエージェントなら PID を UI へ（使っていないエージェントを止める前に、バックグラウンドの
+    // ジョブのシェルを探す起点・agent_panel の idle）。remote は流さない（手元から見張れない）。
+    if let Some(pid) = process.local_pid() {
+        event_tx
+            .unbounded_send(AgentEvent::AgentProcess { pid })
+            .ok();
+    }
     let stdin = process.take_stdin()?;
     let stdout = process.take_stdout()?;
     let transport = acp::ByteStreams::new(
@@ -3845,6 +3863,7 @@ fn session_update_events(update: v1::SessionUpdate, mut emit: impl FnMut(AgentEv
             output: tool_output(&tool_call.content),
             completed: tool_completed(tool_call.status),
             parent: subagent_parent(tool_call.meta.as_ref()),
+            shell: background::shell_input(tool_call.raw_input.as_ref()),
         })),
         v1::SessionUpdate::ToolCallUpdate(update) => {
             let content = update.fields.content.as_deref().unwrap_or(&[]);
@@ -3862,6 +3881,7 @@ fn session_update_events(update: v1::SessionUpdate, mut emit: impl FnMut(AgentEv
                 output: tool_output(content),
                 completed: update.fields.status.and_then(tool_completed),
                 parent: subagent_parent(update.meta.as_ref()),
+                shell: background::shell_input(update.fields.raw_input.as_ref()),
             }));
         }
         v1::SessionUpdate::UsageUpdate(update) => {
@@ -3886,6 +3906,10 @@ fn session_update_events(update: v1::SessionUpdate, mut emit: impl FnMut(AgentEv
                 .and_then(usage::rate_limits_from_claude)
             {
                 emit(AgentEvent::RateLimits(limits));
+            }
+            // ジョブの知らせで回った自発のターンの終わり（[`AgentEvent::BackgroundTaskNotified`]）。
+            if background::is_task_notification_origin(update.meta.as_ref()) {
+                emit(AgentEvent::BackgroundTaskNotified);
             }
         }
         v1::SessionUpdate::CurrentModeUpdate(update) => {
@@ -4411,6 +4435,11 @@ async fn handle_elicitation_request(
 
 #[cfg(test)]
 mod tests {
+    /// エージェントの PID の知らせ（[`AgentEvent::AgentProcess`]）。プロトコルの並びを確かめる試験は
+    /// これを数えない（起動ごとに 1 回流れる・PID は毎回違う）。
+    fn is_process_event(event: &super::AgentEvent) -> bool {
+        matches!(event, super::AgentEvent::AgentProcess { .. })
+    }
     /// SDK の `system/init` から claude.ai のコネクタだけを状態ごとに分ける（本人がオフにした物は数えない）。
     #[test]
     fn the_init_message_is_read_into_a_connector_report() {
@@ -4724,7 +4753,9 @@ for line in sys.stdin:
             let collect = async move {
                 let mut events = Vec::new();
                 while let Some(event) = event_rx.next().await {
-                    events.push(event);
+                    if !is_process_event(&event) {
+                        events.push(event);
+                    }
                 }
                 drop(command_tx);
                 events
@@ -5048,7 +5079,9 @@ for line in sys.stdin:
             let collect = async move {
                 let mut events = Vec::new();
                 while let Some(event) = event_rx.next().await {
-                    events.push(event);
+                    if !is_process_event(&event) {
+                        events.push(event);
+                    }
                 }
                 drop(command_tx);
                 events
@@ -5379,7 +5412,9 @@ for line in sys.stdin:
                 loop {
                     let event = event_rx.next().await.expect("イベントが途切れた");
                     let failed = matches!(event, AgentEvent::Failed(_));
-                    seen.push(event);
+                    if !is_process_event(&event) {
+                        seen.push(event);
+                    }
                     if failed {
                         break;
                     }
@@ -5392,7 +5427,9 @@ for line in sys.stdin:
                 loop {
                     let event = event_rx.next().await.expect("イベントが途切れた");
                     let ended = matches!(event, AgentEvent::TurnEnded { .. });
-                    seen.push(event);
+                    if !is_process_event(&event) {
+                        seen.push(event);
+                    }
                     if ended {
                         break;
                     }
@@ -5480,7 +5517,9 @@ sys.stdout.reconfigure(encoding='utf-8')\n";
                 let mut seen = Vec::new();
                 // 送信ハンドルは握ったまま。セッションが**自分から**終わることを検証する。
                 while let Some(event) = event_rx.next().await {
-                    seen.push(event);
+                    if !is_process_event(&event) {
+                        seen.push(event);
+                    }
                 }
                 drop(command_tx);
                 seen
@@ -5517,7 +5556,9 @@ sys.exit(1)
             let collect = async move {
                 let mut seen = Vec::new();
                 while let Some(event) = event_rx.next().await {
-                    seen.push(event);
+                    if !is_process_event(&event) {
+                        seen.push(event);
+                    }
                 }
                 drop(command_tx);
                 seen
@@ -5727,7 +5768,9 @@ for line in sys.stdin:
                         Ok(None) => {}
                         Err(()) => command_tx = None,
                     }
-                    seen.push(event);
+                    if !is_process_event(&event) {
+                        seen.push(event);
+                    }
                 }
                 seen
             };
@@ -6505,7 +6548,9 @@ for line in sys.stdin:
             let collect = async move {
                 let mut seen = Vec::new();
                 while let Some(event) = event_rx.next().await {
-                    seen.push(event);
+                    if !is_process_event(&event) {
+                        seen.push(event);
+                    }
                 }
                 drop(command_tx);
                 seen
@@ -6611,7 +6656,9 @@ for line in sys.stdin:
             let collect = async move {
                 let mut seen = Vec::new();
                 while let Some(event) = event_rx.next().await {
-                    seen.push(event);
+                    if !is_process_event(&event) {
+                        seen.push(event);
+                    }
                 }
                 drop(command_tx);
                 seen
@@ -6836,7 +6883,9 @@ for line in sys.stdin:
             .ok()?;
         let (outcome, events) = futures::executor::block_on(futures::future::join(
             run_session(command, SessionPreferences::default(), command_rx, event_tx),
-            event_rx.collect::<Vec<_>>(),
+            event_rx
+                .filter(|event| futures::future::ready(!is_process_event(event)))
+                .collect::<Vec<_>>(),
         ));
         drop(command_tx);
         outcome.expect("セッションは正常終了する");
@@ -7252,7 +7301,9 @@ for line in sys.stdin:
                 loop {
                     let event = event_rx.next().await.expect("イベントが途切れた");
                     let ended = matches!(event, AgentEvent::TurnEnded { .. });
-                    seen.push(event);
+                    if !is_process_event(&event) {
+                        seen.push(event);
+                    }
                     if ended {
                         break;
                     }
@@ -7425,7 +7476,9 @@ for line in sys.stdin:
         loop {
             let event = event_rx.next().await.expect("イベントが途切れた");
             let done = until(&event);
-            seen.push(event);
+            if !is_process_event(&event) {
+                seen.push(event);
+            }
             if done {
                 return;
             }
@@ -7636,7 +7689,9 @@ for line in sys.stdin:
                     let event = event_rx.next().await.expect("イベントが途切れた");
                     ended |= is_turn_end(&event);
                     steered |= matches!(event, AgentEvent::Steered { id: 9, .. });
-                    seen.push(event);
+                    if !is_process_event(&event) {
+                        seen.push(event);
+                    }
                 }
                 // 待機中の差し込みは送らない。
                 command_tx
@@ -7829,7 +7884,9 @@ for line in sys.stdin:
                 loop {
                     let event = event_rx.next().await.expect("イベントが途切れた");
                     let ended = matches!(event, AgentEvent::TurnEnded { .. });
-                    seen.push(event);
+                    if !is_process_event(&event) {
+                        seen.push(event);
+                    }
                     if !ended {
                         continue;
                     }
@@ -8069,6 +8126,8 @@ for line in sys.stdin:
                         AgentEvent::ConnectorsReconnecting => eprintln!("[connectors] 起こし直す"),
                         AgentEvent::ConnectorsUnavailable => eprintln!("[connectors] 繋がらない"),
                         AgentEvent::TurnUsage(tokens) => eprintln!("[turn usage] {tokens:?}"),
+                        AgentEvent::AgentProcess { pid } => eprintln!("[agent process] {pid}"),
+                        AgentEvent::BackgroundTaskNotified => eprintln!("[background task]"),
                         AgentEvent::Modes { modes, current } => {
                             eprintln!("[modes] current={current} available={modes:?}")
                         }
@@ -8403,9 +8462,12 @@ for line in sys.stdin:
         assert!(
             matches!(
                 mapped(odd).as_slice(),
-                [AgentEvent::Usage { used: 1, size: 2 }]
+                [
+                    AgentEvent::Usage { used: 1, size: 2 },
+                    AgentEvent::BackgroundTaskNotified
+                ]
             ),
-            "負のコストは捨てる"
+            "負のコストは捨てる・ジョブの知らせで回ったターンの終わりは知らせる"
         );
     }
 
@@ -8546,7 +8608,9 @@ for line in sys.stdin:
                     futures::select! {
                         event = next => match event {
                             Some(event) => {
-                                seen.push(event);
+                                if !is_process_event(&event) {
+                                    seen.push(event);
+                                }
                                 if until(&seen) {
                                     break;
                                 }
@@ -8558,7 +8622,9 @@ for line in sys.stdin:
                 }
                 drop(command_tx);
                 while let Some(event) = event_rx.next().await {
-                    seen.push(event);
+                    if !is_process_event(&event) {
+                        seen.push(event);
+                    }
                 }
                 seen
             };

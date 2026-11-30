@@ -161,6 +161,8 @@ windows-sys = { version = "0.61", features = [
 paths = { path = "crates/paths" }
 # 子プロセスの Command を作る唯一の入口（Windows でコンソール窓を出さない）。依存ゼロの最下層。
 child_process = { path = "crates/child_process" }
+# 子孫プロセスの一覧と、自分の子でないプロセスの終了の見張り（agent_panel の idle）。
+process_watch = { path = "crates/process_watch" }
 cli_shim = { path = "crates/cli_shim" }
 agent_skills = { path = "crates/agent_skills" }
 theme_core = { path = "crates/theme_core" }

@@ -17,6 +17,7 @@ gpui.workspace = true
 theme_core.workspace = true
 editor_view.workspace = true
 acp_client.workspace = true
+process_watch.workspace = true
 chat_core.workspace = true
 settings.workspace = true
 settings_core.workspace = true

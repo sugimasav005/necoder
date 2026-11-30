@@ -1,0 +1,26 @@
+[package]
+name = "process_watch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/process_watch.rs"
+
+# 子孫プロセスを数え、自分の子でないプロセスの終了を見張る小さな部品（OS ごと）。
+# agent_panel が「バックグラウンドのジョブを待っているエージェント」を止める時に使う。
+[dependencies]
+child_process.workspace = true
+
+# Linux の pidfd・mac の kqueue。
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+# プロセスの一覧（Toolhelp）・コマンドライン（NtQueryInformationProcess）・終了の待ち（OpenProcess）。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Threading",
+  "Wdk_System_Threading",
+] }

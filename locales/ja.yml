@@ -61,6 +61,12 @@ agent:
   input_collapse_tip: この入力を折り畳む
   auto_prompt: イベント
   auto_prompt_source: "%{label}（%{source}）"
+  # バックグラウンドのジョブ（止めたエージェントを起こし直して送る知らせ・idle.rs / background_jobs.rs）
+  background_job_source: バックグラウンドのジョブ
+  background_job_done: "バックグラウンドのジョブ %{id}（%{command}）が終わりました。出力: %{output}。結果を確かめて作業を続けてください。"
+  background_job_still_running: "バックグラウンドのジョブ %{id}（%{command}）は %{hours} 時間経ってもまだ終わっていません。出力: %{output}。様子を確かめて、必要なら作業を続けてください。"
+  background_job_unknown_command: コマンド不明
+  background_job_no_output: なし
   jump_to_previous_user: 前の指示へ
   jump_to_latest: 最新へ
   pill_agent: エージェント（どの AI で話すか）

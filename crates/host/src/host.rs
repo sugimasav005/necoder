@@ -242,6 +242,15 @@ impl HostProcess {
         }
     }
 
+    /// 手元で起こしたプロセスの PID（remote は `None`＝接続先のプロセスは手元から見張れない）。
+    /// エージェントを止める前に、その子孫（バックグラウンドのジョブのシェル）を探す起点に使う。
+    pub fn local_pid(&self) -> Option<u32> {
+        match &self.backend {
+            ProcessBackend::Local(child) => Some(child.id()),
+            ProcessBackend::Remote { .. } => None,
+        }
+    }
+
     /// stderr の末尾（[`StderrTail`]）。
     pub fn stderr_tail(&self) -> StderrTail {
         self.stderr.clone()

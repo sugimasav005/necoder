@@ -4565,3 +4565,25 @@
   - ライセンス: 新しい rev の依存グラフには Zed の GPL crate が無い（`ztracing` / `ztracing_macro` は上流で Apache-2.0 に、`zlog` は依存から外れた）。`scripts/check-license-boundary.sh` は「Zed の GPL 3 つが在ること」を確かめていたので、そのままだと CI が落ちる → workspace 自身の AGPL 以外の GPL/AGPL を一切許さない形に更新。`THIRD_PARTY_NOTICES.md` と `release.yml` の `ZED_SOURCE_REV` も新しい rev に。CLAUDE.md・DECISIONS §5 の「固定 revision は GPL-3.0-or-later の推移依存を含む」という記述は**人の判断で直す**（未変更）。
 - 検証（Windows 11・この機械）: `cargo build -p necoder` 通る。`cargo test --workspace` は前後とも 36 バイナリ・1359 passed / 0 failed / 13 ignored（前は 1.95・b2d9c2e で同じ数）。`cargo clippy --workspace --all-targets` は前と比べて新しい警告なし（同じ箇所の文言が変わった物と、消えた 3 件だけ）。`cargo check -p necoder --features screenshot`・`-p settings --features remote-preview` も通る。回避を外したビルドを隔離した `NECODER_HOME` / `NECODER_DOCUMENTS_DIR` で起動し、`NECODER_HTML_PREVIEW_PROBE=1` + `NECODER_WEB_PREVIEW_PROBE`（`open-file:…html;html-preview` / `open-html:…` / `open-file:…pdf`）で、HTML プレビュー・Web タブ・PDF タブとも中身が出ることを実窓の撮影（`CopyFromScreen`）で確かめた。
 - 残（実機で人が確かめる）: リサイズ中のちらつき・描画の重さ（DirectComposition に戻った）・IME（日本語入力の候補窓の位置・確定）・全体の見た目（深度バッファ・パス描画・カラー絵文字の合成が変わった）。WebView の上にメニュー・ツールチップが重なる所（子 HWND が上に出る）。スリープ復帰・GPU リセット後に静的な WebView が空のままにならないか。mac はこの機械でビルドできないので未確認（`NativeView` の追加で Metal レイヤーの不透明度の扱いが変わっている）。
+
+## 2026-11-30 — idle の弁がバックグラウンドのジョブを待つエージェントを止めて、完了通知が消える件
+- やったこと: `acp_client::background`（rawInput の `command` / `run_in_background` と結果の文からジョブ ID・出力先を読む。
+  claude-agent-acp は結果を `` ```console `` の囲みで送る）・`AgentEvent::AgentProcess`（PID）・`AgentEvent::BackgroundTaskNotified`
+  （`usage_update._meta["_claude/origin"].kind == "task-notification"`）。新しい crate `process_watch`（子孫の一覧と、子でない
+  プロセスの終了の見張り: Windows OpenProcess / Linux pidfd / mac kqueue）。`agent_panel::background_jobs` と `idle.rs`:
+  ジョブ無し＝今までどおり止める／ジョブあり＝シェルの見張りを開けた時だけ本体を止め、終わったら `auto_prompt` で 1 通
+  （＝`session/load` で起こし直す）・2 時間で「まだ終わっていない」／見張れない・PID 無し（remote）・mac / Linux は止めない。
+  設計は ARCHITECTURE の idle の節。設定項目は増やしていない
+- 実機（Windows・debug・隔離した `NECODER_HOME`・猶予 1 分・`sleep 150` を run_in_background）: ターン終了の約 65 秒後に claude.exe
+  だけが止まり bash は残った → bash が終わった瞬間に新しい claude.exe が立ち「イベント（バックグラウンドのジョブ）」の知らせが
+  届き、エージェントが出力ファイルを読んで答えた → ジョブが無くなったので次の猶予でまた止まった
+- 学び/罠:
+  - ACP は道具の名前を運ばない。完了通知にもどのジョブかは載らない（Monitor の途中経過でも同じ印が来る）→ その時点で
+    シェルの残っていないジョブの印を外す。自発のターンには TurnStarted / TurnEnded が来ない
+  - Claude Code のツールのシェルはコマンドラインに `shell-snapshots`（bash）か `CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT`（PowerShell）を持つ。
+    PowerShell は本文を環境変数で渡すのでコマンドラインに載らない＝本文で結べない分は「残りが 1 対 1」の時だけ結ぶ
+  - Fleet の `spawn-agent` のエージェント名は表示名の全体（`Claude Code`）。ピルの「Claude」では引けず err_no_acp になる。
+    隔離した `NECODER_HOME` では `enabled_agents` と `external_agents/registry` も写さないと起動しない
+  - mac / Linux で止めた後にジョブのシェルが残るかは未確認（手元に mac が無く、WSL に Linux 版の claude も無い）
+- 次: mac で確かめる（猶予を 1 分にして `sleep 150` を run_in_background → claude を止めた後も `ps` にシェルが残るか）。残るなら
+  `SystemJobWatcher::shells_outlive_agent` を mac でも `true` にする（見張りの部品は mac / Linux 向けも型は通してある）
