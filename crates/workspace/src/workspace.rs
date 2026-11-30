@@ -332,6 +332,9 @@ actions!(
         ToggleWebInspector,
         // エクスプローラのファイル操作を 1 手戻す（⌘Z・Explorer コンテキストだけ・H30）。
         UndoFileOperation,
+        // エクスプローラで選んでいる全部をゴミ箱へ（接続先は確かめてから完全に削除・⌘⌫ / Delete・
+        // Explorer コンテキストだけ）。
+        DeleteExplorerSelection,
         // アクティブな HTML ファイルを内蔵の配信で Web タブに開く（Design Mode が使える）。
         OpenHtmlInWebTab,
     ]
@@ -1621,6 +1624,13 @@ struct ChromeState {
     /// エクスプローラのツリー（仮想化した `uniform_list`）のスクロール。命名の入力行を
     /// 見える位置へ寄せるのに使う（見えない行は描かれない＝入力が見えなくなるため）。
     explorer_scroll: gpui::UniformListScrollHandle,
+    /// エクスプローラの命名（新規ファイル / 新規フォルダ / 名前を変更…）の入力欄。命名の間だけ在る。
+    /// IME・キャレット移動・選択・貼り付けの効く `EditorView::plain`（以前は手書きのキー処理で、
+    /// 末尾に足す・消すしかできなかった・2026-11-28）。中身の正はこちらで、`Naming::value` は初期値。
+    explorer_naming_input: Option<Entity<EditorView>>,
+    /// 命名の入力欄からフォーカスが外れたら確定する購読（ほかの行を押した・エディタへ移った）。
+    /// Esc の取り消しでは、フォーカスを戻す前にこれを外す（取り消しが確定にならないように）。
+    explorer_naming_blur: Option<gpui::Subscription>,
     /// エクスプローラのフォーカス（`explorer_view.rs` の root div が `track_focus` で載せる）。
     /// ここにある間だけ ⌘Z がファイル操作の取り消しになる（keymap の `Explorer` コンテキスト・H30）。
     /// エディタにフォーカスがある時の ⌘Z は従来どおりエディタの undo。
@@ -1961,7 +1971,8 @@ fn file_type_color(name: &str, theme: &Theme) -> Hsla {
             | lang::LanguageId::Make
             | lang::LanguageId::CMake
             | lang::LanguageId::Protobuf
-            | lang::LanguageId::GraphQl,
+            | lang::LanguageId::GraphQl
+            | lang::LanguageId::CSharp,
         ) => theme.fg1,
         None if matches!(
             extension.as_str(),
@@ -2024,7 +2035,8 @@ fn file_icon_path(name: &str, is_dir: bool, is_expanded: bool) -> &'static str {
             | lang::LanguageId::Make
             | lang::LanguageId::CMake
             | lang::LanguageId::Protobuf
-            | lang::LanguageId::GraphQl,
+            | lang::LanguageId::GraphQl
+            | lang::LanguageId::CSharp,
         ) => "icons/file-generic.svg",
         None if matches!(
             extension,
@@ -2558,6 +2570,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(Self::open_file_finder))
             .on_action(cx.listener(Self::undo_file_operation))
+            .on_action(cx.listener(Self::delete_explorer_selection))
             .on_action(cx.listener(Self::open_project_switcher))
             .on_action(cx.listener(Self::open_project_search))
             .on_action(cx.listener(Self::open_buffer_search))
@@ -2847,6 +2860,7 @@ impl Render for Workspace {
             .children(self.render_chat_delete_confirm(cx))
             .children(self.render_explorer_context_menu(cx))
             .children(self.render_explorer_discard_confirm(cx))
+            .children(self.render_explorer_delete_confirm(cx))
             .children(self.render_project_flash(cx)) // キーボード切替の行き先名フラッシュ
             .children(self.render_confetti(cx)) // 最前面（祝いの紙吹雪）
     }
@@ -4272,7 +4286,7 @@ mod tests {
     fn rail_focus_routes_arrow_keys_to_projects(cx: &mut gpui::TestAppContext) {
         fn key(stroke: &str) -> KeyDownEvent {
             KeyDownEvent {
-                keystroke: gpui::Keystroke::parse(stroke).unwrap(),
+                keystroke: keymap_core::parse_keystroke(stroke).unwrap(),
                 is_held: false,
                 prefer_character_input: false,
             }
@@ -4358,7 +4372,7 @@ mod tests {
     fn rail_keys_skip_task_worktrees(cx: &mut gpui::TestAppContext) {
         fn key(stroke: &str) -> KeyDownEvent {
             KeyDownEvent {
-                keystroke: gpui::Keystroke::parse(stroke).unwrap(),
+                keystroke: keymap_core::parse_keystroke(stroke).unwrap(),
                 is_held: false,
                 prefer_character_input: false,
             }
@@ -4458,7 +4472,7 @@ mod tests {
     fn restoring_a_projects_tabs_does_not_steal_the_rails_keys(cx: &mut gpui::TestAppContext) {
         fn key(stroke: &str) -> KeyDownEvent {
             KeyDownEvent {
-                keystroke: gpui::Keystroke::parse(stroke).unwrap(),
+                keystroke: keymap_core::parse_keystroke(stroke).unwrap(),
                 is_held: false,
                 prefer_character_input: false,
             }
@@ -4906,9 +4920,7 @@ mod tests {
                        cx: &mut gpui::VisualTestContext| {
             workspace.update_in(cx, |workspace, window, cx| {
                 workspace.start_naming(kind, base, is_dir, window, cx);
-                workspace.explorer.update(cx, |explorer, cx| {
-                    explorer.update_naming(|naming| naming.value = name.to_string(), cx)
-                });
+                workspace.set_naming_text(name, cx);
                 workspace.confirm_naming(window, cx);
             });
         };
@@ -5044,7 +5056,7 @@ mod tests {
         cx.simulate_click(empty, gpui::Modifiers::none());
         let menu_target = project.join("a.txt");
         workspace.update_in(cx, |workspace, _window, cx| {
-            workspace.show_context_menu(menu_target, false, empty, cx)
+            workspace.show_context_menu(menu_target.clone(), false, vec![menu_target], empty, cx)
         });
         cx.simulate_keystrokes("escape");
         let menu_open = workspace.read_with(cx, |workspace, cx| {

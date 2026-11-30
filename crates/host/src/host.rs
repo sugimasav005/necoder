@@ -30,13 +30,16 @@ use std::time::{Duration, UNIX_EPOCH};
 use stream::{ClientStream, StreamHub, StreamKind, StreamReader, StreamWriter};
 
 pub use ssh_link::{
-    askpass_attempt, askpass_token_is_live, test_ssh_connection, SshConnectError, SshFailure,
+    askpass_attempt, askpass_token_is_live, test_ssh_connection, RemoteDeployError,
+    RemoteDeployFailure, SshConnectError, SshFailure,
 };
 pub use stream::{HostPty, ProcessExit, PtyExitWatch, PtySize};
 
 /// v4: ストリーム（プロセス・PTY・TCP）を同じ接続に載せた（docs/REMOTE-CHANNEL.md §2）。
 pub const PROTOCOL_VERSION: u16 = 4;
-pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// remote-server の版。パッケージの版に、ビルド時の `NECODER_BUILD_TAG` を `-<tag>` で付けたもの
+/// （無ければパッケージの版そのもの・`build.rs`）。接続先のサーバの照合・置き場・ソケット名に使う。
+pub const SERVER_VERSION: &str = env!("NECODER_SERVER_VERSION");
 
 const FRAME_MAGIC: [u8; 4] = *b"SHRS";
 const FRAME_HEADER_LEN: usize = 28;
@@ -701,6 +704,18 @@ pub trait Host: Send + Sync {
     fn id(&self) -> &str;
     fn display_name(&self) -> &str;
     fn is_remote(&self) -> bool;
+    /// このホストのパスの流儀で `base` の下に `relative` をつなぐ（`relative` が空なら `base` のまま）。
+    ///
+    /// 接続先（常に Linux）は Windows のクライアントからでも `/` でつなぐ。`PathBuf::join` だと
+    /// `/home/user\site` になり、パスを文字列のまま渡す所（`mkdir` の引数・エラー文・選択の照合）で
+    /// `\` が名前の一部として扱われる。手元のホストは OS の流儀（`join`）のまま。
+    fn join_path(&self, base: &Path, relative: &Path) -> PathBuf {
+        if relative.as_os_str().is_empty() {
+            base.to_path_buf()
+        } else {
+            base.join(relative)
+        }
+    }
     /// 永続化に使う project URI。local host は `None`、SSH host は資格情報を含まない URI を返す。
     fn project_uri(&self, _path: &Path) -> Option<String> {
         None
@@ -1447,8 +1462,14 @@ fn list_files_local(root: &Path, limit: usize) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// remote watch のスナップショット: gitignore 準拠でファイルの (mtime_ns, len) を集める（`.git` は除外）。
-/// list_files_local と同じ走査で、差分検出のために mtime/len を持つ点だけ違う。
+/// フォルダの印（[`watch_snapshot`]）。中身の変化はファイルの側で拾うので、フォルダは「ある / ない」
+/// だけを見る（mtime を見ると、中のファイルが変わるたびに親のフォルダも重ねて知らせてしまう）。
+const WATCH_DIRECTORY_STAMP: (u128, u64) = (0, u64::MAX);
+
+/// remote watch のスナップショット: gitignore 準拠でファイルの (mtime_ns, len) と、フォルダの有無を
+/// 集める（`.git` と root 自身は除外）。list_files_local と同じ走査で、差分検出のために mtime/len を
+/// 持つ点だけ違う。フォルダも数えるのは、空のフォルダを作る・消す・移すだけの操作（ターミナルの
+/// `mkdir` / `rmdir` / `mv`）はファイルの一覧が変わらず、ツリーに知らせが届かなかったため。
 fn watch_snapshot(root: &Path) -> HashMap<PathBuf, (u128, u64)> {
     let mut snapshot = HashMap::new();
     let walker = WalkBuilder::new(root)
@@ -1463,6 +1484,12 @@ fn watch_snapshot(root: &Path) -> HashMap<PathBuf, (u128, u64)> {
             break;
         }
         let Ok(entry) = result else { continue };
+        if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            if entry.depth() > 0 {
+                snapshot.insert(entry.into_path(), WATCH_DIRECTORY_STAMP);
+            }
+            continue;
+        }
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
@@ -5137,6 +5164,14 @@ impl Host for RemoteHost {
         true
     }
 
+    fn join_path(&self, base: &Path, relative: &Path) -> PathBuf {
+        if relative.as_os_str().is_empty() {
+            base.to_path_buf()
+        } else {
+            remote_join(base, relative)
+        }
+    }
+
     fn connection_state(&self) -> ConnectionState {
         self.client.state()
     }
@@ -6145,6 +6180,62 @@ mod tests {
     }
 
     static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
+
+    /// 空のフォルダを作る・消す・移すだけの操作もツリーへ知らせる（ファイルの一覧は変わらない）。
+    /// 中のファイルが変わっただけでは、親のフォルダを重ねて知らせない。
+    #[test]
+    fn watch_reports_empty_folders_created_moved_and_removed() {
+        let root = scratch("watch-folders");
+        std::fs::create_dir_all(root.join("sample/output")).unwrap();
+        std::fs::write(root.join("sample/output/a.txt"), "a").unwrap();
+        let mut previous = watch_snapshot(&root);
+        let mut step = || {
+            let fresh = watch_snapshot(&root);
+            let mut changed = watch_diff(&previous, &fresh, &root);
+            changed.sort();
+            previous = fresh;
+            changed
+        };
+
+        // 階層を間違えて作る → 消して 1 つ上に作り直す（ターミナルでの実際の操作）。
+        std::fs::create_dir(root.join("sample/output/input")).unwrap();
+        assert_eq!(step(), vec![Path::new("sample/output/input").to_path_buf()]);
+        std::fs::rename(root.join("sample/output/input"), root.join("sample/input")).unwrap();
+        assert_eq!(
+            step(),
+            vec![
+                Path::new("sample/input").to_path_buf(),
+                Path::new("sample/output/input").to_path_buf(),
+            ]
+        );
+        std::fs::remove_dir(root.join("sample/input")).unwrap();
+        assert_eq!(step(), vec![Path::new("sample/input").to_path_buf()]);
+
+        // 中のファイルを書き換えても、知らせるのはそのファイルだけ。
+        std::fs::write(root.join("sample/output/a.txt"), "changed").unwrap();
+        assert_eq!(step(), vec![Path::new("sample/output/a.txt").to_path_buf()]);
+        assert!(step().is_empty(), "変化が無ければ何も知らせない");
+        let _removed = std::fs::remove_dir_all(&root);
+    }
+
+    /// 版はパッケージの版で始まり（タグは `-` の後ろ）、接続先のパス・ソケット名・bootstrap の
+    /// `/bin/sh -c '…'` にそのまま入れて安全な文字だけでできている。
+    #[test]
+    fn server_version_is_the_package_version_with_a_safe_tag() {
+        let package = env!("CARGO_PKG_VERSION");
+        assert!(SERVER_VERSION.starts_with(package), "{SERVER_VERSION}");
+        let tag = &SERVER_VERSION[package.len()..];
+        assert!(
+            tag.is_empty() || tag.starts_with('-'),
+            "タグは - で区切る: {SERVER_VERSION}"
+        );
+        assert!(
+            SERVER_VERSION.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+            }),
+            "{SERVER_VERSION}"
+        );
+    }
 
     /// O37（G01）: 接続先の登録は config の末尾に足すだけ。同じ名前・書けない値は断り、元の行は触らない。
     #[test]

@@ -7,7 +7,7 @@
 //!   名前を決める。フォルダは中身ごと（保存先に同じ名前のフォルダがあれば断る）。
 //!
 //! 送受信は背景で回し（SSH の往復で UI を止めない）、始めた時と終わった時にトーストを出す。
-//! ダウンロードの終わりのトーストは押すと Finder で見せる。実際の読み書きは `project::transfer`
+//! ダウンロードの終わりのトーストは押すと保存先のフォルダそのものを Finder / エクスプローラーで開く。実際の読み書きは `project::transfer`
 //! （Host の read / write だけで組む）。手元の project では出さない（Finder からのドロップは今まで通り
 //! 手元のコピー）。
 
@@ -31,6 +31,16 @@ fn display_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// 保存ダイアログで選んだ保存先（`target` = 保存したファイル / フォルダ）を入れたフォルダ。
+/// ダウンロードの知らせを押した時はここを開く（保存したものを親の中で選ぶのではなく・2026-11-30）。
+fn saved_folder(target: &Path) -> PathBuf {
+    target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| target.to_path_buf())
 }
 
 /// 飛ばしたものがあれば文の後ろに足す（シンボリックリンクなど）。
@@ -119,7 +129,7 @@ impl Workspace {
         if same_project {
             if let Some(destination) = destinations.last().cloned() {
                 if let Some(slot) = self.project_sessions.slot_mut(index) {
-                    slot.explorer.selected = Some(destination);
+                    slot.explorer.selection.select_only(destination);
                 }
                 self.refresh_explorer_for(index, cx);
                 self.refresh_git_status_for(index, cx);
@@ -170,6 +180,84 @@ impl Workspace {
             });
             if let Err(error) = started {
                 eprintln!("アップロードを始められない: {error:#}");
+            }
+        })
+        .detach();
+    }
+
+    /// 右クリックの「ダウンロード…」（選んでいる全部）。1 つなら保存ダイアログ（[`Self::download_entry`]）、
+    /// 2 つ以上なら保存先のフォルダを選ぶダイアログにして、その中へ同じ名前で保存する（保存先に同じ名前が
+    /// あれば 1 本も保存せずに断る・上限は合計で数える・[`transfer::download_many_into_on`]）。
+    pub(crate) fn download_entries(&mut self, sources: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let sources = explorer::top_level_paths(&sources);
+        if let [single] = sources.as_slice() {
+            self.download_entry(single.clone(), cx);
+            return;
+        }
+        self.hide_context_menu(cx);
+        let Some(worktree) = self.active_worktree() else {
+            return;
+        };
+        if !worktree.is_remote() || sources.is_empty() {
+            return;
+        }
+        let host = worktree.host().clone();
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from(i18n::t!(
+                "explorer.download_folder_prompt"
+            ))),
+        });
+        cx.spawn(async move |workspace, cx| {
+            let target_dir = match receiver.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(target_dir) => target_dir,
+                    None => return,
+                },
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(error)) => {
+                    eprintln!("保存先のフォルダを選べない: {error:#}");
+                    return;
+                }
+            };
+            let started = workspace.update(cx, |workspace, cx| {
+                workspace.start_download_many(host, sources, target_dir, cx)
+            });
+            if let Err(error) = started {
+                eprintln!("ダウンロードを始められない: {error:#}");
+            }
+        })
+        .detach();
+    }
+
+    fn start_download_many(
+        &mut self,
+        host: Arc<dyn Host>,
+        sources: Vec<PathBuf>,
+        target_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_toast(
+            SharedString::from(i18n::t!("explorer.downloading_many", "n" => sources.len())),
+            self.accent(),
+            cx,
+        );
+        cx.spawn(async move |workspace, cx| {
+            let saved = target_dir.clone();
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { transfer::download_many_into_on(host.as_ref(), &sources, &saved) },
+                )
+                .await;
+            let finished = workspace.update(cx, |workspace, cx| {
+                // 知らせの名前も開くフォルダも保存先のフォルダ（その中へ同じ名前で並べた）。
+                workspace.finish_download(target_dir.clone(), target_dir, result, cx)
+            });
+            if let Err(error) = finished {
+                eprintln!("ダウンロードの後始末ができない: {error:#}");
             }
         })
         .detach();
@@ -226,7 +314,8 @@ impl Workspace {
                 .spawn(async move { transfer::download_to_on(host.as_ref(), &source, &saved) })
                 .await;
             let finished = workspace.update(cx, |workspace, cx| {
-                workspace.finish_download(target, result, cx)
+                let folder = saved_folder(&target);
+                workspace.finish_download(target, folder, result, cx)
             });
             if let Err(error) = finished {
                 eprintln!("ダウンロードの後始末ができない: {error:#}");
@@ -235,9 +324,12 @@ impl Workspace {
         .detach();
     }
 
+    /// ダウンロードの終わりを知らせる。`target` = 知らせに出す名前（保存したもの・複数なら保存先）、
+    /// `folder` = 知らせを押した時に開く保存先のフォルダ。
     fn finish_download(
         &mut self,
         target: PathBuf,
+        folder: PathBuf,
         result: anyhow::Result<TransferSummary>,
         cx: &mut Context<Self>,
     ) {
@@ -249,7 +341,7 @@ impl Workspace {
                     "n" => summary.files,
                     "size" => human_size(summary.bytes as usize)
                 );
-                self.push_toast_revealing(with_skipped(text, &summary), target, cx);
+                self.push_toast_opening_folder(with_skipped(text, &summary), folder, cx);
             }
             Err(error) => self.push_failure_toast(
                 SharedString::from(
@@ -261,6 +353,34 @@ impl Workspace {
         }
         cx.notify();
     }
+
+    /// 手元のフォルダを Finder / エクスプローラーで開く（ダウンロードの知らせ）。フォルダの中で
+    /// 選ぶのではなく、フォルダそのものを開く。起動は背景で（mac の `open` の終わりを UI で待たない）。
+    /// 開けなければ（消された等）理由を知らせる。
+    pub(crate) fn open_local_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |workspace, cx| {
+            let opened = cx
+                .background_executor()
+                .spawn(async move { project::open_with_default_app_local(&folder) })
+                .await;
+            let Err(error) = opened else {
+                return;
+            };
+            let reported = workspace.update(cx, |workspace, cx| {
+                workspace.push_failure_toast(
+                    SharedString::from(
+                        i18n::t!("explorer.reveal_failed", "error" => format!("{error:#}")),
+                    ),
+                    None,
+                    cx,
+                );
+            });
+            if let Err(error) = reported {
+                eprintln!("フォルダを開けなかったことを知らせられない: {error:#}");
+            }
+        })
+        .detach();
+    }
 }
 
 #[cfg(test)]
@@ -268,6 +388,15 @@ mod tests {
     use super::*;
     use crate::workspace::notifications::ToastAction;
     use crate::workspace::tests::RenderAuditHost;
+
+    /// 1 件のダウンロードの知らせが開くのは、保存したものを入れたフォルダ（ファイルでもフォルダでも）。
+    #[test]
+    fn a_single_download_opens_the_folder_it_was_saved_in() {
+        let downloads = std::env::temp_dir().join("Downloads");
+        assert_eq!(saved_folder(&downloads.join("app.log")), downloads);
+        assert_eq!(saved_folder(&downloads.join("logs")), downloads);
+        assert_eq!(saved_folder(Path::new("app.log")), PathBuf::from("app.log"));
+    }
 
     #[gpui::test]
     fn files_go_up_by_drop_and_come_down_by_the_save_dialog(cx: &mut gpui::TestAppContext) {
@@ -307,7 +436,7 @@ mod tests {
         workspace.update(cx, |workspace, _cx| {
             let slot = workspace.active_slot().expect("接続先の project");
             assert_eq!(
-                slot.explorer.selected.as_deref(),
+                slot.explorer.selection.primary().map(PathBuf::as_path),
                 Some(remote_root.join("src/notes.txt").as_path()),
                 "送ったものを選ぶ"
             );
@@ -335,7 +464,7 @@ mod tests {
             "断ったことを知らせる: {failure}"
         );
 
-        // 右クリックの「ダウンロード…」→ 保存ダイアログ → 手元へ。終わりの知らせは押すと Finder。
+        // 右クリックの「ダウンロード…」→ 保存ダイアログ → 手元へ。終わりの知らせは押すと保存先のフォルダ。
         workspace.update(cx, |workspace, cx| {
             workspace.download_entry(remote_root.join("src/app.log"), cx)
         });
@@ -350,8 +479,8 @@ mod tests {
         workspace.read_with(cx, |workspace, _| {
             let toast = workspace.notifications.toasts.last().expect("知らせ");
             assert!(
-                matches!(&toast.action, Some(ToastAction::Reveal { path }) if *path == local.join("app.log")),
-                "押すと保存したものを見せる"
+                matches!(&toast.action, Some(ToastAction::OpenFolder { folder }) if *folder == local),
+                "押すと保存先のフォルダそのものを開く（保存したものの親で選ぶのではない）"
             );
         });
 

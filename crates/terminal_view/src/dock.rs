@@ -674,11 +674,11 @@ impl Render for TerminalDock {
             .border_t_1()
             .border_b_1()
             .border_color(theme.border);
-        for index in 0..self.tabs.len() {
+        for (index, tab) in self.tabs.iter().enumerate() {
             let is_active = index == active;
             // アプリが付けたタイトル（OSC 0 / 2・`✳ Claude Code` など）。無ければ連番。分割したタブは
             // 並べた端末の名前を ` │ ` でつなぐ。
-            let title = self.tabs[index]
+            let title = tab
                 .panes
                 .iter()
                 .map(|terminal| {

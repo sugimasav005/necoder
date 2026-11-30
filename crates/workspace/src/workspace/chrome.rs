@@ -972,9 +972,7 @@ impl Workspace {
                 item("tab-ctx-reveal", i18n::t!("explorer.ctx_reveal")).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _window, cx| {
-                        if let Err(error) = project::reveal_in_finder_local(&reveal_path) {
-                            eprintln!("Finder 表示に失敗: {error:#}");
-                        }
+                        this.reveal_in_finder(&reveal_path, cx);
                         this.close_tab_menu(cx);
                     }),
                 ),
@@ -988,9 +986,7 @@ impl Workspace {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _window, cx| {
-                        if let Err(error) = project::open_with_default_app_local(&open_path) {
-                            eprintln!("既定アプリで開けない: {error:#}");
-                        }
+                        this.open_with_default_app(&open_path, cx);
                         this.close_tab_menu(cx);
                     }),
                 ),

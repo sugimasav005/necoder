@@ -43,7 +43,7 @@ GPUI ベースの自作エディタ **necoder（ねこーだー）**。ライセ
      --screenshot=/tmp/mock.png --window-size=1680,1000 --hide-scrollbars \
      "file://$PWD/mock/index.html"
    ```
-- ツールチェインは `rust-toolchain.toml`（1.95.0）で固定。初回は rustup が自動取得する
+- ツールチェインは `rust-toolchain.toml`（1.100.0）で固定。初回は rustup が自動取得する
 - 初回ビルドは GPUI の依存で時間がかかる（数分〜十数分）。壊れたと早合点しない
 
 ## 設計原則（UI）

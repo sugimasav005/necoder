@@ -238,8 +238,8 @@ mod tests {
         );
     }
 
-    /// 完了の光は 1 回で終わり、その後は親を描き直さない。光の長さは GPUI が実時間で測るので、
-    /// ここだけ実際に待つ。
+    /// 完了の光は 1 回で終わり、その後は親を描き直さない。光の長さは GPUI が executor の時計で
+    /// 測る（gpui a36d485〜・以前は実時間だったのでここだけ実際に待っていた）ので、試験の時計を進める。
     #[gpui::test]
     fn the_finish_flash_stops_redrawing_when_it_ends(cx: &mut gpui::TestAppContext) {
         let renders = Rc::new(Cell::new(0));
@@ -254,7 +254,9 @@ mod tests {
             vcx.run_until_parked();
         };
         vcx.run_until_parked();
-        std::thread::sleep(FINISH_FLASH + Duration::from_millis(100));
+        vcx.executor()
+            .advance_clock(FINISH_FLASH + Duration::from_millis(100));
+        vcx.run_until_parked();
         tick(vcx);
         tick(vcx);
         let after_flash = renders.get();

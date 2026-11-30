@@ -7,23 +7,22 @@ dependency inventory.
 
 ## Zed / GPUI revision
 
-Source revision: `zed-industries/zed@b2d9c2e122fbc408d42276b4456243ba4f90f181`.
+Source revision: `zed-industries/zed@a36d4850f3c087bfef8a3552e2e15d72d97efdf4`.
 
-- `gpui`, `gpui_platform`, `gpui_apple`, `gpui_macos`, `sum_tree`: Apache-2.0 as marked in the
-  upstream crate manifests.
-- `ztracing`, `ztracing_macro`, `zlog`: GPL-3.0-or-later as marked in the upstream crate manifests.
+- `gpui`, `gpui_platform`, `gpui_windows`, `gpui_apple`, `gpui_macos`, `gpui_linux`, `gpui_wgpu`,
+  `gpui_web`, `gpui_ios`, `gpui_macros`, `gpui_shared_string`, `gpui_util`, `sum_tree`,
+  `collections`, `refineable`, `derive_refineable`, `scheduler`, `http_client`, `bench_metrics`,
+  `ztracing`, `ztracing_macro`: Apache-2.0 as marked in the upstream crate manifests.
+- Since this revision the Zed crates in the dependency graph carry no GPL-3.0-or-later license
+  (`ztracing` / `ztracing_macro` are Apache-2.0 upstream, and `zlog` is no longer a dependency).
 - Copyright: Zed Industries, Inc. and Zed contributors.
-- Source and license texts: <https://github.com/zed-industries/zed/tree/b2d9c2e122fbc408d42276b4456243ba4f90f181>
+- Source and license texts: <https://github.com/zed-industries/zed/tree/a36d4850f3c087bfef8a3552e2e15d72d97efdf4>
 
 Copies of the relevant license texts are included at `third_party/licenses/GPL-3.0.txt` and
 `third_party/licenses/Apache-2.0.txt` and are shipped with binary distributions.
-Tagged binary releases also attach `zed-b2d9c2e122fbc408d42276b4456243ba4f90f181-source.tar.gz`
-alongside the binaries so the source for the pinned GPL components remains available from the same
+Tagged binary releases also attach `zed-a36d4850f3c087bfef8a3552e2e15d72d97efdf4-source.tar.gz`
+alongside the binaries so the source for the pinned Zed components remains available from the same
 distribution page. necoder's corresponding source is the source archive for that release tag.
-
-The GPL-3.0-or-later components are combined with necoder under the GPLv3/AGPLv3 section 13
-compatibility provisions. Their presence means the shipped combination is not described as
-"permissive-only" or "GPL-free".
 
 ## Rust dependencies
 

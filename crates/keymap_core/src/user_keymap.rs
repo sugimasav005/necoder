@@ -34,7 +34,7 @@ pub fn keystroke_text(keystroke: &gpui::Keystroke) -> String {
 pub fn canonical(keystrokes: &str) -> String {
     keystrokes
         .split_whitespace()
-        .map(|chord| match gpui::Keystroke::parse(chord) {
+        .map(|chord| match crate::parse_keystroke(chord) {
             Ok(keystroke) => keystroke_text(&keystroke),
             Err(_) => chord.to_string(),
         })

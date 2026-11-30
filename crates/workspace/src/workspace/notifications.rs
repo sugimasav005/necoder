@@ -20,8 +20,10 @@ pub(crate) enum ToastAction {
     },
     /// トーストに収まらない全文（git フックの出力など）を読み取り専用タブで開く。
     OpenDetails { title: SharedString, text: String },
-    /// 手元に置いたもの（ダウンロードしたファイル・O37）を Finder で見せる。
-    Reveal { path: PathBuf },
+    /// 手元に置いたもの（ダウンロードしたもの・O37）の保存先のフォルダ**そのもの**を Finder /
+    /// エクスプローラーで開く。以前は保存したもの（複数なら保存先のフォルダ）を親のフォルダの中で
+    /// 選んで見せていたので、複数のダウンロードでは保存先の 1 つ上が開いていた（2026-11-30）。
+    OpenFolder { folder: PathBuf },
     /// 押すとページを開く（更新の変更点・O45 / H17）。`label` はトーストの右の文字。
     OpenUrl { url: String, label: SharedString },
 }
@@ -660,15 +662,15 @@ impl Workspace {
         self.push_toast_entry(text, color, action, FAILURE_TOAST_LIFETIME, cx);
     }
 
-    /// 手元に置いたもの（`path`）の知らせ。押すと Finder で見せる。
-    pub(crate) fn push_toast_revealing(
+    /// 手元に置いたものの知らせ。押すと保存先のフォルダ（`folder`）そのものを開く。
+    pub(crate) fn push_toast_opening_folder(
         &mut self,
         text: SharedString,
-        path: PathBuf,
+        folder: PathBuf,
         cx: &mut Context<Self>,
     ) {
         let color = self.accent();
-        let action = Some(ToastAction::Reveal { path });
+        let action = Some(ToastAction::OpenFolder { folder });
         self.push_toast_entry(text, color, action, TOAST_LIFETIME, cx);
     }
 
@@ -883,9 +885,9 @@ impl Workspace {
                                     ),
                                 );
                         }
-                        // 手元に置いたもの（ダウンロード）は押すと Finder で見せる。
-                        Some(ToastAction::Reveal { path }) => {
-                            let path = path.clone();
+                        // 手元に置いたもの（ダウンロード）は押すと保存先のフォルダを開く。
+                        Some(ToastAction::OpenFolder { folder }) => {
+                            let folder = folder.clone();
                             toast = toast
                                 .cursor_pointer()
                                 .child(
@@ -893,14 +895,14 @@ impl Workspace {
                                         .flex_none()
                                         .text_size(px(11.))
                                         .text_color(theme.fg2)
-                                        .child(SharedString::from(i18n::t!("toast.reveal"))),
+                                        .child(SharedString::from(i18n::t!("toast.open_folder"))),
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(
-                                        move |_this, _event: &MouseDownEvent, _window, cx| {
+                                        move |this, _event: &MouseDownEvent, _window, cx| {
                                             cx.stop_propagation();
-                                            cx.reveal_path(&path);
+                                            this.open_local_folder(folder.clone(), cx);
                                         },
                                     ),
                                 );

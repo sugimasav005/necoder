@@ -15,8 +15,8 @@ license = "AGPL-3.0-or-later"
 # GPUI は zed リポジトリ内に住む（単体 crates.io 版は無い）ので、git 依存で rev 固定。
 # path 依存（gitignore 済みの ./zed）だと CI が clone してもビルド不能なため。rev はローカル
 # zed clone と一致必須（GPUI は API churn が激しい）。更新はユーザー判断で追従修正とセット。
-gpui = { git = "https://github.com/zed-industries/zed", rev = "b2d9c2e122fbc408d42276b4456243ba4f90f181", package = "gpui" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "b2d9c2e122fbc408d42276b4456243ba4f90f181", package = "gpui_platform" }
+gpui = { git = "https://github.com/zed-industries/zed", rev = "a36d4850f3c087bfef8a3552e2e15d72d97efdf4", package = "gpui" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "a36d4850f3c087bfef8a3552e2e15d72d97efdf4", package = "gpui_platform" }
 # バージョン制約は zed/Cargo.toml に揃える（既に lock 済みの版を共有してビルドを重複させない）
 anyhow = "1.0.86"
 ropey = { version = "=2.0.0-beta.1", features = ["metric_lines_lf", "metric_utf16"] }
@@ -60,6 +60,7 @@ tree-sitter-c = "0.24"
 tree-sitter-cpp = "0.23"
 # O30 の追加言語（どれも tree-sitter-language shim 経由・ABI 14/15・MIT か Apache-2.0）。
 # 合計で release バイナリ +8.8MB。C#・Swift・Kotlin・Scala は 1 言語 3.8〜5.8MB と重いので見送り。
+# ただし C# は自分用ビルド（for-me）のために入れた: Windows release で +6.9MB（106.6→113.8MB・2026-11-27）。
 # SQL は DerekStride 版（crate 名 sequel）、Dockerfile は Containerfile 版。Protobuf / GraphQL は
 # 上流 crate が highlights クエリを公開しないため、クエリを同梱する arborium 版を使う。
 tree-sitter-java = "0.23"
@@ -72,6 +73,7 @@ tree-sitter-elixir = "0.3"
 tree-sitter-zig = "1.1"
 tree-sitter-make = "1.1"
 tree-sitter-cmake = "0.7"
+tree-sitter-c-sharp = "0.24"
 arborium-proto = "2.18"
 arborium-graphql = "2.18"
 # Markdown は block/inline の 2 grammar 構成。0.5.1 は LanguageFn 経由で tree-sitter 0.25 と共存する。

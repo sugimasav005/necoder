@@ -8,6 +8,11 @@ publish = false
 [lib]
 path = "src/project.rs"
 
+[features]
+# 試験だけ: 手元の「ゴミ箱に入れる」を、試験の一時フォルダへの移動に差し替える
+# （[`redirect_trash_for_tests`]）。出荷するビルドには入れない（workspace の dev-dependencies だけが有効にする）。
+test-support = []
+
 [dependencies]
 child_process.workspace = true
 paths.workspace = true
@@ -18,3 +23,7 @@ host.workspace = true
 # `.necoder/settings.json` の `task_base`（repo ごとの Task の起点・O20）を読む
 serde_json.workspace = true
 notify.workspace = true
+
+# Windows のごみ箱・エクスプローラー・既定のアプリ（windows_shell.rs・SHFileOperationW / ShellExecuteW）。
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

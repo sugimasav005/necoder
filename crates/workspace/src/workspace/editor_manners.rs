@@ -153,9 +153,21 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let explorer_path = if self.chrome.explorer_focus.is_focused(window) {
+        let explorer_focused = self.chrome.explorer_focus.is_focused(window);
+        // 2 件以上選んでいれば、全部のパスを 1 行ずつ（見えている行の並び）。
+        if explorer_focused {
+            let selected = self
+                .active_slot()
+                .map(|slot| slot.explorer.selection.in_row_order(&slot.explorer.rows))
+                .unwrap_or_default();
+            if selected.len() > 1 {
+                self.copy_paths(&selected, cx);
+                return;
+            }
+        }
+        let explorer_path = if explorer_focused {
             self.active_slot()
-                .and_then(|slot| slot.explorer.selected.clone())
+                .and_then(|slot| slot.explorer.selection.primary().cloned())
         } else {
             self.chrome
                 .explorer_clicked_file
@@ -247,11 +259,11 @@ impl Workspace {
     pub(crate) fn close_saved_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut kept = 0;
         let mut targets = Vec::new();
-        for index in 0..self.tabs.len() {
-            if self.tabs[index].pinned {
+        for (index, tab) in self.tabs.iter().enumerate() {
+            if tab.pinned {
                 continue;
             }
-            if self.tabs[index].is_dirty(cx) {
+            if tab.is_dirty(cx) {
                 kept += 1;
                 continue;
             }

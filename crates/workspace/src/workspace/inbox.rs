@@ -97,7 +97,8 @@ impl Workspace {
         if changed {
             cx.dismiss_system_notification(
                 super::system_notifications::notification_tag(thread_id).as_ref(),
-            );
+            )
+            .detach();
             cx.notify();
         }
     }
@@ -183,7 +184,8 @@ impl Workspace {
         self.mark_inbox_thread_items_read(&panel, &thread_id);
         cx.dismiss_system_notification(
             super::system_notifications::notification_tag(&thread_id).as_ref(),
-        );
+        )
+        .detach();
         if let Some(panel) = panel.upgrade() {
             panel.update(cx, |panel, cx| {
                 panel.mark_thread_viewed_by_id(&thread_id, cx);
@@ -199,7 +201,8 @@ impl Workspace {
                 item.unread = false;
                 cx.dismiss_system_notification(
                     super::system_notifications::notification_tag(&item.thread_id).as_ref(),
-                );
+                )
+                .detach();
             }
         }
         let panels: Vec<_> = self

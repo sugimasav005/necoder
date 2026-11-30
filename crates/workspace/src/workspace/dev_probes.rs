@@ -1125,10 +1125,7 @@ impl Workspace {
                     NamingKind::NewFile
                 };
                 self.start_naming(kind, target, name == "newfile", window, cx);
-                let value = value.to_string();
-                self.explorer.update(cx, |explorer, cx| {
-                    explorer.update_naming(|naming| naming.value = value, cx)
-                });
+                self.set_naming_text(value, cx);
                 self.confirm_naming(window, cx);
             }
             // 右クリックメニューを行の位置に出す（スクロールしていないツリー前提の見た目確認用）。
@@ -1142,7 +1139,7 @@ impl Workspace {
                     px(RAIL_WIDTH + 140.),
                     px(TITLEBAR_HEIGHT + 28. + (row as f32 + 1.) * ROW_HEIGHT),
                 );
-                self.show_context_menu(target, is_dir, position, cx);
+                self.show_context_menu(target.clone(), is_dir, vec![target], position, cx);
             }
             // 余白の右クリックメニュー（`blank_menu` = ルート / `blank_menu:<dir>` = そのフォルダ /
             // `blank_menu::bottom` = 窓の下端の近くで押した形＝窓の中へ押し戻す確認）。
@@ -1161,7 +1158,7 @@ impl Workspace {
                     .get(&target)
                     .copied()
                     .unwrap_or(StatusKind::Modified);
-                self.ask_discard(target, status, cx);
+                self.ask_discard(vec![(target, status)], cx);
             }
             // 確認の「破棄する」を押す（未追跡なら**本物のゴミ箱へ入る**。後に `undo` を続けること）。
             "confirm_discard" => self.confirm_discard(window, cx),
@@ -1182,8 +1179,8 @@ impl Workspace {
                     picker.update(cx, |picker, cx| picker.confirm_selected(cx));
                 }
             }
-            "duplicate" => self.duplicate_entry(target, cx),
-            "trash" => self.trash_entry(target, window, cx),
+            "duplicate" => self.duplicate_entries(vec![target], window, cx),
+            "trash" => self.trash_entries(vec![target], window, cx),
             "undo" => {
                 self.focus_explorer(window, cx);
                 self.undo_file_operation(&UndoFileOperation, window, cx);
@@ -1596,7 +1593,7 @@ impl Workspace {
                 self.move_entry_by_drop(root.join(source), dir_of(dir), window, cx)
             }
             ["copy", source, dir] => {
-                self.copy_external_paths_by_drop(&[PathBuf::from(source)], dir_of(dir), cx)
+                self.copy_external_paths_by_drop(&[PathBuf::from(source)], dir_of(dir), window, cx)
             }
             _ => eprintln!("NECODER_DROP_PROBE が不正: {spec:?}"),
         }

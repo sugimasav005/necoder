@@ -100,9 +100,16 @@ client はそれ以外の行（`.bashrc` の echo 等）を読み飛ばす。
    中身を送る（見つからなければ `NECODER-ABORT`）。スクリプトはちょうどその長さだけ読む（GNU `head -c` か
    `dd ibs=1`。どちらも余分に読まない＝続く RPC のバイトを食わない）→ 展開 → sha256 を確かめる（道具があれば）→
    `chmod 700` → `mv` → `version` を確かめる → 古い版を消す → `NECODER-READY` → `exec`
+   途中で失敗したら `NECODER-FAIL <gzip|checksum <値>|install|version <置いたサーバが答えた版>>` を書いて `exit 1`。
+   client はこの行を理由の正とする（`RemoteDeployError`）。直後に終わる ssh の終了コード（`exit code: 1`）で
+   上書きしない（2026-11-28 まではそれで理由が消えていた）。GUI は種類ごとに案内を出す（`ssh.hint_deploy_*`）
 4. 以後は binary の RPC
 
 配備先は従来どおり `~/.local/share/necoder/remote/servers/<version>-p<protocol>/necoder-remote-server`。
+`<version>` は `crates/host/build.rs` が組み立てる。既定はパッケージの版そのもので、ビルド時に `NECODER_BUILD_TAG`
+（英数字と `.` `_`）があれば `<版>-<tag>` になる。照合は文字列の一致だけなので、パッケージの版を変えずにサーバ側を
+直した手元のビルド（fork の自分用ブランチ等）は、タグを変えないと接続先の古いサーバと、再接続に備えて残る daemon
+（ソケット名も版を含む）が使われ続ける。`.cargo/config.toml` の `[env]` に書けば本体と remote-server に同じ値が入る。
 手元の artifact の場所: `NECODER_REMOTE_SERVER_BINARY` → `~/.local/share/necoder/remote/artifacts/<triple>/` →
 mac の `.app/Contents/Resources/remote/<triple>/` → **Windows / Linux の `<exe のフォルダ>/remote/<triple>/`**（インストーラと zip が同梱する）→
 同じプラットフォームなら隣の dev ビルド。

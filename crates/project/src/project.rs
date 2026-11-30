@@ -10,8 +10,13 @@
 
 pub mod review;
 pub mod file_operations;
+/// ファイル操作を手元と接続先のどちらでも（エクスプローラの右クリック・⌘Z）。
+pub mod host_file_operations;
 pub mod todos;
 pub mod transfer;
+/// Windows のごみ箱・エクスプローラー・既定のアプリ（macOS の trash / open の代わり）。
+#[cfg(windows)]
+mod windows_shell;
 
 use anyhow::{Context as _, Result};
 use host::{CommandOutput, CommandSpec, Host, LocalHost};
@@ -2742,7 +2747,7 @@ fn format_unix_date(unix: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-// ── ツリーのファイル操作（M10・local のみ。remote 版は M13 の Host 拡張と一緒に） ──
+// ── ツリーのファイル操作（M10・local。接続先も同じ操作は host_file_operations.rs） ──
 
 /// 空ファイルを作る（既存ならエラー＝上書きしない）。
 pub fn create_file_local(path: &Path) -> Result<()> {
@@ -2791,22 +2796,9 @@ pub fn copy_into_local(source: &Path, target_dir: &Path) -> Result<PathBuf> {
 /// 複製する。`name.ext` → `name copy.ext`（衝突したら `name copy 2.ext`…）。フォルダは再帰コピー。
 pub fn duplicate_local(path: &Path) -> Result<PathBuf> {
     let parent = path.parent().context("親フォルダが無い")?;
-    let stem = path.file_stem().and_then(OsStr::to_str).unwrap_or("copy");
-    let extension = path.extension().and_then(OsStr::to_str);
-    let mut candidate = None;
-    for index in 0..100 {
-        let name = match (index, extension) {
-            (0, Some(ext)) => format!("{stem} copy.{ext}"),
-            (0, None) => format!("{stem} copy"),
-            (n, Some(ext)) => format!("{stem} copy {}.{ext}", n + 1),
-            (n, None) => format!("{stem} copy {}", n + 1),
-        };
-        let target = parent.join(name);
-        if !target.exists() {
-            candidate = Some(target);
-            break;
-        }
-    }
+    let candidate = duplicate_names(path)
+        .map(|name| parent.join(name))
+        .find(|target| !target.exists());
     let target = candidate.context("複製先の名前を決められない（copy が多すぎる）")?;
     if path.is_dir() {
         copy_dir_recursive(path, &target)?;
@@ -2814,6 +2806,18 @@ pub fn duplicate_local(path: &Path) -> Result<PathBuf> {
         std::fs::copy(path, &target).with_context(|| format!("複製に失敗: {}", path.display()))?;
     }
     Ok(target)
+}
+
+/// 複製の名前の候補を順に（`name copy.ext`・`name copy 2.ext`… 100 件まで）。手元と接続先で共有する。
+pub(crate) fn duplicate_names(path: &Path) -> impl Iterator<Item = String> + '_ {
+    let stem = path.file_stem().and_then(OsStr::to_str).unwrap_or("copy");
+    let extension = path.extension().and_then(OsStr::to_str);
+    (0..100).map(move |index| match (index, extension) {
+        (0, Some(ext)) => format!("{stem} copy.{ext}"),
+        (0, None) => format!("{stem} copy"),
+        (n, Some(ext)) => format!("{stem} copy {}.{ext}", n + 1),
+        (n, None) => format!("{stem} copy {}", n + 1),
+    })
 }
 
 fn copy_dir_recursive(from: &Path, to: &Path) -> Result<()> {
@@ -2830,9 +2834,54 @@ fn copy_dir_recursive(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// OS のゴミ箱へ入れる（macOS: `/usr/bin/trash`、無ければ Finder 経由）。完全削除はしない。
+/// OS のゴミ箱へ入れる（macOS: `/usr/bin/trash`、無ければ Finder 経由・Windows: ごみ箱）。完全削除はしない。
 pub fn trash_local(path: &Path) -> Result<()> {
     move_to_trash_local(path).map(|_location| ())
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static TEST_TRASH_FOLDER: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 試験だけ: この thread の [`move_to_trash_local`] を、本物のゴミ箱ではなく `folder` への移動にする
+/// （`None` で元に戻す）。移した先を返すので ⌘Z でも戻せる。手元のファイル操作は背景の executor で
+/// 回るが、gpui の試験の executor（TestScheduler）は背景の仕事も試験の thread の上で順に回すので、
+/// 試験の thread に掛ければ効き、ほかの試験には効かない。
+#[cfg(feature = "test-support")]
+pub fn redirect_trash_for_tests(folder: Option<PathBuf>) {
+    TEST_TRASH_FOLDER.with(|cell| *cell.borrow_mut() = folder);
+}
+
+/// [`redirect_trash_for_tests`] が掛かっていれば、`path` をそのフォルダへ（重ならない名前で）移す。
+#[cfg(feature = "test-support")]
+fn trash_into_test_folder(path: &Path) -> Result<Option<PathBuf>> {
+    let Some(folder) = TEST_TRASH_FOLDER.with(|cell| cell.borrow().clone()) else {
+        return Ok(None);
+    };
+    std::fs::create_dir_all(&folder)
+        .with_context(|| format!("試験のゴミ箱を作れない: {}", folder.display()))?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "item".to_string());
+    let mut index = 0usize;
+    let destination = loop {
+        let candidate = folder.join(format!("{index}-{name}"));
+        if candidate.symlink_metadata().is_err() {
+            break candidate;
+        }
+        index += 1;
+    };
+    std::fs::rename(path, &destination).with_context(|| {
+        format!(
+            "試験のゴミ箱へ移せない: {} → {}",
+            path.display(),
+            destination.display()
+        )
+    })?;
+    Ok(Some(destination))
 }
 
 /// [`trash_local`] と同じくゴミ箱へ入れ、**ゴミ箱の中での場所**を返す（⌘Z で戻すため・H30）。
@@ -2841,12 +2890,28 @@ pub fn trash_local(path: &Path) -> Result<()> {
 /// `-v` を付けると標準出力へ `# Moved "<元>" to "<ゴミ箱の中>"` を書く（名前が重なると
 /// ゴミ箱側で別名になるので、場所は出力から読むしかない）。Finder 経由（それより古い macOS）は
 /// `delete` が返す項目から読む。どちらも読めなければ `None`（ゴミ箱には入ったが戻せない）。
+///
+/// Windows はごみ箱の中の場所が分からないので、常に `None`（ごみ箱には入ったが ⌘Z では戻せない）。
 pub fn move_to_trash_local(path: &Path) -> Result<Option<PathBuf>> {
     anyhow::ensure!(
         path.symlink_metadata().is_ok(),
         "存在しない: {}",
         path.display()
     );
+    #[cfg(feature = "test-support")]
+    if let Some(trashed) = trash_into_test_folder(path)? {
+        return Ok(Some(trashed));
+    }
+    #[cfg(windows)]
+    let trashed = windows_shell::move_to_recycle_bin(path).map(|()| None);
+    #[cfg(not(windows))]
+    let trashed = move_to_trash_macos(path);
+    trashed
+}
+
+/// macOS のゴミ箱へ（[`move_to_trash_local`] の中身）。
+#[cfg(not(windows))]
+fn move_to_trash_macos(path: &Path) -> Result<Option<PathBuf>> {
     if Path::new("/usr/bin/trash").exists() {
         let output = child_process::command("/usr/bin/trash")
             .arg("-v")
@@ -2896,8 +2961,9 @@ pub fn move_to_trash_local(path: &Path) -> Result<Option<PathBuf>> {
         .filter(|location| location.symlink_metadata().is_ok()))
 }
 
-/// `/usr/bin/trash -v` の出力からゴミ箱の中での場所を読む。書式は `# Moved "<元>" to "<先>"`
+/// `/usr/bin/trash -v` の出力からゴミ箱の中での場所を読む（Windows では試験だけが使う）。書式は `# Moved "<元>" to "<先>"`
 /// （引用符はエスケープされない）。元のパスが分かっているので、その後ろを切り出す。
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_trash_destination(printed: &str, original: &Path) -> Option<PathBuf> {
     let prefix = format!("# Moved \"{}\" to \"", original.display());
     printed.lines().find_map(|line| {
@@ -2914,8 +2980,18 @@ fn parse_trash_destination(printed: &str, original: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Finder で対象を表示（親フォルダを開いて選択状態にする）。macOS の `open -R`。
+/// Finder で対象を表示（親フォルダを開いて選択状態にする）。macOS の `open -R`・Windows は
+/// エクスプローラーの `/select`。
 pub fn reveal_in_finder_local(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let revealed = windows_shell::reveal_in_explorer(path);
+    #[cfg(not(windows))]
+    let revealed = reveal_in_finder_macos(path);
+    revealed
+}
+
+#[cfg(not(windows))]
+fn reveal_in_finder_macos(path: &Path) -> Result<()> {
     anyhow::ensure!(path.exists(), "存在しない: {}", path.display());
     let status = child_process::command("/usr/bin/open")
         .arg("-R")
@@ -2926,8 +3002,18 @@ pub fn reveal_in_finder_local(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// OS の既定アプリで開く（ファイル=関連付けアプリ / フォルダ=Finder）。macOS の `open`。
+/// OS の既定アプリで開く（ファイル=関連付けアプリ / フォルダ=Finder・エクスプローラー）。macOS の `open`・
+/// Windows は `explorer.exe "<path>"`（`windows_shell.rs`）。
 pub fn open_with_default_app_local(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let opened = windows_shell::open_with_default_app(path);
+    #[cfg(not(windows))]
+    let opened = open_with_default_app_macos(path);
+    opened
+}
+
+#[cfg(not(windows))]
+fn open_with_default_app_macos(path: &Path) -> Result<()> {
     anyhow::ensure!(path.exists(), "存在しない: {}", path.display());
     let status = child_process::command("/usr/bin/open")
         .arg(path)

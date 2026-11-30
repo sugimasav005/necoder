@@ -83,9 +83,9 @@ impl Workspace {
             )
     }
 
-    /// インライン命名の入力行（ツリー内に splice する・M10 ファイル操作）。見た目だけを持ち、
-    /// キーの受け口（`naming.focus`）はツリーの外枠が持つ（[`Self::render_tree`]）。行は見えている
-    /// 範囲でしか描かれないので、行に持たせるとスクロールで入力行が外れた瞬間にフォーカスを失う。
+    /// インライン命名の入力行（ツリー内に splice する・M10 ファイル操作）。入力は `EditorView::plain`
+    /// （[`Workspace::start_naming`] が作る）。Esc はツリーの外枠が受ける（[`Self::render_tree`]）。
+    /// 行は見えている範囲でしか描かれないので、始める時に入力行を見える位置へ寄せる。
     pub(crate) fn render_naming_row(&self, depth: usize, cx: &App) -> gpui::AnyElement {
         let Some(naming) = self.explorer_naming(cx) else {
             return div().h(ui::row_height(cx, ROW_HEIGHT)).into_any_element();
@@ -94,12 +94,23 @@ impl Workspace {
             NamingKind::NewDir => "▸",
             _ => " ",
         };
+        // ツリーの行は中身なりの幅（横スクロールは最長の行で測る）で、エディタは自分では幅を持たない
+        // （親いっぱいに広がる）。幅を決めないと 1 文字分に潰れる（2026-11-28）。打っている名前に
+        // 合わせて広げ、ドックの幅で止める。それより長い名前は折り返し、入力欄を下へ伸ばす。行の高さは
+        // 揃っている（仮想化のリスト）ので、伸びた入力欄は下の行の上に重ねて描く（`deferred`）。
+        let indent = 8. + depth as f32 * INDENT;
+        let field_left = indent + 12. + 4.;
+        let available = (self.chrome.explorer_width - field_left - 12.).max(120.);
+        let typed = self.naming_text(cx).unwrap_or_else(|| naming.value.clone());
+        let width = naming_field_width(&typed).min(available);
+        let height = self.naming_field_height(cx);
         div()
+            .relative()
             .flex()
             .items_center()
             .gap(px(4.))
             .h(ui::row_height(cx, ROW_HEIGHT))
-            .pl(px(8. + depth as f32 * INDENT))
+            .pl(px(indent))
             .pr(px(8.))
             .child(
                 div()
@@ -109,33 +120,62 @@ impl Workspace {
                     .text_color(self.theme.fg2)
                     .child(icon),
             )
-            .child(self.render_naming_field(&naming.value).flex_1())
+            // 行の中で入力欄の場所を取っておく（ツリーの横幅の計算と、行の並びのため）。
+            .child(div().flex_none().w(px(width)).h(px(22.)))
+            .child(
+                gpui::deferred(
+                    self.render_naming_field(&naming.value)
+                        .absolute()
+                        .top(px(0.5))
+                        .left(px(field_left))
+                        .w(px(width))
+                        .h(px(height)),
+                )
+                .with_priority(1),
+            )
             .into_any_element()
     }
 
-    /// 命名の入力欄の見た目（アクセント枠 + 末尾のキャレットバー）。行・セル共通で、幅は置く側が決める。
+    /// 命名の入力欄の高さ（px）。1 行なら 22px、折り返したら行数ぶん伸ばす（上限 6 行ほど）。
+    fn naming_field_height(&self, cx: &App) -> f32 {
+        let content = self
+            .chrome
+            .explorer_naming_input
+            .as_ref()
+            .map(|input| f32::from(input.read(cx).content_height()))
+            .unwrap_or(0.0);
+        (content + 4.0).clamp(22.0, 130.0)
+    }
+
+    /// 命名の入力欄（アクセント枠の中に 1 行のエディタ）。行・セル共通で、幅は置く側が決める。
+    /// 入力欄が無い時（開発用の撮影フックで命名だけを立てた時）は、名前を文字で出す。
     fn render_naming_field(&self, value: &str) -> gpui::Div {
         let theme = &self.theme;
         let accent = self.accent();
-        div()
+        let field = div()
             .flex()
             .items_center()
-            .h(px(19.))
-            .px(px(6.))
+            .h(px(22.))
+            .px(px(5.))
             .rounded(px(4.))
             .bg(theme.bg1)
             .border_1()
             .border_color(accent)
-            .text_size(px(12.))
+            .text_size(px(super::explorer_controller::NAMING_FONT_SIZE))
             .text_color(theme.fg0)
-            .overflow_hidden()
-            .child(
-                div()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(SharedString::from(value.to_string())),
-            )
-            .child(div().flex_none().w(px(1.5)).h(px(13.)).bg(accent))
+            .overflow_hidden();
+        match &self.chrome.explorer_naming_input {
+            // エディタは親いっぱいに広がる（自分では大きさを持たない）。幅・高さとも決めて渡す。
+            Some(input) => field.child(div().flex_1().min_w_0().h_full().child(input.clone())),
+            None => field
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(SharedString::from(value.to_string())),
+                )
+                .child(div().flex_none().w(px(1.5)).h(px(13.)).bg(accent)),
+        }
     }
 
     /// D&D の受け面を付ける（エクスプローラ内の移動 = [`DraggedFile`] / Finder からの追加 =
@@ -167,8 +207,13 @@ impl Workspace {
                 this.move_entry_by_drop(dragged.source.clone(), move_target.clone(), window, cx);
             }))
             .on_drop(
-                cx.listener(move |this, dropped: &ExternalPaths, _window, cx| {
-                    this.copy_external_paths_by_drop(dropped.paths(), target_dir.clone(), cx);
+                cx.listener(move |this, dropped: &ExternalPaths, window, cx| {
+                    this.copy_external_paths_by_drop(
+                        dropped.paths(),
+                        target_dir.clone(),
+                        window,
+                        cx,
+                    );
                 }),
             )
     }
@@ -193,7 +238,6 @@ impl Workspace {
             naming.as_ref().map(ExplorerNaming::placement),
             &root,
         );
-        let widest_row = explorer::widest_display_row(&slot.explorer.rows, &display_rows);
         let row_count = display_rows.len();
         let list = gpui::uniform_list(
             "explorer-tree",
@@ -202,11 +246,10 @@ impl Workspace {
                 this.render_tree_range(&display_rows, range, cx)
             }),
         )
-        // 横スクロール可（VSCode/Zed 方式）。深い階層はインデントで右に押し出されるが、
-        // 行は自然幅（min_w_full）＝切らずに全部並べ、あふれた分は横スクロールで読む。
-        // 幅は見えていない行も含めて最も長くなりそうな行で測る（`widest_display_row`）。
-        .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
-        .with_width_from_item(widest_row)
+        // 行はドックの幅に収める（2026-11-28 本人判断）。入りきらない名前は真ん中を … で省く
+        // （Finder と同じ・先頭と拡張子が残る）。以前は自然幅で横スクロールさせていたが、長い名前の
+        // 行が右端で切れ、git の状態の印（U 等）まで押し出されて見えなかった。
+        .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::FitList)
         .track_scroll(&self.chrome.explorer_scroll)
         .size_full();
         let is_local = !slot.worktree.is_remote();
@@ -217,10 +260,8 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             // 命名の入力のキーはここで受ける（入力行がスクロールで描かれなくなっても外れない）。
-            .when_some(naming.map(|naming| naming.focus), |element, focus| {
-                element
-                    .track_focus(&focus)
-                    .on_key_down(cx.listener(Self::on_naming_key_down))
+            .when(naming.is_some(), |element| {
+                element.on_key_down(cx.listener(Self::on_naming_key_down))
             })
             // 余白の右クリック = ルートのメニュー（空のフォルダでも新規作成・Finder へ行ける）。
             // 行の右クリックは行の側で止まる（`right_click_entry`）。
@@ -250,7 +291,7 @@ impl Workspace {
         };
         let theme = self.theme.clone();
         let color = slot.color;
-        let selected = slot.explorer.selected.clone();
+        let selection = &slot.explorer.selection;
         let git_status = &self.repository.status;
         let root = slot.worktree.root().to_path_buf(); // ドラッグ時の @メンション相対パス用
         range
@@ -261,7 +302,7 @@ impl Workspace {
                     .get(*index)
                     .map(|row| {
                         self.render_tree_row(
-                            slot, *index, row, &theme, color, &selected, git_status, &root, cx,
+                            slot, *index, row, &theme, color, selection, git_status, &root, cx,
                         )
                     })
                     .unwrap_or_else(|| div().h(ui::row_height(cx, ROW_HEIGHT)).into_any_element()),
@@ -282,19 +323,19 @@ impl Workspace {
         row: &TreeRow,
         theme: &Theme,
         color: Hsla,
-        selected: &Option<PathBuf>,
+        selection: &explorer::Selection,
         git_status: &HashMap<PathBuf, StatusKind>,
         root: &Path,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = theme.clone();
-        let selected = selected.clone();
         let root = root.to_path_buf();
         let is_local = !slot.worktree.is_remote();
         {
             let path = row.path.clone();
             let is_dir = row.is_dir;
-            let is_selected = selected.as_ref() == Some(&row.path);
+            // 複数を選んでいれば全部に同じ見た目（bg3 + 左バー）を出す。
+            let is_selected = selection.contains(&row.path);
             // git 色分け: ファイルは自身の状態、フォルダは配下に変更があれば ● を出す。
             let file_status = if is_dir {
                 None
@@ -322,9 +363,8 @@ impl Workspace {
             div()
                 .id(("tree-row", index))
                 .flex()
-                // 横スクロール時も選択/hover 背景が幅いっぱいに伸びるよう最低でもビューポート幅。
-                // 名前が長ければこの下限を超えて伸び、ツリーの横スクロールで読める。
-                .min_w_full()
+                // 行はドックの幅いっぱい（名前は下で省いて収める）。
+                .w_full()
                 .items_center()
                 .gap(px(4.))
                 .h(ui::row_height(cx, ROW_HEIGHT))
@@ -377,17 +417,29 @@ impl Workspace {
                 )
                 .child(file_icon(&row.name, is_dir, row.is_expanded, &theme))
                 .child(
-                    // 名前は自然幅＝深い階層でも切らない（従来は flex_1 + overflow_hidden で
-                    // インデントに幅を食われると名前が消えていた）。あふれは親の横スクロールで読む。
+                    // 名前は残りの幅いっぱい（バッジを右端へ寄せる）。入りきらなければ真ん中を … で
+                    // 省く。深い階層でインデントに幅を食われても、最低 40px は名前に残す（以前、
+                    // 切り詰めで名前が消えたため自然幅にしていた経緯がある）。省いた時は全体をツールチップで。
                     div()
-                        .flex_none()
+                        .id(("tree-name", index))
+                        .flex_1()
+                        .min_w(px(40.))
+                        .overflow_hidden()
                         .whitespace_nowrap()
+                        .text_ellipsis_middle()
                         .text_color(name_color)
-                        .child(row.name.clone()),
+                        .child(row.name.clone())
+                        .when(
+                            tree_name_may_be_cut(
+                                &row.name,
+                                self.chrome.explorer_width,
+                                row.depth,
+                            ),
+                            |element| {
+                                element.tooltip(Tooltip::text(row.name.clone(), theme.clone()))
+                            },
+                        ),
                 )
-                // 名前と右バッジの間の伸縮スペーサ。名前が短い時はバッジを右端へ寄せ、
-                // 名前が長い時は 0 に潰れて行が伸びる（横スクロール発火）。
-                .child(div().flex_1())
                 // git バッジ（ファイル=状態文字・フォルダ=変更あり ●）
                 .when_some(file_status, |element, status| {
                     element.child(
@@ -418,6 +470,15 @@ impl Workspace {
                 // 発火してしまう（Finder 風移動の癖になる）。gpui はドラッグが成立（2px）すると
                 // クリック合成を破棄するので、on_click ならドラッグ時に誤発火しない。
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    // ⌘（Windows は Ctrl）/ Shift 付き = 選択だけを変える（開かない・開閉しない）。
+                    if this.modified_click_explorer_entry(
+                        path.clone(),
+                        event.modifiers(),
+                        window,
+                        cx,
+                    ) {
+                        return;
+                    }
                     if is_dir {
                         // フォルダも押したら選択にする（⌥⌘C でコピーされるのは選択＝最後に押した項目）。
                         this.select_explorer_entry(path.clone());
@@ -465,13 +526,19 @@ impl Workspace {
             .unwrap_or_else(|| slot.worktree.root().to_path_buf());
         // controller refresh が事前構築した cache だけを読む。cache miss は空表示で、I/O はしない。
         let entries = slot.listed_dir(&dir);
-        let selected = slot.explorer.selected.clone();
-        // インライン命名: 新規 = 先頭のセル・名前の変更 = 対象のセルの代わり（`start_naming` が
+        // アイコン表示は 1 件だけを選ぶ（複数の選択はツリーだけ）。
+        let selected = slot.explorer.selection.primary().cloned();
+        // インライン命名: 新規 = フォルダの後ろ・ファイルの先頭のセル（新規フォルダは先頭）・名前の変更 = 対象のセルの代わり（`start_naming` が
         // 作る場所へ入ってから始めるので、新規の入力はいつもこのフォルダに出る）。
         let naming = self.explorer_naming(cx);
-        let creating_here = naming
+        // 新規の入力を差す位置（フォルダの後ろ・ファイルの先頭 = ツリーと同じ・2026-11-29）。
+        let naming_at = naming
             .as_ref()
-            .is_some_and(|naming| naming.kind != NamingKind::Rename && naming.parent == dir);
+            .filter(|naming| naming.kind != NamingKind::Rename && naming.parent == dir)
+            .and_then(|naming| {
+                let is_dir = entries.iter().map(|entry| entry.is_dir);
+                explorer::naming_insert_index(naming.kind, is_dir)
+            });
         let renaming = naming
             .as_ref()
             .filter(|naming| naming.kind == NamingKind::Rename)
@@ -486,10 +553,8 @@ impl Workspace {
             .gap(px(2.))
             .p(px(6.))
             // 命名の入力のキーはグリッドの外枠で受ける（ツリーと同じ）。
-            .when_some(naming.map(|naming| naming.focus), |element, focus| {
-                element
-                    .track_focus(&focus)
-                    .on_key_down(cx.listener(Self::on_naming_key_down))
+            .when(naming.is_some(), |element| {
+                element.on_key_down(cx.listener(Self::on_naming_key_down))
             })
             // 余白の右クリック = 現在フォルダのメニュー（セルの右クリックはセルの側で止まる）。
             .on_mouse_down(
@@ -500,94 +565,98 @@ impl Workspace {
             )
             // D&D の受け（Finder 風・接続先はアップロード）: セルの外（余白）へ落とす = 現在フォルダへ。
             .map(|element| Self::drop_into(element, dir.clone(), color, false, is_local, cx))
-            .when(creating_here, |element| {
-                element.child(self.render_naming_cell(None, cx))
-            })
-            .children(entries.into_iter().enumerate().map(|(index, entry)| {
-                if renaming.as_ref() == Some(&entry.path) {
-                    return self.render_naming_cell(Some(entry.is_dir), cx);
-                }
-                let is_dir = entry.is_dir;
-                let is_ignored = entry.ignored;
-                let path = entry.path.clone();
-                let is_selected = selected.as_ref() == Some(&entry.path);
-                div()
-                    .id(("icon-cell", index))
-                    // ドラッグできる（composer へ @メンション / フォルダセルへ落として移動）。
-                    .on_drag(
-                        DraggedFile {
-                            path: entry
-                                .path
-                                .strip_prefix(&root)
-                                .unwrap_or(&entry.path)
-                                .to_string_lossy()
-                                .to_string()
-                                .into(),
-                            source: entry.path.clone(),
-                            theme: theme.clone(),
-                        },
-                        |dragged, _offset, _window, cx| cx.new(|_| dragged.clone()),
-                    )
-                    // フォルダセル = その中へ（濃い面）。ファイルセルは背景（現在フォルダ）に任せる。
-                    .when(is_dir, |element| {
-                        Self::drop_into(element, entry.path.clone(), color, true, is_local, cx)
-                    })
-                    .w(px(84.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(4.))
-                    .px(px(4.))
-                    .py(px(8.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme.bg3))
-                    .when(is_selected, |element| element.bg(theme.bg3))
-                    .when(is_ignored, |element| element.opacity(0.45))
-                    // 大きめアイコン（グリッド用に 2 倍スケール）
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(30.))
-                            .child(icon_large(&entry.name, is_dir, &theme)),
-                    )
-                    .child(
-                        div()
-                            .max_w_full()
-                            .text_size(px(11.))
-                            .text_color(theme.fg1)
-                            .text_center()
-                            .overflow_hidden()
-                            .child(SharedString::from(entry.name.clone())),
-                    )
-                    // click で開く/中に入る（on_click = ドラッグ成立時は発火しない・ツリーと同じ理由）。
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        if is_dir {
-                            this.enter_dir(path.clone(), cx);
-                        } else {
-                            this.click_explorer_file(
-                                path.clone(),
-                                event.click_count(),
-                                is_local,
-                                window,
-                                cx,
-                            );
-                            cx.stop_propagation(); // フォーカスはエディタへ
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener({
-                            let path = entry.path.clone();
-                            move |this, event: &MouseDownEvent, window, cx| {
-                                this.right_click_entry(path.clone(), is_dir, event, window, cx)
+            .children({
+                let cells = entries.into_iter().enumerate().map(|(index, entry)| {
+                    if renaming.as_ref() == Some(&entry.path) {
+                        return self.render_naming_cell(Some(entry.is_dir), cx);
+                    }
+                    let is_dir = entry.is_dir;
+                    let is_ignored = entry.ignored;
+                    let path = entry.path.clone();
+                    let is_selected = selected.as_ref() == Some(&entry.path);
+                    div()
+                        .id(("icon-cell", index))
+                        // ドラッグできる（composer へ @メンション / フォルダセルへ落として移動）。
+                        .on_drag(
+                            DraggedFile {
+                                path: entry
+                                    .path
+                                    .strip_prefix(&root)
+                                    .unwrap_or(&entry.path)
+                                    .to_string_lossy()
+                                    .to_string()
+                                    .into(),
+                                source: entry.path.clone(),
+                                theme: theme.clone(),
+                            },
+                            |dragged, _offset, _window, cx| cx.new(|_| dragged.clone()),
+                        )
+                        // フォルダセル = その中へ（濃い面）。ファイルセルは背景（現在フォルダ）に任せる。
+                        .when(is_dir, |element| {
+                            Self::drop_into(element, entry.path.clone(), color, true, is_local, cx)
+                        })
+                        .w(px(84.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(4.))
+                        .py(px(8.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.bg3))
+                        .when(is_selected, |element| element.bg(theme.bg3))
+                        .when(is_ignored, |element| element.opacity(0.45))
+                        // 大きめアイコン（グリッド用に 2 倍スケール）
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(30.))
+                                .child(icon_large(&entry.name, is_dir, &theme)),
+                        )
+                        .child(
+                            div()
+                                .max_w_full()
+                                .text_size(px(11.))
+                                .text_color(theme.fg1)
+                                .text_center()
+                                .overflow_hidden()
+                                .child(SharedString::from(entry.name.clone())),
+                        )
+                        // click で開く/中に入る（on_click = ドラッグ成立時は発火しない・ツリーと同じ理由）。
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if is_dir {
+                                this.enter_dir(path.clone(), cx);
+                            } else {
+                                this.click_explorer_file(
+                                    path.clone(),
+                                    event.click_count(),
+                                    is_local,
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation(); // フォーカスはエディタへ
                             }
-                        }),
-                    )
-                    .into_any_element()
-            }))
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener({
+                                let path = entry.path.clone();
+                                move |this, event: &MouseDownEvent, window, cx| {
+                                    this.right_click_entry(path.clone(), is_dir, event, window, cx)
+                                }
+                            }),
+                        )
+                        .into_any_element()
+                });
+                let mut cells: Vec<gpui::AnyElement> = cells.collect();
+                if let Some(at) = naming_at {
+                    cells.insert(at.min(cells.len()), self.render_naming_cell(None, cx));
+                }
+                cells
+            })
             .into_any_element()
     }
 
@@ -612,9 +681,18 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .h(px(30.))
-                    .child(icon_large(&naming.value, is_dir, &self.theme)),
+                    // アイコンは打っている名前から引く（拡張子が変われば絵も変わる）。
+                    .child(icon_large(
+                        &self.naming_text(cx).unwrap_or_else(|| naming.value.clone()),
+                        is_dir,
+                        &self.theme,
+                    )),
             )
-            .child(self.render_naming_field(&naming.value).w_full())
+            .child(
+                self.render_naming_field(&naming.value)
+                    .w_full()
+                    .h(px(self.naming_field_height(cx))),
+            )
             .into_any_element()
     }
 
@@ -647,27 +725,26 @@ impl Workspace {
         chain.reverse();
         // 460px に収まるよう末尾 3 段（＝現在フォルダ + 親 2 つ）だけ見せる。
         let visible_start = chain.len().saturating_sub(3);
-        // インライン命名: 新規 = 作る段の先頭の行・名前の変更 = 対象の行の代わり（`start_naming` が
+        // インライン命名: 新規 = 作る段のフォルダの後ろ・ファイルの先頭の行（新規フォルダは先頭）・名前の変更 = 対象の行の代わり（`start_naming` が
         // 作る場所へ入ってから始めるので、新規の入力はいつも最後の段に出る）。
         let naming = self.explorer_naming(cx);
         let renaming = naming
             .as_ref()
             .filter(|naming| naming.kind == NamingKind::Rename)
             .and_then(|naming| naming.target.clone());
-        let creating_in = naming
+        // 新規を作るフォルダと種類（入力はその段の、フォルダの後ろ・ファイルの先頭に出す）。
+        let creating = naming
             .as_ref()
             .filter(|naming| naming.kind != NamingKind::Rename)
-            .map(|naming| naming.parent.clone());
+            .map(|naming| (naming.parent.clone(), naming.kind));
 
         div()
             .flex_1()
             .flex()
             .overflow_hidden()
             // 命名の入力のキーはカラム全体の外枠で受ける（ツリーと同じ）。
-            .when_some(naming.map(|naming| naming.focus), |element, focus| {
-                element
-                    .track_focus(&focus)
-                    .on_key_down(cx.listener(Self::on_naming_key_down))
+            .when(naming.is_some(), |element| {
+                element.on_key_down(cx.listener(Self::on_naming_key_down))
             })
             // 段より右の余白の右クリック = 現在フォルダのメニュー（段の中は段の側で受ける）。
             .on_mouse_down(
@@ -710,113 +787,124 @@ impl Workspace {
                             .map(|element| {
                                 Self::drop_into(element, dir.clone(), color, false, is_local, cx)
                             })
-                            .when(creating_in.as_ref() == Some(dir), |element| {
-                                element.child(self.render_naming_row(0, cx))
-                            })
-                            .children(entries.into_iter().enumerate().map(|(row_index, entry)| {
-                                if renaming.as_ref() == Some(&entry.path) {
-                                    return self.render_naming_row(0, cx);
-                                }
-                                let is_dir = entry.is_dir;
-                                let is_ignored = entry.ignored;
-                                let path = entry.path.clone();
-                                let on_path = selected_child.as_ref() == Some(&entry.path);
-                                div()
-                                    .id(("col", column_index * 1000 + row_index))
-                                    // ドラッグできる（composer へ @メンション / フォルダ行へ落として移動）。
-                                    .on_drag(
-                                        DraggedFile {
-                                            path: entry
-                                                .path
-                                                .strip_prefix(&root)
-                                                .unwrap_or(&entry.path)
-                                                .to_string_lossy()
-                                                .to_string()
-                                                .into(),
-                                            source: entry.path.clone(),
-                                            theme: theme.clone(),
-                                        },
-                                        |dragged, _offset, _window, cx| cx.new(|_| dragged.clone()),
-                                    )
-                                    // フォルダ行 = その中へ（濃い面）。ファイル行はカラム背景（この段）に任せる。
-                                    .when(is_dir, |element| {
-                                        Self::drop_into(
-                                            element,
-                                            entry.path.clone(),
-                                            color,
-                                            true,
-                                            is_local,
-                                            cx,
+                            .children({
+                                let naming_at = creating
+                                    .as_ref()
+                                    .filter(|(parent, _)| parent == dir)
+                                    .and_then(|(_, kind)| {
+                                        let is_dir = entries.iter().map(|entry| entry.is_dir);
+                                        explorer::naming_insert_index(*kind, is_dir)
+                                    });
+                                let cells = entries.into_iter().enumerate().map(|(row_index, entry)| {
+                                    if renaming.as_ref() == Some(&entry.path) {
+                                        return self.render_naming_row(0, cx);
+                                    }
+                                    let is_dir = entry.is_dir;
+                                    let is_ignored = entry.ignored;
+                                    let path = entry.path.clone();
+                                    let on_path = selected_child.as_ref() == Some(&entry.path);
+                                    div()
+                                        .id(("col", column_index * 1000 + row_index))
+                                        // ドラッグできる（composer へ @メンション / フォルダ行へ落として移動）。
+                                        .on_drag(
+                                            DraggedFile {
+                                                path: entry
+                                                    .path
+                                                    .strip_prefix(&root)
+                                                    .unwrap_or(&entry.path)
+                                                    .to_string_lossy()
+                                                    .to_string()
+                                                    .into(),
+                                                source: entry.path.clone(),
+                                                theme: theme.clone(),
+                                            },
+                                            |dragged, _offset, _window, cx| cx.new(|_| dragged.clone()),
                                         )
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .h(ui::row_height(cx, ROW_HEIGHT))
-                                    .px(px(7.))
-                                    .text_size(px(12.))
-                                    .text_color(if on_path { theme.fg0 } else { theme.fg1 })
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(theme.bg3).text_color(theme.fg0))
-                                    .when(on_path, |element| element.bg(theme.bg3))
-                                    .when(is_ignored, |element| element.opacity(0.45))
-                                    .child(file_icon(
-                                        &entry.name,
-                                        is_dir,
-                                        is_dir && on_path,
-                                        &theme,
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(SharedString::from(entry.name.clone())),
-                                    )
-                                    // フォルダは中に入る合図の ›
-                                    .when(is_dir, |element| {
-                                        element.child(
+                                        // フォルダ行 = その中へ（濃い面）。ファイル行はカラム背景（この段）に任せる。
+                                        .when(is_dir, |element| {
+                                            Self::drop_into(
+                                                element,
+                                                entry.path.clone(),
+                                                color,
+                                                true,
+                                                is_local,
+                                                cx,
+                                            )
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .h(ui::row_height(cx, ROW_HEIGHT))
+                                        .px(px(7.))
+                                        .text_size(px(12.))
+                                        .text_color(if on_path { theme.fg0 } else { theme.fg1 })
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(theme.bg3).text_color(theme.fg0))
+                                        .when(on_path, |element| element.bg(theme.bg3))
+                                        .when(is_ignored, |element| element.opacity(0.45))
+                                        .child(file_icon(
+                                            &entry.name,
+                                            is_dir,
+                                            is_dir && on_path,
+                                            &theme,
+                                        ))
+                                        .child(
                                             div()
-                                                .flex_none()
-                                                .text_size(px(9.))
-                                                .text_color(theme.fg2)
-                                                .child("›"),
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(SharedString::from(entry.name.clone())),
                                         )
-                                    })
-                                    // click で開く/中に入る（on_click = ドラッグ成立時は発火しない・ツリーと同じ理由）。
-                                    .on_click(cx.listener(
-                                        move |this, event: &ClickEvent, window, cx| {
-                                            if is_dir {
-                                                this.enter_dir(path.clone(), cx);
-                                            } else {
-                                                this.click_explorer_file(
-                                                    path.clone(),
-                                                    event.click_count(),
-                                                    is_local,
-                                                    window,
-                                                    cx,
-                                                );
-                                                cx.stop_propagation(); // フォーカスはエディタへ
-                                            }
-                                        },
-                                    ))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener({
-                                            let path = entry.path.clone();
-                                            move |this, event: &MouseDownEvent, window, cx| {
-                                                this.right_click_entry(
-                                                    path.clone(),
-                                                    is_dir,
-                                                    event,
-                                                    window,
-                                                    cx,
-                                                )
-                                            }
-                                        }),
-                                    )
-                                    .into_any_element()
-                            }))
+                                        // フォルダは中に入る合図の ›
+                                        .when(is_dir, |element| {
+                                            element.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_size(px(9.))
+                                                    .text_color(theme.fg2)
+                                                    .child("›"),
+                                            )
+                                        })
+                                        // click で開く/中に入る（on_click = ドラッグ成立時は発火しない・ツリーと同じ理由）。
+                                        .on_click(cx.listener(
+                                            move |this, event: &ClickEvent, window, cx| {
+                                                if is_dir {
+                                                    this.enter_dir(path.clone(), cx);
+                                                } else {
+                                                    this.click_explorer_file(
+                                                        path.clone(),
+                                                        event.click_count(),
+                                                        is_local,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation(); // フォーカスはエディタへ
+                                                }
+                                            },
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener({
+                                                let path = entry.path.clone();
+                                                move |this, event: &MouseDownEvent, window, cx| {
+                                                    this.right_click_entry(
+                                                        path.clone(),
+                                                        is_dir,
+                                                        event,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                }
+                                            }),
+                                        )
+                                        .into_any_element()
+                                });
+                                let mut cells: Vec<gpui::AnyElement> = cells.collect();
+                                if let Some(at) = naming_at {
+                                    cells.insert(at.min(cells.len()), self.render_naming_row(0, cx));
+                                }
+                                cells
+                            })
                     }),
             )
             .into_any_element()
@@ -1109,6 +1197,13 @@ impl Workspace {
         let path = menu.path.clone();
         let is_dir = menu.is_dir;
         let position = menu.position;
+        // 選んでいる全部に効く項目の対象（選んでいない行を右クリックした時は、その行だけ）。
+        let targets = if menu.targets.is_empty() {
+            vec![path.clone()]
+        } else {
+            menu.targets.clone()
+        };
+        let count = targets.len();
 
         let item = move |id: &'static str, label: String| {
             div()
@@ -1148,7 +1243,8 @@ impl Workspace {
         // 複製・ゴミ箱・ダウンロードのような項目そのものへの操作は出さない（ツリーの余白 = ルートなので、
         // プロジェクトごと消す入口を余白に置かない）。
         if menu.background {
-            if is_local {
+            // 新規ファイル / 新規フォルダは接続先でも出す（接続先は背景で作る・host_file_operations）。
+            {
                 for (id, label, kind) in [
                     (
                         "ctx-new-file",
@@ -1169,6 +1265,8 @@ impl Workspace {
                         }),
                     ));
                 }
+            }
+            if is_local {
                 let reveal_path = path.clone();
                 menu_box = menu_box.child(
                     item("ctx-reveal", i18n::t!("explorer.ctx_reveal")).on_mouse_down(
@@ -1284,36 +1382,47 @@ impl Workspace {
         // 破棄は取り消せないので確認を挟む。未追跡・add しただけのファイルは git に戻す先が無く
         // ゴミ箱へ入れる（local のみ）ので、remote では HEAD へ戻せるもの（変更・削除）だけに出す。
         // 競合中のファイルは破棄を出さない（どちらを残すかは人が決める・ステージ = 解決済みの印）。
-        let change = if is_dir {
-            None
-        } else {
-            self.repository.status.get(&path).copied()
-        };
-        if let Some(status) = change {
-            let stage_path = path.clone();
-            menu_box = menu_box.child(
-                item("ctx-stage", i18n::t!("explorer.ctx_stage")).on_mouse_down(
+        // 複数を選んでいれば、対象のうち変更のあるファイルだけに効かせる（どれかが条件を満たせば出す）。
+        let changes: Vec<(PathBuf, StatusKind)> = targets
+            .iter()
+            .filter_map(|target| {
+                self.repository
+                    .status
+                    .get(target)
+                    .map(|status| (target.clone(), *status))
+            })
+            .collect();
+        if !changes.is_empty() {
+            let stage_paths: Vec<PathBuf> = changes.iter().map(|(path, _)| path.clone()).collect();
+            let label = match stage_paths.len() {
+                1 => i18n::t!("explorer.ctx_stage"),
+                n => i18n::t!("explorer.ctx_stage_many", "n" => n),
+            };
+            menu_box = menu_box.child(item("ctx-stage", label).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _window, cx| {
+                    this.stage_from_explorer(stage_paths.clone(), cx)
+                }),
+            ));
+            let discardable: Vec<(PathBuf, StatusKind)> = changes
+                .into_iter()
+                .filter(|(_, status)| match status {
+                    StatusKind::Conflicted => false,
+                    StatusKind::Modified | StatusKind::Deleted => true,
+                    StatusKind::Added | StatusKind::Untracked => is_local,
+                })
+                .collect();
+            if !discardable.is_empty() {
+                let label = match discardable.len() {
+                    1 => i18n::t!("explorer.ctx_discard"),
+                    n => i18n::t!("explorer.ctx_discard_many", "n" => n),
+                };
+                menu_box = menu_box.child(item("ctx-discard", label).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _window, cx| {
-                        this.stage_from_explorer(stage_path.clone(), cx)
+                        this.ask_discard(discardable.clone(), cx)
                     }),
-                ),
-            );
-            let discardable = match status {
-                StatusKind::Conflicted => false,
-                StatusKind::Modified | StatusKind::Deleted => true,
-                StatusKind::Added | StatusKind::Untracked => is_local,
-            };
-            if discardable {
-                let discard_path = path.clone();
-                menu_box = menu_box.child(
-                    item("ctx-discard", i18n::t!("explorer.ctx_discard")).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _window, cx| {
-                            this.ask_discard(discard_path.clone(), status, cx)
-                        }),
-                    ),
-                );
+                ));
             }
         }
         // ── 既定アプリで開く / Finder で表示（ローカルのみ・シングルクリックで代替できない操作） ──
@@ -1340,15 +1449,17 @@ impl Workspace {
         // ── 接続先とのファイルの受け渡し（O37・remote のみ）: 手元へ保存 / 手元から送る。
         // 送る先はフォルダならその中・ファイルなら同じフォルダ（ルート直下へはファイルの行から）。
         if !is_local {
-            let download_path = path.clone();
-            menu_box = menu_box.child(
-                item("ctx-download", i18n::t!("explorer.ctx_download")).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _window, cx| {
-                        this.download_entry(download_path.clone(), cx)
-                    }),
-                ),
-            );
+            let download_paths = targets.clone();
+            let label = match count {
+                1 => i18n::t!("explorer.ctx_download"),
+                n => i18n::t!("explorer.ctx_download_many", "n" => n),
+            };
+            menu_box = menu_box.child(item("ctx-download", label).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _window, cx| {
+                    this.download_entries(download_paths.clone(), cx)
+                }),
+            ));
             let (upload_dir, label) = if is_dir {
                 (Some(path.clone()), i18n::t!("explorer.ctx_upload_into"))
             } else {
@@ -1366,26 +1477,30 @@ impl Workspace {
                 ));
             }
         }
-        // ── ファイル操作（M10・local のみ） ──
-        if is_local {
-            let base = path.clone();
-            menu_box = menu_box.child(
-                item("ctx-new-file", i18n::t!("explorer.ctx_new_file")).on_mouse_down(
+        // ── ファイル操作（M10・接続先も。接続先は背景で回す・接続先はゴミ箱を使わず確かめてから完全に削除） ──
+        // 新規ファイル / 新規フォルダは選択を解除してから、右クリックした場所に作る（作ったものを選ぶ）。
+        {
+            for (id, label, kind) in [
+                (
+                    "ctx-new-file",
+                    i18n::t!("explorer.ctx_new_file"),
+                    NamingKind::NewFile,
+                ),
+                (
+                    "ctx-new-dir",
+                    i18n::t!("explorer.ctx_new_dir"),
+                    NamingKind::NewDir,
+                ),
+            ] {
+                let base = path.clone();
+                menu_box = menu_box.child(item(id, label).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
-                        this.start_naming(NamingKind::NewFile, base.clone(), is_dir, window, cx)
+                        this.clear_explorer_selection();
+                        this.start_naming(kind, base.clone(), is_dir, window, cx)
                     }),
-                ),
-            );
-            let base = path.clone();
-            menu_box = menu_box.child(
-                item("ctx-new-dir", i18n::t!("explorer.ctx_new_dir")).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        this.start_naming(NamingKind::NewDir, base.clone(), is_dir, window, cx)
-                    }),
-                ),
-            );
+                ));
+            }
             let base = path.clone();
             menu_box = menu_box.child(
                 item("ctx-rename", i18n::t!("explorer.ctx_rename")).on_mouse_down(
@@ -1395,22 +1510,31 @@ impl Workspace {
                     }),
                 ),
             );
-            let base = path.clone();
-            menu_box = menu_box.child(
-                item("ctx-duplicate", i18n::t!("explorer.ctx_duplicate")).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _window, cx| this.duplicate_entry(base.clone(), cx)),
-                ),
-            );
-            let base = path.clone();
-            menu_box = menu_box.child(
-                item("ctx-trash", i18n::t!("explorer.ctx_trash")).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        this.trash_entry(base.clone(), window, cx)
-                    }),
-                ),
-            );
+            let duplicate_paths = targets.clone();
+            let label = match count {
+                1 => i18n::t!("explorer.ctx_duplicate"),
+                n => i18n::t!("explorer.ctx_duplicate_many", "n" => n),
+            };
+            menu_box = menu_box.child(item("ctx-duplicate", label).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.duplicate_entries(duplicate_paths.clone(), window, cx)
+                }),
+            ));
+            let trash_paths = targets.clone();
+            // 接続先はゴミ箱に入れず完全に消す（名前を出して確かめる）ので、文言も変える。
+            let label = match (is_local, count) {
+                (true, 1) => i18n::t!("explorer.ctx_trash"),
+                (true, n) => i18n::t!("explorer.ctx_trash_many", "n" => n),
+                (false, 1) => i18n::t!("explorer.ctx_delete_permanently"),
+                (false, n) => i18n::t!("explorer.ctx_delete_permanently_many", "n" => n),
+            };
+            menu_box = menu_box.child(item("ctx-trash", label).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.trash_entries(trash_paths.clone(), window, cx)
+                }),
+            ));
         }
         let copy_path = path.clone();
         menu_box = menu_box.child(
@@ -1463,32 +1587,110 @@ impl Workspace {
     }
 
     /// 「変更を破棄」の確認（D16）。取り消せない操作なので押した後に一度だけ聞く。
-    /// 既定の強調は安全側（キャンセル）に置く＝勢いで押しても消えない。
     pub(crate) fn render_explorer_discard_confirm(
         &self,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let confirm = self.explorer.read(cx).discard_confirm()?;
-        let theme = self.theme.clone();
-        let name = confirm
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| confirm.path.display().to_string());
-        let relative = self
-            .active_worktree()
-            .and_then(|worktree| confirm.path.strip_prefix(worktree.root()).ok())
-            .map(|relative| relative.display().to_string())
-            .unwrap_or_else(|| confirm.path.display().to_string());
-        let body = match confirm.status {
-            StatusKind::Untracked | StatusKind::Added => {
-                i18n::t!("explorer.discard_body_untracked", "key" => keymap_core::keystroke_label("cmd-z"))
-            }
-            _ => i18n::t!("explorer.discard_body"),
+        // 未追跡・add しただけのものが入っていれば、ゴミ箱へ入る（⌘Z で戻せる）と言う。
+        let any_untracked = confirm
+            .items
+            .iter()
+            .any(|(_, status)| matches!(status, StatusKind::Untracked | StatusKind::Added));
+        let key = keymap_core::keystroke_label("cmd-z");
+        let body = match (confirm.items.len(), any_untracked) {
+            (_, false) => i18n::t!("explorer.discard_body"),
+            (1, true) => i18n::t!("explorer.discard_body_untracked", "key" => key),
+            (_, true) => i18n::t!("explorer.discard_body_many_untracked", "key" => key),
         };
+        let paths: Vec<PathBuf> = confirm.items.iter().map(|(path, _)| path.clone()).collect();
+        let title = match paths.as_slice() {
+            [single] => i18n::t!("explorer.discard_title", "name" => entry_name(single)),
+            _ => i18n::t!("explorer.discard_title_many", "n" => paths.len()),
+        };
+        Some(self.explorer_confirm_dialog(
+            ExplorerConfirmText {
+                title,
+                body,
+                detail: self.confirm_detail_text(&paths),
+                confirm_id: "explorer-discard-confirm",
+                confirm_label: i18n::t!("explorer.discard_confirm"),
+                cancel_id: "explorer-discard-cancel",
+                cancel_label: i18n::t!("explorer.discard_cancel"),
+            },
+            |this, window, cx| this.confirm_discard(window, cx),
+            |this, cx| this.cancel_discard(cx),
+            cx,
+        ))
+    }
+
+    /// 接続先の「完全に削除…」の確認。接続先はゴミ箱を使わない（取り消せない）ので、消すものの名前と
+    /// project の中の場所を出して聞く。フォルダは中身ごと消えると言う。
+    pub(crate) fn render_explorer_delete_confirm(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let confirm = self.explorer.read(cx).delete_confirm()?;
+        let body = if confirm.any_dir {
+            i18n::t!("explorer.delete_body_dir")
+        } else {
+            i18n::t!("explorer.delete_body")
+        };
+        let title = match confirm.paths.as_slice() {
+            [single] => i18n::t!("explorer.delete_title", "name" => entry_name(single)),
+            _ => i18n::t!("explorer.delete_title_many", "n" => confirm.paths.len()),
+        };
+        Some(self.explorer_confirm_dialog(
+            ExplorerConfirmText {
+                title,
+                body,
+                detail: self.confirm_detail_text(&confirm.paths),
+                confirm_id: "explorer-delete-confirm",
+                confirm_label: i18n::t!("explorer.delete_confirm"),
+                cancel_id: "explorer-delete-cancel",
+                cancel_label: i18n::t!("explorer.delete_cancel"),
+            },
+            |this, window, cx| this.confirm_delete(window, cx),
+            |this, cx| this.cancel_delete(cx),
+            cx,
+        ))
+    }
+
+    /// 確認ダイアログの下に出す、対象の場所の一覧（1 行に 1 つ）。多い時は先頭の数件と「ほか m 件」。
+    pub(crate) fn confirm_detail_text(&self, paths: &[PathBuf]) -> String {
+        let names: Vec<String> = paths
+            .iter()
+            .map(|path| self.project_relative_text(path))
+            .collect();
+        let (mut lines, rest) = explorer::confirm_list(&names);
+        if rest > 0 {
+            lines.push(i18n::t!("explorer.confirm_more", "n" => rest));
+        }
+        lines.join("\n")
+    }
+
+    /// project の根からの場所（根の外なら丸ごと）。確認ダイアログで何を消すかを見せる。
+    fn project_relative_text(&self, path: &Path) -> String {
+        self.active_worktree()
+            .and_then(|worktree| path.strip_prefix(worktree.root()).ok())
+            .map(|relative| relative.display().to_string())
+            .unwrap_or_else(|| path.display().to_string())
+    }
+
+    /// エクスプローラの確認ダイアログ（破棄・完全に削除で共通）。既定の強調は安全側（キャンセル）に
+    /// 置く＝勢いで押しても消えない。外側を押すとキャンセル。
+    fn explorer_confirm_dialog(
+        &self,
+        text: ExplorerConfirmText,
+        on_confirm: fn(&mut Self, &mut Window, &mut Context<Self>),
+        on_cancel: fn(&mut Self, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = self.theme.clone();
         let button = |element_id: &'static str, label: String, primary: bool| {
             div()
                 .id(element_id)
+                .debug_selector(move || element_id.to_string())
                 .px(px(12.))
                 .py(px(5.))
                 .rounded(px(6.))
@@ -1523,22 +1725,20 @@ impl Workspace {
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.fg0)
-                    .child(SharedString::from(
-                        i18n::t!("explorer.discard_title", "name" => name),
-                    )),
+                    .child(SharedString::from(text.title)),
             )
             .child(
                 div()
                     .text_size(px(12.))
                     .text_color(theme.fg1)
-                    .child(SharedString::from(body)),
+                    .child(SharedString::from(text.body)),
             )
             .child(
                 div()
                     .text_size(px(11.))
                     .font_family(ui::code_font(cx))
                     .text_color(theme.fg2)
-                    .child(SharedString::from(relative)),
+                    .child(SharedString::from(text.detail)),
             )
             .child(
                 div()
@@ -1547,46 +1747,34 @@ impl Workspace {
                     .gap(px(6.))
                     .pt(px(4.))
                     .child(
-                        button(
-                            "explorer-discard-confirm",
-                            i18n::t!("explorer.discard_confirm"),
-                            false,
-                        )
-                        .on_mouse_down(
+                        button(text.confirm_id, text.confirm_label, false).on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, window, cx| this.confirm_discard(window, cx)),
+                            cx.listener(move |this, _, window, cx| on_confirm(this, window, cx)),
                         ),
                     )
                     .child(
-                        button(
-                            "explorer-discard-cancel",
-                            i18n::t!("explorer.discard_cancel"),
-                            true,
-                        )
-                        .on_mouse_down(
+                        button(text.cancel_id, text.cancel_label, true).on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _window, cx| this.cancel_discard(cx)),
+                            cx.listener(move |this, _, _window, cx| on_cancel(this, cx)),
                         ),
                     ),
             );
-        Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .items_start()
-                .justify_center()
-                .pt(px(140.))
-                .bg(gpui::hsla(0., 0., 0., 0.4))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _window, cx| this.cancel_discard(cx)),
-                )
-                .child(dialog)
-                .into_any_element(),
-        )
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(140.))
+            .bg(gpui::hsla(0., 0., 0., 0.4))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _window, cx| on_cancel(this, cx)),
+            )
+            .child(dialog)
+            .into_any_element()
     }
 
     // プロジェクト横断検索パネル（オーバーレイ・⌘⇧F）。ファイル別に結果をまとめ、クリック/Enter でジャンプ。
@@ -1597,4 +1785,46 @@ impl Workspace {
     }
 
     // hot exit の復元/破棄バー（起動時に前回の未保存スナップショットが見つかったとき・M10）。
+}
+
+/// 命名の入力欄の幅（px）。打っている名前の長さの見積もり（半角 ≈ 7.5px・全角 ≈ 12.5px・文字 11.5px）
+/// に余白とキャレットぶんを足し、160〜800px に収める。描くたびに文字を shape しないための見積もりで、
+/// 広めに取る（入力欄は横にスクロールせず折り返すので、狭いと末尾が 2 行目へ隠れる）。
+fn naming_field_width(name: &str) -> f32 {
+    let text: f32 = name
+        .chars()
+        .map(|character| if character.is_ascii() { 7.5 } else { 12.5 })
+        .sum();
+    (text + 32.0).clamp(160.0, 800.0)
+}
+
+/// ツリーの名前が幅に入りきらず省かれていそうか（省いた時だけツールチップを付けるため）。描くたびに
+/// 文字を shape しないための見積もり（12.5px の文字で 半角 ≈ 7.2px・全角 ≈ 12.8px）。行の左
+/// （インデント・▸・アイコン）と右（バッジ）の分を引いた幅と比べる。少し早めに付くのは構わない。
+fn tree_name_may_be_cut(name: &str, dock_width: f32, depth: usize) -> bool {
+    let text: f32 = name
+        .chars()
+        .map(|character| if character.is_ascii() { 7.2 } else { 12.8 })
+        .sum();
+    let left = 6.0 + depth as f32 * INDENT + 9.0 + 4.0 + 16.0 + 4.0;
+    let right = 8.0 + 30.0;
+    text > dock_width - left - right
+}
+
+/// [`Workspace::explorer_confirm_dialog`] に出す文言とボタンの id。
+struct ExplorerConfirmText {
+    title: String,
+    body: String,
+    detail: String,
+    confirm_id: &'static str,
+    confirm_label: String,
+    cancel_id: &'static str,
+    cancel_label: String,
+}
+
+/// 確認の見出しに出す名前（パスの末尾。取れなければパス丸ごと）。
+fn entry_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string())
 }

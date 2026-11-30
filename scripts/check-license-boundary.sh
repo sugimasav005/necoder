@@ -9,10 +9,11 @@ trap 'rm -f "$metadata_file"' EXIT
 
 cargo metadata --format-version 1 >"$metadata_file"
 
-zed_source='git+https://github.com/zed-industries/zed?rev=b2d9c2e122fbc408d42276b4456243ba4f90f181#b2d9c2e122fbc408d42276b4456243ba4f90f181'
+# Zed rev a36d485 以降、Zed 側の GPL crate（ztracing / ztracing_macro / zlog）は無い（ztracing は
+# Apache-2.0 に、zlog は依存から外れた）。GPL/AGPL は workspace 自身の AGPL だけを許す。
 
 unexpected="$(
-  jq -r --arg root "$repo_root" --arg zed_source "$zed_source" '
+  jq -r --arg root "$repo_root" '
     .packages[]
     | . as $package
     # cargo-deny handles SPDX alternatives such as `Apache-2.0 OR GPL-2.0-only` by selecting an
@@ -29,12 +30,6 @@ unexpected="$(
           and .license == "AGPL-3.0-or-later"
           and (.manifest_path | startswith($root + "/crates/"))
         )
-        or
-        (
-          (["ztracing", "ztracing_macro", "zlog"] | index($package.name)) != null
-          and $package.source == $zed_source
-          and $package.license == "GPL-3.0-or-later"
-        )
         | not
       )
     | "\(.name)\t\(.license // "<none>")\t\(.source // "workspace")"
@@ -47,18 +42,4 @@ if [[ -n "$unexpected" ]]; then
   exit 1
 fi
 
-for package in ztracing ztracing_macro zlog; do
-  if ! jq -e --arg package "$package" --arg zed_source "$zed_source" '
-    any(.packages[];
-      .name == $package
-      and .license == "GPL-3.0-or-later"
-      and .source == $zed_source
-    )
-  ' "$metadata_file" >/dev/null; then
-    echo "Documented GPL dependency is missing or changed: $package" >&2
-    echo "Review the new GPUI graph and update THIRD_PARTY_NOTICES.md intentionally." >&2
-    exit 1
-  fi
-done
-
-echo "copyleft boundary ok: workspace AGPL + documented Zed GPL transitive crates"
+echo "copyleft boundary ok: workspace AGPL only (no GPL crates from Zed)"

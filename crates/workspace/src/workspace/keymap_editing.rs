@@ -293,7 +293,7 @@ mod tests {
     use super::*;
 
     fn keystroke(text: &str) -> gpui::Keystroke {
-        gpui::Keystroke::parse(text).expect("キー")
+        keymap_core::parse_keystroke(text).expect("キー")
     }
 
     /// 一覧でキーを割り当て直す・置き換えるかを聞く・戻す。書くのは設定の隣の keymap.json だけ。

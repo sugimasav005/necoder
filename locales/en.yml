@@ -1276,12 +1276,27 @@ explorer:
   ctx_open_default: Open with default app
   ctx_open_web_tab: Open in Web tab (Design mode)
   ctx_reveal: Reveal in Finder
+  ctx_reveal_windows: Show in File Explorer
+  trash_failed: "Couldn't move to the Trash: %{error}"
+  reveal_failed: "Couldn't show it: %{error}"
+  open_default_failed: "Couldn't open with the default app: %{error}"
+  file_operation_failed: "The file operation failed: %{error}"
   ctx_new_file: New file
   ctx_new_dir: New folder
   drop_exists: An item with the same name already exists at the destination
   ctx_rename: Rename…
   ctx_duplicate: Duplicate
   ctx_trash: Move to trash
+  ctx_delete_permanently: Delete permanently…
+  ctx_duplicate_many: "Duplicate %{n} items"
+  ctx_trash_many: "Move %{n} items to trash"
+  ctx_delete_permanently_many: "Delete %{n} items permanently…"
+  ctx_download_many: "Download %{n} items…"
+  ctx_stage_many: "Stage %{n} files"
+  ctx_discard_many: "Discard changes to %{n} files…"
+  copied_paths: "Copied %{n} paths"
+  download_folder_prompt: Choose a folder to save into
+  downloading_many: "Downloading %{n} items…"
   ctx_copy_path: Copy path
   copied_path: "Copied path: %{path}"
   ctx_download: Download…
@@ -1302,8 +1317,17 @@ explorer:
   discard_title: "Discard changes to “%{name}”?"
   discard_body: Restores the last committed version, including staged changes. This can't be undone.
   discard_body_untracked: "This file is untracked, so it goes to the Trash (%{key} restores it)"
+  discard_title_many: "Discard changes to %{n} files?"
+  discard_body_many_untracked: "Restores the last committed version. Untracked files go to the Trash (%{key} restores them); everything else can't be undone."
+  confirm_more: "and %{n} more"
   discard_confirm: Discard
   discard_cancel: Cancel
+  delete_title: "Permanently delete “%{name}”?"
+  delete_body: The remote host has no Trash here, so this is deleted right away. This can't be undone.
+  delete_body_dir: Everything inside the folder is deleted too. The remote host has no Trash here, so this can't be undone.
+  delete_title_many: "Permanently delete %{n} items?"
+  delete_confirm: Delete permanently
+  delete_cancel: Cancel
   discard_untracked_remote: Can't clean up untracked files on a remote host (the file was removed from git's index)
   undo_empty: No file operation to undo
   undid_create: "Undid creating “%{name}”"
@@ -1311,9 +1335,11 @@ explorer:
   undid_trash: "Restored “%{name}” from the Trash"
   undid_many: "Undid %{n} file operations"
   undo_trash_unknown: "Can't restore “%{name}”: where it went in the Trash is unknown"
+  undo_trash_unknown_windows: "necoder can't restore “%{name}”. Open the Recycle Bin in File Explorer and choose Restore"
   undo_not_in_trash: "Can't restore “%{name}”: it is no longer in the Trash (emptied, or put back from Finder)"
   undo_exists: "Can't undo: an item named “%{name}” is already there"
   undo_missing: "Can't undo: “%{name}” was not found"
+  undo_not_empty: "Not deleting “%{name}” on undo because it has contents (use Delete permanently… from the right-click menu)"
   undo_dirty: "Not undoing: “%{name}” has unsaved changes (save or close it first)"
   undo_failed: "Couldn't undo: %{error}"
 searchpanel:
@@ -1549,7 +1575,7 @@ link:
   remote_localhost_details: "%{url} is localhost on the SSH host (%{host}). necoder could not forward it here:\n\n    %{reason}\n\nRun this in a local terminal, then open http://localhost:%{port} here:\n\n    ssh -N -L %{port}:localhost:%{port} %{host}\n\n(If another app already uses that port here, change the first %{port} to a free one.)\n"
 toast:
   open_details: Details ›
-  reveal: Reveal in Finder ›
+  open_folder: Open folder ›
 review:
   tab_title: Review
   compare: Compare
@@ -1823,6 +1849,10 @@ ssh:
   hint_timed_out: "No response. Check the network, VPN and firewall, and the host name and port"
   hint_bad_permissions: "OpenSSH ignores ~/.ssh because its permissions are too open. Run chmod 700 ~/.ssh and chmod 600 ~/.ssh/config (and 600 for keys)"
   hint_negotiation: "The server offers no algorithm in common (an old sshd). Add the algorithms it offered (KexAlgorithms / HostKeyAlgorithms) to Host %{host} in ~/.ssh/config"
+  hint_deploy_version: "The server placed on the host does not match this necoder (server: %{actual}, needed: %{expected}). The server in the remote folder next to the necoder executable is from a different build. Put the matching one there and open the project again"
+  hint_deploy_checksum: "The server file arrived damaged on the host (SHA-256 mismatch). Open the project again. If it keeps happening, check free space on %{host} and the network"
+  hint_deploy_decompress: "The host could not unpack the server file. Open the project again. If it keeps happening, check free space on %{host}"
+  hint_deploy_install: "Could not place the server on %{host}. Check free space and write permission for ~/.local/share/necoder"
 askpass:
   host_key_title: You haven't connected to this host before
   host_key_host: Host
@@ -1909,6 +1939,7 @@ key:
   section_global: Global
   section_explorer: Explorer
   undo_file_operation: Undo file operation
+  delete_explorer_selection: Move selected items to trash (delete permanently on a remote host)
   backspace: Delete backward
   delete: Delete forward
   newline: New line
