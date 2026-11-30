@@ -207,8 +207,13 @@ impl Workspace {
                 this.move_entry_by_drop(dragged.source.clone(), move_target.clone(), window, cx);
             }))
             .on_drop(
-                cx.listener(move |this, dropped: &ExternalPaths, _window, cx| {
-                    this.copy_external_paths_by_drop(dropped.paths(), target_dir.clone(), cx);
+                cx.listener(move |this, dropped: &ExternalPaths, window, cx| {
+                    this.copy_external_paths_by_drop(
+                        dropped.paths(),
+                        target_dir.clone(),
+                        window,
+                        cx,
+                    );
                 }),
             )
     }
