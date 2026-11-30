@@ -1961,23 +1961,11 @@ impl Workspace {
     ) {
         match explorer_file_click(click_count, is_local) {
             ExplorerFileClick::Preview => {
-                // 1 回クリックのプレビューではフォーカスをエクスプローラに残す（VS Code と同じ）。
-                // 以前はエディタへ渡していたので、ファイルを押してから Delete / ⌘⌫ を押しても
-                // `Explorer` の割り当てが効かず、項目が消えなかった（2026-11-30）。読み込みは背景で
-                // 終わってからエディタへフォーカスを移すので、その時に取り返す（`open_loaded_file`）。
                 self.chrome.explorer_clicked_file = Some(path.clone());
-                self.select_explorer_entry(path.clone());
-                let already_open = self.tabs.iter().any(|tab| tab.path == path);
-                self.chrome.explorer_preview_keeps_focus = (!already_open).then(|| path.clone());
                 self.open_file_preview(path, window, cx);
-                self.focus_explorer(window, cx);
             }
             ExplorerFileClick::DefaultApp => self.open_with_default_app(&path, cx),
-            // SSH 先のダブルクリック = 普通のタブで開いて打てるようにする（フォーカスはエディタへ）。
-            ExplorerFileClick::Keep => {
-                self.chrome.explorer_preview_keeps_focus = None;
-                self.open_file(path, window, cx);
-            }
+            ExplorerFileClick::Keep => self.open_file(path, window, cx),
         }
     }
 
@@ -2201,18 +2189,8 @@ impl Workspace {
         if as_preview {
             self.pending_preview_tab = None;
         }
-        // エクスプローラの 1 回クリックで開いたもので、読み込みの間もフォーカスがエクスプローラに
-        // 残っていれば、開いた後もエクスプローラへ返す（その間にエディタ等を押していれば奪わない）。
-        let keep_explorer_focus = self.chrome.explorer_preview_keeps_focus.as_ref() == Some(&path)
-            && self.chrome.explorer_focus.is_focused(window);
-        if self.chrome.explorer_preview_keeps_focus.as_ref() == Some(&path) {
-            self.chrome.explorer_preview_keeps_focus = None;
-        }
         let tab_count = self.tabs.len();
         self.open_loaded_tab(path.clone(), content, window, cx);
-        if keep_explorer_focus {
-            self.focus_explorer(window, cx);
-        }
         if as_preview && self.tabs.len() == tab_count + 1 {
             self.settle_preview_tab(&path, window, cx);
         }
@@ -2626,7 +2604,7 @@ mod tests {
         cx.simulate_keystrokes("cmd-alt-c");
         assert_eq!(clipboard(cx), Some(folder.display().to_string()));
 
-        // ② ファイルを押した直後（フォーカスはエクスプローラに残る）も、そのファイルのパス。
+        // ② ファイルを押した直後（開いたエディタへフォーカスが移っている）も、そのファイルのパス。
         let file = canonical_root.join("a.txt");
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.click_explorer_file(file.clone(), 1, true, window, cx);
@@ -2635,12 +2613,7 @@ mod tests {
         cx.simulate_keystrokes("cmd-alt-c");
         assert_eq!(clipboard(cx), Some(file.display().to_string()));
 
-        // ③ エディタへ移って打った後は、従来どおり `path:行`。
-        workspace.update_in(cx, |workspace, window, cx| {
-            let editor = workspace.active_editor().expect("開いたエディタ");
-            let handle = editor.read(cx).focus_handle(cx);
-            window.focus(&handle, cx);
-        });
+        // ③ エディタに打った後は、従来どおり `path:行`。
         cx.simulate_input("x");
         draw(cx);
         cx.simulate_keystrokes("cmd-alt-c");
@@ -3504,14 +3477,12 @@ mod tests {
         });
     }
 
-    /// ファイルの行を押して（プレビューが開く）そのまま Delete（mac は ⌘⌫ も）を押すと、押した
-    /// ファイルがゴミ箱へ入る。以前は 1 回クリックでフォーカスがエディタへ移っていたので、
-    /// `Explorer` の割り当てが効かず消えなかった（2026-11-30）。Windows の keymap でも同じ・複数を
-    /// 選んでいれば全部・名前の入力中は文字の削除のまま。
+    /// ファイルの行を押すとプレビューが開き、フォーカスはエディタへ移る（押してすぐ打てる・本人の
+    /// 判断で残す）。この間の Delete / ⌘⌫ はエディタのもの。エクスプローラの余白を押してフォーカスを
+    /// 戻すと（選択はそのまま）、Delete（mac は ⌘⌫ も）で押したファイルがゴミ箱へ入る。Windows の
+    /// keymap でも同じ・複数を選んでいれば全部・名前の入力中は文字の削除のまま（2026-11-30）。
     #[gpui::test]
-    fn delete_keys_trash_the_clicked_file_with_each_platform_keymap(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn delete_keys_trash_the_clicked_file_with_each_platform_keymap(cx: &mut gpui::TestAppContext) {
         use keymap_core::KeymapPlatform;
         let (root, canonical_root, workspace, cx) =
             open_empty_project("necoder_explorer_delete_keys", cx);
@@ -3525,11 +3496,17 @@ mod tests {
             workspace.refresh_active_explorer(cx);
         });
         draw_explorer(cx);
-        let explorer_focused = |cx: &mut gpui::VisualTestContext| {
-            workspace.update_in(cx, |workspace, window, _cx| {
-                workspace.chrome.explorer_focus.is_focused(window)
+        // (エクスプローラにフォーカス, エディタにフォーカス)
+        let focus_state = |cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let editor = workspace
+                    .active_editor()
+                    .is_some_and(|editor| editor.read(cx).focus_handle(cx).is_focused(window));
+                (workspace.chrome.explorer_focus.is_focused(window), editor)
             })
         };
+        // ツリーの下の余白（行の無い所）。
+        let blank = gpui::point(px(RAIL_WIDTH + 60.), px(TITLEBAR_HEIGHT + 400.));
 
         // 1 件ずつ: 先頭の行を押す → キー → 消える（消えたら次の行が先頭に来る）。
         let cases = [
@@ -3548,7 +3525,23 @@ mod tests {
                 Some(&clicked),
                 "押したファイルがプレビューで開く"
             );
-            assert!(explorer_focused(cx), "{platform:?}: 押した後もエクスプローラ");
+            assert_eq!(
+                focus_state(cx),
+                (false, true),
+                "{platform:?}: 押した後はエディタ（そのまま打てる）"
+            );
+            cx.simulate_click(blank, gpui::Modifiers::none());
+            draw_explorer(cx);
+            assert_eq!(
+                focus_state(cx),
+                (true, false),
+                "{platform:?}: 余白を押すとエクスプローラへ戻る"
+            );
+            assert_eq!(
+                selection_of(&workspace, cx).paths(),
+                std::slice::from_ref(&clicked),
+                "余白を押しても選択はそのまま"
+            );
             cx.simulate_keystrokes(key);
             draw_explorer(cx);
             assert!(
@@ -3569,6 +3562,7 @@ mod tests {
         cx.simulate_click(tree_row_point(1), gpui::Modifiers::secondary_key());
         draw_explorer(cx);
         assert_eq!(selection_of(&workspace, cx).len(), 2);
+        assert!(focus_state(cx).0, "⌃ クリックはエクスプローラのまま");
         cx.simulate_keystrokes("delete");
         draw_explorer(cx);
         assert!(!d.exists() && !e.exists(), "選んでいる全部がゴミ箱へ");
@@ -3654,7 +3648,10 @@ mod tests {
         });
         assert!(!during, "複製は UI の処理の中では待たない");
         draw_explorer(cx);
-        assert!(dir_copy.join("inner.txt").is_file(), "背景が回ると複製できる");
+        assert!(
+            dir_copy.join("inner.txt").is_file(),
+            "背景が回ると複製できる"
+        );
         assert_eq!(
             selection_of(&workspace, cx).paths(),
             std::slice::from_ref(&dir_copy),

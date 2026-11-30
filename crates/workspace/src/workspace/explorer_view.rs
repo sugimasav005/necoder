@@ -43,7 +43,7 @@ impl Workspace {
             )
             // クリックしたらフォーカスもエクスプローラへ。押した瞬間ではなく click（離した時）で
             // 取るのは、行を composer へドラッグした時にフォーカスを奪わないため（ドラッグが成立すると
-            // gpui は click を捨てる）。ファイルを開く click は行の側で止める（フォーカスは `click_explorer_file` が決める）。
+            // gpui は click を捨てる）。ファイルを開く click は行の側で止める（フォーカスはエディタへ）。
             .on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.focus_explorer(window, cx)),
             )
@@ -492,8 +492,7 @@ impl Workspace {
                             window,
                             cx,
                         );
-                        // フォーカスは `click_explorer_file` が決める（1 回クリックはエクスプローラに
-                        // 残す・SSH 先のダブルクリックはエディタへ）。枠の click で上書きさせない。
+                        // フォーカスはエディタへ（エクスプローラ枠の click で取り返さない）。
                         cx.stop_propagation();
                     }
                 }))
@@ -638,7 +637,7 @@ impl Workspace {
                                     window,
                                     cx,
                                 );
-                                cx.stop_propagation(); // フォーカスは click_explorer_file が決める
+                                cx.stop_propagation(); // フォーカスはエディタへ
                             }
                         }))
                         .on_mouse_down(
@@ -879,7 +878,7 @@ impl Workspace {
                                                         window,
                                                         cx,
                                                     );
-                                                    cx.stop_propagation(); // フォーカスは click_explorer_file が決める
+                                                    cx.stop_propagation(); // フォーカスはエディタへ
                                                 }
                                             },
                                         ))
