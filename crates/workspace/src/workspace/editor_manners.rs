@@ -259,11 +259,11 @@ impl Workspace {
     pub(crate) fn close_saved_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut kept = 0;
         let mut targets = Vec::new();
-        for index in 0..self.tabs.len() {
-            if self.tabs[index].pinned {
+        for (index, tab) in self.tabs.iter().enumerate() {
+            if tab.pinned {
                 continue;
             }
-            if self.tabs[index].is_dirty(cx) {
+            if tab.is_dirty(cx) {
                 kept += 1;
                 continue;
             }

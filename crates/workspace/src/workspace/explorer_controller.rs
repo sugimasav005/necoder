@@ -1841,7 +1841,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let toggle = modifiers.secondary();
+        let toggle = modifiers.secondary(cx);
         if !toggle && !modifiers.shift {
             return false;
         }
@@ -3094,7 +3094,7 @@ mod tests {
         let tab_count = |cx: &mut gpui::VisualTestContext| {
             workspace.read_with(cx, |workspace, _cx| workspace.tabs.len())
         };
-        let secondary = gpui::Modifiers::secondary_key();
+        let secondary = cx.update(|_window, cx| gpui::Modifiers::secondary_key(cx));
         let shift = gpui::Modifiers::shift();
 
         // 普通のクリック = 1 件（ファイルは開く）。

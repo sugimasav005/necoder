@@ -408,7 +408,7 @@ mod tests {
 
     /// `"shift-enter"` のような表記に、実際に届く確定文字（key_char）を添えて組む。
     fn key(source: &str, key_char: Option<&str>) -> Keystroke {
-        let mut keystroke = Keystroke::parse(source).expect("キー表記");
+        let mut keystroke = keymap_core::parse_keystroke(source).expect("キー表記");
         keystroke.key_char = key_char.map(str::to_string);
         keystroke
     }

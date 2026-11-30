@@ -926,7 +926,7 @@ impl ReviewView {
                     // 居ないので打鍵のまま上がってくる。Esc は入力欄が複数選択を畳まない時だけ上がる。
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         let keystroke = &event.keystroke;
-                        if keystroke.key == "enter" && keystroke.modifiers.secondary() {
+                        if keystroke.key == "enter" && keystroke.modifiers.secondary(cx) {
                             cx.stop_propagation();
                             this.save_draft(window, cx);
                         } else if keystroke.key == "escape" {

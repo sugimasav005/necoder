@@ -4286,7 +4286,7 @@ mod tests {
     fn rail_focus_routes_arrow_keys_to_projects(cx: &mut gpui::TestAppContext) {
         fn key(stroke: &str) -> KeyDownEvent {
             KeyDownEvent {
-                keystroke: gpui::Keystroke::parse(stroke).unwrap(),
+                keystroke: keymap_core::parse_keystroke(stroke).unwrap(),
                 is_held: false,
                 prefer_character_input: false,
             }
@@ -4372,7 +4372,7 @@ mod tests {
     fn rail_keys_skip_task_worktrees(cx: &mut gpui::TestAppContext) {
         fn key(stroke: &str) -> KeyDownEvent {
             KeyDownEvent {
-                keystroke: gpui::Keystroke::parse(stroke).unwrap(),
+                keystroke: keymap_core::parse_keystroke(stroke).unwrap(),
                 is_held: false,
                 prefer_character_input: false,
             }
@@ -4472,7 +4472,7 @@ mod tests {
     fn restoring_a_projects_tabs_does_not_steal_the_rails_keys(cx: &mut gpui::TestAppContext) {
         fn key(stroke: &str) -> KeyDownEvent {
             KeyDownEvent {
-                keystroke: gpui::Keystroke::parse(stroke).unwrap(),
+                keystroke: keymap_core::parse_keystroke(stroke).unwrap(),
                 is_held: false,
                 prefer_character_input: false,
             }

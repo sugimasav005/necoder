@@ -190,8 +190,8 @@ fn warp_color(value: &serde_yaml::Value) -> Option<Rgb> {
 
 fn parse_itermcolors(text: &str) -> TerminalColors {
     let mut colors = TerminalColors::default();
-    for index in 0..16 {
-        colors.palette[index] = itermcolors_entry(text, &format!("Ansi {index} Color"));
+    for (index, slot) in colors.palette.iter_mut().enumerate() {
+        *slot = itermcolors_entry(text, &format!("Ansi {index} Color"));
     }
     colors.background = itermcolors_entry(text, "Background Color");
     colors.foreground = itermcolors_entry(text, "Foreground Color");

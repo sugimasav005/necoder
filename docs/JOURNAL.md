@@ -4545,3 +4545,23 @@
 - 罠: ① 起動引数にファイルを渡しても開かない（プロジェクトだけ開く）。プローブは `open-file:` で開いてから `html-preview`。② ネイティブの WebView は gpui の offscreen 撮影（`--features screenshot`）には写らない。実窓を `SetProcessDPIAware` + `CopyFromScreen` で撮る。③ WebView を埋め込む入口は `webview_view`（necoder 本体）だけ。`bin/hello.rs` と examples には無い。
 - upstream への報告候補: DirectComposition の合成先を topmost=false で作れば、子 HWND（WebView2 など）を GPUI の面の上に出せる。本来はこちらで直すべき。rev を上げるときに確かめて、直っていればこの回避を外す。
 - 残（実機で人が確かめる）: DirectComposition を止めると普通のスワップチェーンで描くので、**窓のリサイズ中のちらつき・描画の重さ**（特に高 DPI・大きな窓）を見る。透過・ぼかし（Mica 等）の窓背景を使う所があれば、その見た目も。
+
+## 2026-11-30 — gpui の rev を上げる（b2d9c2e → a36d485）・Windows の DirectComposition の回避を外す
+
+- 発端: 11-29 の回避（`GPUI_DISABLE_DIRECT_COMPOSITION=1` を起動時に立てる）は「rev を上げて上流が直っていたら外す」約束だった。
+- rev: `b2d9c2e122fbc408d42276b4456243ba4f90f181`（2026-08-16）→ `a36d4850f3c087bfef8a3552e2e15d72d97efdf4`（zed main・2026-11-30 取得・1540 コミット先）。
+- 上流の主な変更（Windows の描画まわり）:
+  - **bc6fc1174（#66368・11-02）gpui_windows: Keep child windows above GPUI content** — `DirectComposition::new` の `CreateTargetForHwnd(hwnd, true)` を `false` に。合成の重なり順は「窓自身 → topmost でない合成木 → 子 HWND → topmost の合成木」なので、GPUI の面が子 HWND（wry の WebView2）の下に回る。11-29 に突き止めた原因そのものの修正。トレードオフ（上流の記述）: 子 HWND は GPUI が描くメニュー・ポップオーバー・ツールチップより上に出る（DirectX 描画以前と同じ）。necoder はオーバーレイ中は WebView を隠すので、回避（HWND スワップチェーン）の時と同じ見え方。GPU のタイムアウト（device lost）の後、描き直さない静的なページは窓の大きさが変わるまで空のまま残ることがある（上流が報告・原因未特定）。
+  - be07e43ea（#66811）深度バッファで重ね描きを減らす・ffe0fa29e（#66809）パス描画の改善・4a6121bb0（#66588）COLR（カラー絵文字）レイヤーを CPU で合成・e18de65b7（#65571）半透明レイヤーを source-over で合成・990491f0e（#67404）ベンダー別ドライバ版の問い合わせを削除・74490dace（#63012）gpui_windows に `render_to_image`。
+  - 窓・入力: 9cb5f90e3（#55739）再描画中の合成 WM_MOUSEMOVE を抑える・78f5d7446（#66855）ディスプレイ変更ハンドラの二重借用でのクラッシュ修正・f495dd0f7（#65059）接続ディスプレイと窓のディスプレイを追跡・1d7e5f1d0（#62859）DPI の違う副モニタでの窓位置・a0f8fa7bd（#64250）ダイアログ・資格情報 I/O を前景スレッドから外す・7f2a2c3c3（#62987）Restart Manager による終了・2acb26ac1（#67387）フレーム/入力遅延の計測。
+  - macOS: f4fe0be1f（#67311）`NativeView`（NSView をシーンに合成）を追加。necoder は使っていない（wry の子 NSView のまま）。
+- 直し:
+  - `crates/necoder/src/main.rs` の `disable_direct_composition_for_webviews` と呼び出しを削除（Windows でも DirectComposition のまま描く）。利用者が自分で `GPUI_DISABLE_DIRECT_COMPOSITION` を付ければ gpui が従来どおり読む。
+  - **ツールチェイン 1.95.0 → 1.100.0**（`rust-toolchain.toml`・zed の #67115 に揃える。1.95 では `gpui_macros` が `trim_prefix`（不安定機能）で落ちる）。1.100 の新しい警告は 1 件（`AtomicUsize::fetch_update` が非推奨 → `try_update`・`review_view`）。
+  - `Cargo.lock`: gpui の依存の入れ替え（wgpu 29 → 30 の git 版など）に伴い、`turso_core` 系が 0.7.0 → 0.7.2（パッチ版。そのままでは解決できなかった）。
+  - API 追従（挙動は変えない）: `KeyBinding::load` は最後の引数が `&App` に（`keymap_core`）。`Keystroke::parse` は `&'static str` 専用になり、動的な表記は `parse_with_os(…, os)` → `keymap_core::{HOST_OS, parse_keystroke}` を足した（`secondary-` をコンパイル先の OS で読む＝以前の `parse` と同じ）。`Modifiers::secondary()` / `secondary_key()` / `Window::blur()` は `cx` を取るように。`Element` を実装した型には `IntoElement` が自動で付く（手書きの impl を 3 つ削除）。`ScrollWheelEvent` / `on_scroll_wheel` → `ScrollEvent` / `on_scroll`（旧名は非推奨の別名）。`App::dismiss_system_notification` が `Task<()>` を返す（捨てても取り消されないと明記されている → `.detach()`）。
+  - 試験 1 件の前提が変わった: `agent_panel` の `the_finish_flash_stops_redrawing_when_it_ends`。GPUI のアニメーションは開始時刻を `Instant::now()`（実時間）でなく `background_executor().now()`（試験では偽の時計）で取るようになった。実際に `sleep` で待つと光が終わらず落ちる → 試験の時計を `FINISH_FLASH` だけ進める形に（アプリの挙動は同じ・実行時は executor の時計＝実時間）。
+  - clippy 1.100 で増えた警告 11 件を同じ意味のまま書き換え（`needless_range_loop` 8・`chunks_exact(_mut)` → `as_chunks(_mut)` 2・`?` 1。`project`・`terminal_view`・`agent_panel`・`workspace`。うち 5 件は試験コード）。
+  - ライセンス: 新しい rev の依存グラフには Zed の GPL crate が無い（`ztracing` / `ztracing_macro` は上流で Apache-2.0 に、`zlog` は依存から外れた）。`scripts/check-license-boundary.sh` は「Zed の GPL 3 つが在ること」を確かめていたので、そのままだと CI が落ちる → workspace 自身の AGPL 以外の GPL/AGPL を一切許さない形に更新。`THIRD_PARTY_NOTICES.md` と `release.yml` の `ZED_SOURCE_REV` も新しい rev に。CLAUDE.md・DECISIONS §5 の「固定 revision は GPL-3.0-or-later の推移依存を含む」という記述は**人の判断で直す**（未変更）。
+- 検証（Windows 11・この機械）: `cargo build -p necoder` 通る。`cargo test --workspace` は前後とも 36 バイナリ・1359 passed / 0 failed / 13 ignored（前は 1.95・b2d9c2e で同じ数）。`cargo clippy --workspace --all-targets` は前と比べて新しい警告なし（同じ箇所の文言が変わった物と、消えた 3 件だけ）。`cargo check -p necoder --features screenshot`・`-p settings --features remote-preview` も通る。回避を外したビルドを隔離した `NECODER_HOME` / `NECODER_DOCUMENTS_DIR` で起動し、`NECODER_HTML_PREVIEW_PROBE=1` + `NECODER_WEB_PREVIEW_PROBE`（`open-file:…html;html-preview` / `open-html:…` / `open-file:…pdf`）で、HTML プレビュー・Web タブ・PDF タブとも中身が出ることを実窓の撮影（`CopyFromScreen`）で確かめた。
+- 残（実機で人が確かめる）: リサイズ中のちらつき・描画の重さ（DirectComposition に戻った）・IME（日本語入力の候補窓の位置・確定）・全体の見た目（深度バッファ・パス描画・カラー絵文字の合成が変わった）。WebView の上にメニュー・ツールチップが重なる所（子 HWND が上に出る）。スリープ復帰・GPU リセット後に静的な WebView が空のままにならないか。mac はこの機械でビルドできないので未確認（`NativeView` の追加で Metal レイヤーの不透明度の扱いが変わっている）。

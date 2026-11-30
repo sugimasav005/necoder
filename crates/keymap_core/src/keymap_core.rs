@@ -11,13 +11,32 @@
 //! **その項目だけ skip** して警告し、残りは活かす（部分ロード）。
 
 use anyhow::{Context as _, Result};
-use gpui::{App, KeyBinding, KeyBindingContextPredicate};
+use gpui::{
+    App, InvalidKeystrokeError, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 pub mod os_shortcuts;
 pub mod user_keymap;
+
+/// ビルド先の OS（`secondary-` を ⌘ と Ctrl のどちらに読むか）。gpui（a36d485〜）は
+/// `Keystroke::parse` を `&'static str` 専用にし、動的な表記は `parse_with_os` で OS を渡す形に
+/// なった。`App` の無い所（キー表記の正規化・試験）は、以前の `Keystroke::parse` と同じく
+/// コンパイル先の OS で読む。
+pub const HOST_OS: OperatingSystem = if cfg!(target_os = "macos") {
+    OperatingSystem::Mac
+} else if cfg!(target_os = "windows") {
+    OperatingSystem::Windows
+} else {
+    OperatingSystem::Linux
+};
+
+/// キー表記を 1 打鍵に読む（[`HOST_OS`] で `secondary-` を解く）。
+pub fn parse_keystroke(source: &str) -> std::result::Result<Keystroke, InvalidKeystrokeError> {
+    Keystroke::parse_with_os(source, HOST_OS)
+}
 
 /// keymap の 1 セクション（1 つのコンテキスト述語に対する束）。
 ///
@@ -40,7 +59,6 @@ pub fn parse(json: &str) -> Result<Vec<KeymapSection>> {
 /// JSON keymap を [`KeyBinding`] 列へ変換する。壊れた項目は skip して警告（部分ロード）。
 pub fn load_bindings(json: &str, cx: &App) -> Result<Vec<KeyBinding>> {
     let sections = parse(json)?;
-    let mapper = cx.keyboard_mapper().clone();
     let mut bindings = Vec::new();
 
     for section in sections {
@@ -74,7 +92,7 @@ pub fn load_bindings(json: &str, cx: &App) -> Result<Vec<KeyBinding>> {
                 predicate.clone(),
                 false,
                 None,
-                mapper.as_ref(),
+                cx,
             ) {
                 Ok(binding) => bindings.push(binding),
                 Err(error) => eprintln!("keymap: キー `{keystrokes}` が不正: {error}"),

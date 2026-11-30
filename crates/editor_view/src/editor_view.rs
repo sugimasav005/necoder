@@ -10,7 +10,7 @@ use gpui::{
     CursorStyle, DispatchPhase, Element, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
     IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, Pixels, Point, ScrollWheelEvent, ShapedLine, SharedString, Style, StyleRefinement,
+    PaintQuad, Pixels, Point, ScrollEvent, ShapedLine, SharedString, Style, StyleRefinement,
     TextAlign, TextRun, UTF16Selection, UnderlineStyle, UniformListScrollHandle, Window,
 };
 use std::ops::Range;
@@ -1992,12 +1992,7 @@ impl EditorView {
 
     // ── スクロール ──
 
-    fn on_scroll_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta_y = event.delta.pixel_delta(self.line_height()).y;
         self.scroll_top = (self.scroll_top - delta_y)
             .max(px(0.))
@@ -2705,7 +2700,7 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::save))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -2894,14 +2889,6 @@ struct ScrollmapPrepaint {
     border: PaintQuad,
     thumb: Option<PaintQuad>,
     marks: Vec<PaintQuad>,
-}
-
-impl IntoElement for EditorElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for EditorElement {

@@ -9,9 +9,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 - **Select several items in the explorer tree**: ⌘-click (Ctrl-click on Windows) adds or removes a row, and Shift-click selects every visible row from the anchor to the clicked row (rows inside closed folders are not included). Neither opens the file. A plain click goes back to one item, and Esc reduces the selection to one before it leaves the explorer. Right-clicking a selected row keeps the selection: Duplicate, Move to trash, Delete permanently…, Download…, Stage and Discard changes… then act on every selected item (Stage and Discard only on the changed files), and the menu says how many. Items inside a selected folder are handled with the folder, not twice. Trashing or duplicating several local items is undone with one ⌘Z. On a remote project, deleting several items asks once and lists their names, and downloading several items asks for a folder and refuses if a name is already there. New keys in the explorer: ⌘⌫ and Delete (Delete on Windows) trash the selection (on a remote project they ask first), and ⌥⌘C copies every selected path, one per line.
 
+### Changed
+
+- **GPUI updated** to zed-industries/zed@a36d485 (from b2d9c2e, August 2026), and the Rust toolchain to 1.100.0 to match. On Windows, GPUI now keeps child windows such as WebView2 above its own surface (zed#66368), and its renderer changed: fewer overdraws with a depth buffer, improved path rendering, color emoji layers composited on the CPU, translucent layers blended source-over, and fixes for window placement on monitors with different DPI and for a crash when displays change. The Zed crates necoder uses are now all Apache-2.0 (`ztracing` was relicensed and `zlog` is no longer a dependency).
+
 ### Fixed
 
-- **Windows: HTML preview, Web tabs and PDF tabs were blank.** The page was loaded, but necoder's own drawing surface was composited on top of it. necoder now turns off GPUI's DirectComposition on Windows (`GPUI_DISABLE_DIRECT_COMPOSITION=1`), so the page shows. If you set `GPUI_DISABLE_DIRECT_COMPOSITION` yourself, your value is used.
+- **Windows: HTML preview, Web tabs and PDF tabs were blank.** The page was loaded, but necoder's own drawing surface was composited on top of it. The updated GPUI (see Changed) composites its surface under child windows, so the page shows while necoder keeps drawing with DirectComposition.
 
 ### 日本語
 
@@ -19,9 +23,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 - **エクスプローラのツリーで複数の項目を選べるようにしました**: ⌘+クリック（Windows は Ctrl+クリック）で足す・外す、Shift+クリックで起点からその行まで、見えている行の並びで選びます（閉じたフォルダの中は入りません）。どちらもファイルは開きません。普通のクリックで 1 件に戻り、Esc は 1 件に戻してから作業面へ戻ります。選んでいる行を右クリックすると選択はそのままで、複製・ゴミ箱に入れる・完全に削除…・ダウンロード…・ステージ・変更を破棄… が選んでいる全部に効きます（ステージと破棄は変更のあるファイルだけ）。メニューには件数が出ます。選んだフォルダの中のものはフォルダごと処理し、二重には処理しません。手元で複数をゴミ箱に入れた・複製したときは ⌘Z の 1 回で全部戻ります。接続先で複数を完全に削除するときは 1 回だけ、名前の一覧を出して確かめます。複数のダウンロードは保存先のフォルダを選び、同じ名前があれば断ります。エクスプローラのキーを足しました: ⌘⌫ と Delete（Windows は Delete）で選んでいる全部をゴミ箱へ（接続先は確かめてから削除）、⌥⌘C で選んでいる全部のパスを 1 行ずつコピーします。
 
+### 変更
+
+- **GPUI を更新しました**（zed-industries/zed@a36d485・以前は 2026 年 8 月の b2d9c2e）。合わせて Rust のツールチェインを 1.100.0 に上げました。Windows では、GPUI が WebView2 などの子窓を自分の描画面より上に出すようになり（zed#66368）、描画も変わりました（深度バッファで重ね描きを減らす・パス描画の改善・カラー絵文字のレイヤーを CPU で合成・半透明のレイヤーを source-over で重ねる・DPI の違うモニタでの窓の位置とディスプレイ変更時のクラッシュの修正）。necoder が使う Zed の crate はすべて Apache-2.0 になりました（`ztracing` のライセンスが変わり、`zlog` は依存から外れました）。
+
 ### 修正
 
-- **Windows で HTML のプレビュー・Web タブ・PDF タブが空になっていました。** ページは読み込まれていましたが、necoder 自身の描画面がその上に重なっていました。Windows では GPUI の DirectComposition を止める（`GPUI_DISABLE_DIRECT_COMPOSITION=1`）ようにし、ページが見えるようにしました。`GPUI_DISABLE_DIRECT_COMPOSITION` を自分で設定しているときは、その値を使います。
+- **Windows で HTML のプレビュー・Web タブ・PDF タブが空になっていました。** ページは読み込まれていましたが、necoder 自身の描画面がその上に重なっていました。新しい GPUI（上の「変更」）は自分の描画面を子窓の下に合成するので、DirectComposition で描いたままページが見えるようになりました。
 
 ## [0.1.41] - 2026-11-26
 

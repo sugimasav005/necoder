@@ -403,14 +403,6 @@ impl Element for RecordedBounds {
     }
 }
 
-impl IntoElement for RecordedBounds {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct SyntaxCacheKey {
     language: lang::LanguageId,
@@ -14225,7 +14217,7 @@ fn load_mascot_atlas(name: &str, bytes: &'static [u8], frame_count: usize) -> Ar
         .into_rgba8();
     // GPUI の RenderImage は BGRA バイト順を期待するため、image が返す RGBA を入れ替える
     // （怠ると R と B が反転して暖色マスコットが青く写る）。参考: gpui elements/img.rs
-    for pixel in source.chunks_exact_mut(4) {
+    for pixel in source.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     let frame_width = source.width() / frame_count as u32;
@@ -16514,7 +16506,7 @@ PYEOF"#;
                 entities,
             )
         });
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position,
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(120.))),
             ..Default::default()
@@ -19082,8 +19074,8 @@ PYEOF"#;
             panel.new_thread(cx);
             panel.new_thread(cx);
             panel.switch_thread(0, cx);
-            for index in 1..4 {
-                panel.threads[index].done = Some(TurnEnd::Completed);
+            for thread in &mut panel.threads[1..4] {
+                thread.done = Some(TurnEnd::Completed);
             }
             panel.window_active = true;
             panel.last_rendered_at = Some(std::time::Instant::now());

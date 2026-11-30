@@ -697,31 +697,6 @@ fn reopen_windows(cx: &mut App) {
     cx.activate(true);
 }
 
-/// gpui_windows が DirectComposition を止めるかどうかを読む環境変数。
-#[cfg(windows)]
-const GPUI_DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
-
-/// Windows では、WebView（HTML プレビュー・Web タブ・PDF タブ）が見えるように GPUI の
-/// DirectComposition を止める。自分で環境変数を立てたときは `true` を返す（読み終えたら消すため）。
-///
-/// gpui_windows（rev b2d9c2e）は合成先を `CreateTargetForHwnd(hwnd, true)`＝**topmost** で作る
-/// （`directx_renderer.rs`）。そのため wry が子窓として差し込んだ WebView2 の上に、GPUI の
-/// 不透明な面が重ねて合成され、WebView は正しい位置・大きさで動いているのに空の面しか見えない
-/// （2026-11-29 調査）。gpui に手を入れずに済む口が、この変数で DirectComposition を止めて
-/// 普通のスワップチェーン（HWND 直描き）にすること。本来の直し方（topmost を false にする）は
-/// upstream への報告候補（docs/JOURNAL.md 2026-11-29）。
-///
-/// 利用者が自分でこの変数を設定しているとき（`0` も含む）はその値を優先し、何もしない。
-#[cfg(windows)]
-fn disable_direct_composition_for_webviews() -> bool {
-    if std::env::var_os(GPUI_DISABLE_DIRECT_COMPOSITION).is_some() {
-        return false;
-    }
-    // まだ窓も GPUI のスレッドも無い。Windows の環境変数の操作はプロセス内で排他される。
-    std::env::set_var(GPUI_DISABLE_DIRECT_COMPOSITION, "1");
-    true
-}
-
 fn main() {
     // Windows の GUI サブシステムでも、端末から叩いた CLI の出力が端末に出るように（console.rs）。
     // 何より先に: 以降の出力（askpass の答えを除く）が全部ここに依る。
@@ -808,16 +783,7 @@ fn main() {
     quit_hook::install(quit_requests_tx);
     #[cfg(not(target_os = "macos"))]
     drop(quit_requests_tx);
-    // Windows だけ（mac / Linux の WebView は合成の仕組みが違い、この問題は無い）。
-    #[cfg(windows)]
-    let set_direct_composition_override = disable_direct_composition_for_webviews();
     let app = application().with_assets(Assets);
-    #[cfg(windows)]
-    if set_direct_composition_override {
-        // gpui はプラットフォームを作るとき（上の `application()`）に 1 回だけ読む。読み終えたので
-        // 消しておき、端末・エージェントなどの子プロセス（別の GPUI アプリを含む）へ漏らさない。
-        std::env::remove_var(GPUI_DISABLE_DIRECT_COMPOSITION);
-    }
     app.on_open_urls(move |urls| {
         let _ = open_urls_tx.unbounded_send(urls);
     });
