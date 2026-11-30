@@ -43,7 +43,7 @@ impl Workspace {
             )
             // クリックしたらフォーカスもエクスプローラへ。押した瞬間ではなく click（離した時）で
             // 取るのは、行を composer へドラッグした時にフォーカスを奪わないため（ドラッグが成立すると
-            // gpui は click を捨てる）。ファイルを開く click は行の側で止める（フォーカスはエディタへ）。
+            // gpui は click を捨てる）。ファイルを開く click は行の側で止める（フォーカスは `click_explorer_file` が決める）。
             .on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.focus_explorer(window, cx)),
             )
@@ -207,8 +207,13 @@ impl Workspace {
                 this.move_entry_by_drop(dragged.source.clone(), move_target.clone(), window, cx);
             }))
             .on_drop(
-                cx.listener(move |this, dropped: &ExternalPaths, _window, cx| {
-                    this.copy_external_paths_by_drop(dropped.paths(), target_dir.clone(), cx);
+                cx.listener(move |this, dropped: &ExternalPaths, window, cx| {
+                    this.copy_external_paths_by_drop(
+                        dropped.paths(),
+                        target_dir.clone(),
+                        window,
+                        cx,
+                    );
                 }),
             )
     }
@@ -487,7 +492,8 @@ impl Workspace {
                             window,
                             cx,
                         );
-                        // フォーカスはエディタへ（エクスプローラ枠の click で取り返さない）。
+                        // フォーカスは `click_explorer_file` が決める（1 回クリックはエクスプローラに
+                        // 残す・SSH 先のダブルクリックはエディタへ）。枠の click で上書きさせない。
                         cx.stop_propagation();
                     }
                 }))
@@ -632,7 +638,7 @@ impl Workspace {
                                     window,
                                     cx,
                                 );
-                                cx.stop_propagation(); // フォーカスはエディタへ
+                                cx.stop_propagation(); // フォーカスは click_explorer_file が決める
                             }
                         }))
                         .on_mouse_down(
@@ -873,7 +879,7 @@ impl Workspace {
                                                         window,
                                                         cx,
                                                     );
-                                                    cx.stop_propagation(); // フォーカスはエディタへ
+                                                    cx.stop_propagation(); // フォーカスは click_explorer_file が決める
                                                 }
                                             },
                                         ))

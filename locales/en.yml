@@ -1569,8 +1569,7 @@ link:
   remote_localhost_details: "%{url} is localhost on the SSH host (%{host}). necoder could not forward it here:\n\n    %{reason}\n\nRun this in a local terminal, then open http://localhost:%{port} here:\n\n    ssh -N -L %{port}:localhost:%{port} %{host}\n\n(If another app already uses that port here, change the first %{port} to a free one.)\n"
 toast:
   open_details: Details ›
-  reveal: Reveal in Finder ›
-  reveal_windows: Show in File Explorer ›
+  open_folder: Open folder ›
 review:
   tab_title: Review
   compare: Compare

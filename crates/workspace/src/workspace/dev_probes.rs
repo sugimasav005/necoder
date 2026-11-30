@@ -1593,7 +1593,7 @@ impl Workspace {
                 self.move_entry_by_drop(root.join(source), dir_of(dir), window, cx)
             }
             ["copy", source, dir] => {
-                self.copy_external_paths_by_drop(&[PathBuf::from(source)], dir_of(dir), cx)
+                self.copy_external_paths_by_drop(&[PathBuf::from(source)], dir_of(dir), window, cx)
             }
             _ => eprintln!("NECODER_DROP_PROBE が不正: {spec:?}"),
         }

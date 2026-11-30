@@ -1639,6 +1639,9 @@ struct ChromeState {
     /// `path:行` ではなく Finder と同じくそのファイルのパスをコピーする。ほかの所を押す・エディタに
     /// 打つと外れる（2026-09-30）。
     explorer_clicked_file: Option<PathBuf>,
+    /// エクスプローラの 1 回クリックで読み込み中のファイル。読み終えてタブを足した時、フォーカスが
+    /// まだエクスプローラにあれば返す（Delete / ⌘⌫ / ⌘Z の宛先をエクスプローラに保つ・2026-11-30）。
+    explorer_preview_keeps_focus: Option<PathBuf>,
     should_move_window: bool,
     /// レール項目のドラッグ状態（index・押下位置・閾値超えフラグ）。窓の外で離すと
     /// 擬似 tear-off = その位置に新窓（M13。本物の tear-off は gpui 未対応・DECISIONS）。
@@ -4982,9 +4985,10 @@ mod tests {
     }
 
     /// エクスプローラの空きを押すとフォーカスがエクスプローラへ移る（⌘Z の宛先・H30）。
-    /// ファイル行を押した時はエディタへ渡し、エクスプローラが取り返さない。
+    /// ファイル行の 1 回クリックはプレビューを開き、フォーカスはエクスプローラに残す（Delete / ⌘⌫ が
+    /// 押した項目に効くように・VS Code と同じ・2026-11-30。以前はエディタへ渡していた）。
     #[gpui::test]
-    fn explorer_clicks_take_focus_but_file_rows_hand_it_to_the_editor(
+    fn explorer_clicks_take_focus_and_file_rows_keep_it(
         cx: &mut gpui::TestAppContext,
     ) {
         let root =
@@ -5036,21 +5040,45 @@ mod tests {
 
         cx.simulate_click(row, gpui::Modifiers::none());
         cx.run_until_parked();
+        let opened = workspace.read_with(cx, |workspace, _cx| {
+            workspace.active_tab_path().map(|path| path.ends_with("a.txt"))
+        });
+        assert_eq!(opened, Some(true), "ファイル行を押すとプレビューで開く");
         assert_eq!(
             focus_state(cx),
-            (false, true),
-            "ファイル行を押すとエディタへ渡る"
+            (true, false),
+            "読み込みが終わってもフォーカスはエクスプローラに残る"
         );
 
-        // 開いているファイルの行（タブへ切り替えるだけ・同期でエディタへ）も同じ。
+        // 開いているファイルの行（タブへ切り替えるだけ・同期で開く）も同じ。
         cx.simulate_click(empty, gpui::Modifiers::none());
         cx.simulate_click(row, gpui::Modifiers::none());
         cx.run_until_parked();
         assert_eq!(
             focus_state(cx),
-            (false, true),
-            "開いているファイルの行でもエディタへ渡る"
+            (true, false),
+            "開いているファイルの行でもエクスプローラに残る"
         );
+
+        // 読み込みの間にエディタへ移った（押した）時は、読み終えてもエクスプローラへ取り返さない。
+        std::fs::write(project.join("b.txt"), "b
+").expect("b.txt");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.refresh_active_explorer(cx);
+            let b = workspace
+                .active_worktree()
+                .map(|worktree| worktree.root().join("b.txt"))
+                .expect("プロジェクト");
+            workspace.click_explorer_file(b, 1, true, window, cx);
+            window.focus(&workspace.focus_handle, cx);
+        });
+        cx.run_until_parked();
+        let explorer_focused = workspace.update_in(cx, |workspace, window, _cx| {
+            workspace.chrome.explorer_focus.is_focused(window)
+        });
+        assert!(!explorer_focused, "読み込み中に移ったフォーカスは奪わない");
+        cx.simulate_click(empty, gpui::Modifiers::none());
+        cx.run_until_parked();
 
         // Escape: 開いている右クリックメニューを先に閉じ、次でエディタへ戻る。
         cx.simulate_click(empty, gpui::Modifiers::none());
