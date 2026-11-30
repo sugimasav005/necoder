@@ -81,10 +81,10 @@ pub fn background_job(
     {
         let start = text.find("(ID: ")? + "(ID: ".len();
         id_until(&text[start..], &[')'])
-    } else if let Some(rest) = text.strip_prefix("Monitor started (task ") {
-        id_until(rest, &[',', ')'])
     } else {
-        return None;
+        // 決まった文で始まらない結果はジョブではない。
+        let rest = text.strip_prefix("Monitor started (task ")?;
+        id_until(rest, &[',', ')'])
     }?;
     Some(BackgroundJob {
         id,
