@@ -2846,8 +2846,9 @@ thread_local! {
 }
 
 /// 試験だけ: この thread の [`move_to_trash_local`] を、本物のゴミ箱ではなく `folder` への移動にする
-/// （`None` で元に戻す）。移した先を返すので ⌘Z でも戻せる。手元のファイル操作は UI の thread で
-/// その場で回るので、gpui の試験の thread に掛ければほかの試験には効かない。
+/// （`None` で元に戻す）。移した先を返すので ⌘Z でも戻せる。手元のファイル操作は背景の executor で
+/// 回るが、gpui の試験の executor（TestScheduler）は背景の仕事も試験の thread の上で順に回すので、
+/// 試験の thread に掛ければ効き、ほかの試験には効かない。
 #[cfg(feature = "test-support")]
 pub fn redirect_trash_for_tests(folder: Option<PathBuf>) {
     TEST_TRASH_FOLDER.with(|cell| *cell.borrow_mut() = folder);
