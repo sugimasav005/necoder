@@ -9,9 +9,10 @@
 //! 足さない。色が付くのは syn-* トークン（コードブロック）・インラインコード/リンクのみ。
 
 use gpui::{
-    div, img, prelude::*, px, relative, AnyElement, App, FontStyle, FontWeight, HighlightStyle,
-    ImageSource, InteractiveText, ObjectFit, ScrollHandle, SharedString, StrikethroughStyle,
-    StyledText, UnderlineStyle, Window,
+    canvas, div, fill, img, point, prelude::*, px, relative, size, AnyElement, App, Bounds,
+    CursorStyle, DispatchPhase, FontStyle, FontWeight, HighlightStyle, HitboxBehavior, ImageSource,
+    InteractiveText, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
+    ScrollHandle, SharedString, StrikethroughStyle, StyledText, UnderlineStyle, Window,
 };
 use std::cell::Cell;
 use std::ops::Range;
@@ -50,6 +51,7 @@ fn heading_size(level: u8) -> f32 {
 
 /// ブロック列を縦スクロールの読み物として組む。`scroll` は呼び出し側（EditorView）が保持する
 /// 別系統のスクロール位置（EditorElement の縦スクロールとは独立）。
+/// `scrollbar_grab` は右端のスクロールバーを掴んでいる間の状態（[`render_scrollbar`]）。
 /// `base_dir` は相対パス画像の解決基準（= `.md` の親ディレクトリ。無題バッファは None）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_preview(
@@ -59,6 +61,7 @@ pub(crate) fn render_preview(
     font_size: f32,
     code_font: SharedString,
     scroll: &ScrollHandle,
+    scrollbar_grab: &Rc<Cell<Option<f32>>>,
     base_dir: Option<&Path>,
     on_link: LinkHandler,
 ) -> AnyElement {
@@ -73,7 +76,7 @@ pub(crate) fn render_preview(
     let first_block = usize::from(front_matter.is_some());
     let contents = toc_entries(blocks, first_block);
     let column = |element: AnyElement| div().max_w(px(860.)).child(element);
-    div()
+    let body = div()
         .id("markdown-preview")
         .size_full()
         .overflow_y_scroll()
@@ -98,8 +101,142 @@ pub(crate) fn render_preview(
                 _ => render_block(block, theme, font_size, &code_font, base_dir, &links),
             };
             column(element)
-        }))
+        }));
+    // 本文の上に右端のスクロールバーを重ねる（本文の右 padding 32px の中に収まる＝本文を隠さない）。
+    div()
+        .relative()
+        .size_full()
+        .child(body)
+        .child(render_scrollbar(scroll, scrollbar_grab, theme))
         .into_any_element()
+}
+
+/// 右端のスクロールバー（エディタの `.scrollmap` と同じ幅・左罫線・帯の色。マークは無し）。
+/// 本文が収まっている時は何も描かず、押しても本文へ素通しする（バーを出さない）。
+/// 帯の位置と長さ・ドラッグの逆算はエディタと同じ式（[`crate::scrollbar_thumb_geometry`]）を使う。
+/// 帯を掴めばその点を保ったまま流し、帯の外を押せば帯の中央がそこへ来るよう飛ぶ（エディタと同じ）。
+/// ホイールは素通しして本文が今までどおりスクロールする。
+fn render_scrollbar(
+    scroll: &ScrollHandle,
+    grab: &Rc<Cell<Option<f32>>>,
+    theme: &Theme,
+) -> AnyElement {
+    let (border_color, thumb_color) = (theme.border, theme.fg0.alpha(0.09));
+    let scroll = scroll.clone();
+    let grab = grab.clone();
+    canvas(
+        // 兄弟の本文が先に prepaint される＝ここで読むスクロール量は今のフレームのもの。
+        {
+            let scroll = scroll.clone();
+            move |track: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
+                let geometry = thumb_for(&scroll, track)?;
+                let hitbox = window.insert_hitbox(track, HitboxBehavior::BlockMouseExceptScroll);
+                Some((geometry, hitbox))
+            }
+        },
+        move |track, state, window, _cx| {
+            let Some(((thumb_top, thumb_height), hitbox)) = state else {
+                grab.set(None);
+                return;
+            };
+            window.set_cursor_style(CursorStyle::Arrow, &hitbox);
+            window.paint_quad(fill(
+                Bounds::new(track.origin, size(px(1.), track.size.height)),
+                border_color,
+            ));
+            window.paint_quad(
+                fill(
+                    Bounds::new(
+                        point(track.left() + px(1.), track.top() + px(thumb_top)),
+                        size(track.size.width - px(2.), px(thumb_height)),
+                    ),
+                    thumb_color,
+                )
+                .corner_radii(px(3.)),
+            );
+
+            window.on_mouse_event({
+                let (scroll, grab) = (scroll.clone(), grab.clone());
+                move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble
+                        || event.button != MouseButton::Left
+                        || !hitbox.is_hovered(window)
+                    {
+                        return;
+                    }
+                    let relative_y = f32::from(event.position.y - track.top());
+                    let offset = if relative_y >= thumb_top && relative_y < thumb_top + thumb_height
+                    {
+                        relative_y - thumb_top
+                    } else {
+                        thumb_height / 2.0
+                    };
+                    grab.set(Some(offset));
+                    drag_to(&scroll, track, offset, event.position.y);
+                    cx.stop_propagation();
+                    window.refresh();
+                }
+            });
+            window.on_mouse_event({
+                let (scroll, grab) = (scroll.clone(), grab.clone());
+                move |event: &MouseMoveEvent, phase, window, cx| {
+                    let Some(offset) = grab.get() else {
+                        return;
+                    };
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        // ウィンドウの外で離された等で MouseUp を取りこぼした時の後始末。
+                        grab.set(None);
+                        return;
+                    }
+                    drag_to(&scroll, track, offset, event.position.y);
+                    cx.stop_propagation();
+                    window.refresh();
+                }
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, _cx| {
+                if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                    grab.set(None);
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .right_0()
+    .h_full()
+    .w(px(crate::SCROLLMAP_WIDTH))
+    .into_any_element()
+}
+
+/// 今のスクロール量から見た帯（track 内の上端, 高さ）。本文が収まっていれば None。
+pub(crate) fn thumb_for(scroll: &ScrollHandle, track: Bounds<Pixels>) -> Option<(f32, f32)> {
+    let viewport = f32::from(scroll.bounds().size.height);
+    let max_scroll = f32::from(scroll.max_offset().y);
+    crate::scrollbar_thumb_geometry(
+        f32::from(track.size.height),
+        viewport,
+        viewport + max_scroll,
+        -f32::from(scroll.offset().y),
+    )
+}
+
+/// 掴んだ点（帯の上端からの距離 `grab`）がポインタの高さ `pointer_y` に来るよう流す。
+fn drag_to(scroll: &ScrollHandle, track: Bounds<Pixels>, grab: f32, pointer_y: Pixels) {
+    let Some((_, thumb_height)) = thumb_for(scroll, track) else {
+        return;
+    };
+    let thumb_top = f32::from(pointer_y - track.top()) - grab;
+    let scroll_top = crate::scroll_top_for_thumb(
+        thumb_top,
+        f32::from(track.size.height),
+        thumb_height,
+        f32::from(scroll.max_offset().y),
+    );
+    let offset = scroll.offset();
+    scroll.set_offset(point(offset.x, px(-scroll_top)));
 }
 
 /// 目次の印（段落が `[toc]` / `[[toc]]` だけ・大文字小文字は問わない・O29）。Typora や markdown-it の

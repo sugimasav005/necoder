@@ -311,6 +311,9 @@ pub struct EditorView {
     surface_active: bool,
     /// プレビューの縦スクロール位置（EditorElement の縦スクロールとは独立系統）。
     markdown_scroll: gpui::ScrollHandle,
+    /// プレビューのスクロールバーを掴んでいる間の、帯の上端から掴んだ点までの距離（離したら None）。
+    /// 描画のたびに作り直す要素から読み書きするので共有セルで持つ。
+    markdown_scrollbar_grab: std::rc::Rc<std::cell::Cell<Option<f32>>>,
     /// パース済みブロックのキャッシュ。version 変化時のみ再パース（idle 再描画で再解析しない）。
     markdown_blocks: Vec<markdown::Block>,
     /// 頭の front matter（あれば表の形で出し、`markdown_blocks` は残りだけ・O29）。
@@ -390,6 +393,7 @@ impl EditorView {
             preview_reload_task: None,
             surface_active: true,
             markdown_scroll: gpui::ScrollHandle::new(),
+            markdown_scrollbar_grab: std::rc::Rc::default(),
             markdown_blocks: Vec::new(),
             markdown_front_matter: None,
             markdown_blocks_version: u64::MAX,
@@ -710,6 +714,7 @@ impl EditorView {
             self.font_size,
             self.fonts.code.clone(),
             &self.markdown_scroll,
+            &self.markdown_scrollbar_grab,
             self.buffer.path().and_then(|path| path.parent()),
             {
                 let editor = cx.entity().downgrade();
@@ -4041,6 +4046,132 @@ mod tests {
             assert!(!editor.has_text_preview());
             editor.set_rendered_markdown(true, cx);
             assert!(!editor.rendered_markdown(), ".txt は表にならない");
+        });
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    fn markdown_preview_scrollbar_follows_and_drags(cx: &mut gpui::TestAppContext) {
+        let dir =
+            std::env::temp_dir().join(format!("necoder_preview_scrollbar_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("作れる");
+        let long_path = dir.join("long.md");
+        let short_path = dir.join("short.md");
+        let filler: String = (0..200)
+            .map(|index| {
+                format!(
+                    "paragraph {index}
+
+"
+                )
+            })
+            .collect();
+        std::fs::write(
+            &long_path,
+            format!(
+                "# Long
+
+{filler}"
+            ),
+        )
+        .expect("書ける");
+        std::fs::write(
+            &short_path,
+            "# Short
+
+text
+",
+        )
+        .expect("書ける");
+        fn open<'a>(
+            path: &std::path::Path,
+            cx: &'a mut gpui::TestAppContext,
+        ) -> (Entity<EditorView>, &'a mut gpui::VisualTestContext) {
+            let path = path.to_path_buf();
+            let (editor, cx) = cx.add_window_view(move |_, cx| {
+                EditorView::new(
+                    Buffer::from_file(&path).expect("読める"),
+                    Theme::dark(),
+                    gpui::red(),
+                    cx,
+                )
+            });
+            editor.update_in(cx, |editor, _window, cx| {
+                editor.set_rendered_markdown(true, cx)
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            (editor, cx)
+        }
+
+        // (3) 本文が収まっていればバーは出ない。
+        let (short, cx_short) = open(&short_path, cx);
+        short.update_in(cx_short, |editor, _window, _cx| {
+            let scroll = &editor.markdown_scroll;
+            assert_eq!(markdown_preview::thumb_for(scroll, scroll.bounds()), None);
+        });
+
+        // (1) 長い本文: 帯は上端から始まり、長さは表示中の割合。
+        let (editor, cx) = open(&long_path, cx);
+        let track = editor.update_in(cx, |editor, _window, _cx| {
+            let scroll = &editor.markdown_scroll;
+            let track = scroll.bounds();
+            let (top, height) =
+                markdown_preview::thumb_for(scroll, track).expect("長い本文には帯が出る");
+            assert_eq!(top, 0.0);
+            let viewport = f32::from(track.size.height);
+            let content = viewport + f32::from(scroll.max_offset().y);
+            assert!(
+                (height - viewport * viewport / content).abs() < 0.5
+                    || height == SCROLLMAP_MIN_THUMB
+            );
+            track
+        });
+        let x = track.right() - px(SCROLLMAP_WIDTH / 2.0);
+
+        // (2) トラックの下端近くを押すと末尾近くへ飛ぶ。
+        cx.simulate_mouse_down(
+            point(x, track.bottom() - px(2.)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            point(x, track.bottom() - px(2.)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let (thumb_top, thumb_height) = editor.update_in(cx, |editor, _window, _cx| {
+            let scroll = &editor.markdown_scroll;
+            assert!(
+                -scroll.offset().y > scroll.max_offset().y * 0.9,
+                "末尾近くへ飛ぶ: {:?} / {:?}",
+                scroll.offset(),
+                scroll.max_offset()
+            );
+            markdown_preview::thumb_for(scroll, track).expect("帯")
+        });
+
+        // (2) 帯を掴んで上端まで引くと先頭へ戻る。
+        let grab = point(x, track.top() + px(thumb_top + thumb_height / 2.0));
+        cx.simulate_mouse_down(grab, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(
+            point(x, track.top() - px(40.)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            point(x, track.top() - px(40.)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        editor.update_in(cx, |editor, _window, _cx| {
+            assert_eq!(editor.markdown_scroll.offset().y, px(0.));
+            assert_eq!(
+                editor.markdown_scrollbar_grab.get(),
+                None,
+                "離したら掴みが外れる"
+            );
         });
         std::fs::remove_dir_all(&dir).ok();
     }
