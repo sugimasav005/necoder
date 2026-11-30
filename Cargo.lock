@@ -244,6 +244,7 @@ dependencies = [
  "lang",
  "markdown",
  "paths",
+ "process_watch",
  "project",
  "serde",
  "serde_json",
@@ -5228,6 +5229,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fd00f0bb2e90d81d1044c2b32617f68fcb9fa3bb7640c23e9c748e53fb30934"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "process_watch"
+version = "0.1.41"
+dependencies = [
+ "child_process",
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

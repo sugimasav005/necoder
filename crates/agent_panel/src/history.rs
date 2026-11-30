@@ -627,6 +627,7 @@ mod tests {
                 output: Some("# necoder".into()),
                 completed: Some(true),
                 parent: parent.map(str::to_string),
+                shell: None,
             })
         };
         let items = vec![

@@ -304,6 +304,7 @@ impl ReplayLog {
                     output: tool_output(&tool_call.content),
                     completed: tool_completed(tool_call.status),
                     parent: subagent_parent(tool_call.meta.as_ref()),
+                    shell: None,
                 }));
             }
             v1::SessionUpdate::ToolCallUpdate(update) => {

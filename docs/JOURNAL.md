@@ -4536,3 +4536,25 @@
 - 残: GUI はこのマシンでビルドできない（`metal` が無い）ので、アプリ本体での確認はしていない。0.108.1 で本物の「接続」の宛先（z.ai など）に繋いだ時のモデルの選択肢は未確認。`probe_providers` の宛先。本人の環境の上書き（launchd の plist）を外すかどうか。
 - 追記（同日）: 本人の指示で、11-13 から未コミットだった 2 件（会話の文字サイズの設定・Codex をスレッドのモデルで起こす）も同じ版（v0.1.40）に入れる。この 2 件の日誌は無い（中身は CHANGELOG・UI-SPEC・ARCHITECTURE）。試験 `a_dead_claude_executable_override_does_not_stop_the_session` の偽エージェントは「空か未設定」を見る（Windows は空の値の変数を子へ見せないことがある）。
 
+
+## 2026-11-30 — idle の弁がバックグラウンドのジョブを待つエージェントを止めて、完了通知が消える件
+- やったこと: `acp_client::background`（rawInput の `command` / `run_in_background` と結果の文からジョブ ID・出力先を読む。
+  claude-agent-acp は結果を `` ```console `` の囲みで送る）・`AgentEvent::AgentProcess`（PID）・`AgentEvent::BackgroundTaskNotified`
+  （`usage_update._meta["_claude/origin"].kind == "task-notification"`）。新しい crate `process_watch`（子孫の一覧と、子でない
+  プロセスの終了の見張り: Windows OpenProcess / Linux pidfd / mac kqueue）。`agent_panel::background_jobs` と `idle.rs`:
+  ジョブ無し＝今までどおり止める／ジョブあり＝シェルの見張りを開けた時だけ本体を止め、終わったら `auto_prompt` で 1 通
+  （＝`session/load` で起こし直す）・2 時間で「まだ終わっていない」／見張れない・PID 無し（remote）・mac / Linux は止めない。
+  設計は ARCHITECTURE の idle の節。設定項目は増やしていない
+- 実機（Windows・debug・隔離した `NECODER_HOME`・猶予 1 分・`sleep 150` を run_in_background）: ターン終了の約 65 秒後に claude.exe
+  だけが止まり bash は残った → bash が終わった瞬間に新しい claude.exe が立ち「イベント（バックグラウンドのジョブ）」の知らせが
+  届き、エージェントが出力ファイルを読んで答えた → ジョブが無くなったので次の猶予でまた止まった
+- 学び/罠:
+  - ACP は道具の名前を運ばない。完了通知にもどのジョブかは載らない（Monitor の途中経過でも同じ印が来る）→ その時点で
+    シェルの残っていないジョブの印を外す。自発のターンには TurnStarted / TurnEnded が来ない
+  - Claude Code のツールのシェルはコマンドラインに `shell-snapshots`（bash）か `CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT`（PowerShell）を持つ。
+    PowerShell は本文を環境変数で渡すのでコマンドラインに載らない＝本文で結べない分は「残りが 1 対 1」の時だけ結ぶ
+  - Fleet の `spawn-agent` のエージェント名は表示名の全体（`Claude Code`）。ピルの「Claude」では引けず err_no_acp になる。
+    隔離した `NECODER_HOME` では `enabled_agents` と `external_agents/registry` も写さないと起動しない
+  - mac / Linux で止めた後にジョブのシェルが残るかは未確認（手元に mac が無く、WSL に Linux 版の claude も無い）
+- 次: mac で確かめる（猶予を 1 分にして `sleep 150` を run_in_background → claude を止めた後も `ps` にシェルが残るか）。残るなら
+  `SystemJobWatcher::shells_outlive_agent` を mac でも `true` にする（見張りの部品は mac / Linux 向けも型は通してある）

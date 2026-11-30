@@ -27,6 +27,7 @@ use acp_client::{
 };
 mod attention;
 mod auto_prompt;
+mod background_jobs;
 mod chat;
 mod history;
 mod idle;
@@ -1356,6 +1357,8 @@ struct Thread {
     session_resumable: bool,
     /// エージェントが最後に働いた時刻（送信・ターン終了）。自動停止の起点。
     last_active_at_ms: i64,
+    /// バックグラウンドのジョブ（待っている物・止めて見張っている物）と、エージェントの PID。
+    jobs: background_jobs::ThreadJobs,
     /// ターンのトークンとコストの数え方（O11）。ターンが終わるたびに台帳 `turn_usage` へ書く。
     usage: usage::CostMeter,
     /// 今のセッションの使用量の鍵（R08）。セッションを立てた時の宛先と設定（`agent_servers.<id>.env`）で
@@ -1479,6 +1482,7 @@ impl Thread {
             chat: None,
             session_resumable: false,
             last_active_at_ms: 0,
+            jobs: background_jobs::ThreadJobs::default(),
             usage: usage::CostMeter::default(),
             usage_key: None,
             stock_key: None,
@@ -2585,6 +2589,8 @@ pub struct AgentPanel {
     prewarmed: std::collections::HashSet<String>,
     /// 入力を始めたので起こし直したスレッド（[`Self::wake_agent_for_typing`]）。止めるたびに外す。
     typing_woken: std::collections::HashSet<String>,
+    /// バックグラウンドのジョブのシェルを探して見張る口（試験では差し替える・[`background_jobs`]）。
+    job_watcher: Rc<dyn background_jobs::JobWatcher>,
     /// 先張りで立てたセッションを持つスレッド id（古い順）。[`MAX_IDLE_PREWARMED_SESSIONS`] を
     /// 超えたら、まだ使われていない古い物から畳む。
     prewarm_order: Vec<String>,
@@ -3019,6 +3025,7 @@ PYEOF"#;
                     output: None,
                     completed: Some(true),
                     parent: None,
+                    shell: None,
                 }));
                 if mode == "expanded" {
                     expanded_args.insert((thread.id.clone(), entry_index));
@@ -3040,6 +3047,7 @@ PYEOF"#;
                         output: output.map(str::to_string),
                         completed: Some(true),
                         parent: parent.map(str::to_string),
+                        shell: None,
                     })
                 };
                 let parent_index = thread.entries.len();
@@ -3163,6 +3171,7 @@ PYEOF"#;
             prewarm_gen: 0,
             prewarmed: std::collections::HashSet::new(),
             typing_woken: std::collections::HashSet::new(),
+            job_watcher: Rc::new(background_jobs::SystemJobWatcher),
             prewarm_order: Vec::new(),
             prewarm_allowed: true,
             prewarm_on_screen: true,
@@ -5113,6 +5122,7 @@ PYEOF"#;
         }
         thread.command_tx = None;
         thread.session_lost = true;
+        thread.jobs.process_ended();
         // 待っていたログインはプロセスごと終わった（方式は選び直せる）。
         thread.auth_login = None;
         // 「再開中…」の一言はもう当たらない（切れた印とカードが代わりに出る）。
@@ -5134,6 +5144,7 @@ PYEOF"#;
         };
         thread.command_tx = None;
         thread.session_lost = true;
+        thread.jobs.process_ended();
         thread.session_note = None;
         thread.requeue_pending_steer();
         let message = self.session_lost_reason();
@@ -7482,6 +7493,7 @@ PYEOF"#;
             output: None,
             completed: None,
             parent: None,
+            shell: None,
         }));
         thread.entries.push(Entry::Agent(
             "テストを流しています。落ちているのは `validate_email` の空文字の扱いです。".into(),
@@ -8438,6 +8450,17 @@ PYEOF"#;
             self.on_steered(thread_index, id, outcome, cx);
             return;
         }
+        // バックグラウンドのジョブ（[`background_jobs`]・見回りの予約と見張りの口に触るので借用の外で）。
+        if let AgentEvent::AgentProcess { pid } = event {
+            if let Some(thread) = self.threads.get_mut(thread_index) {
+                thread.jobs.new_process(pid);
+            }
+            return;
+        }
+        if matches!(event, AgentEvent::BackgroundTaskNotified) {
+            self.on_background_task_notified(thread_index, cx);
+            return;
+        }
         let Some(thread) = self.threads.get_mut(thread_index) else {
             return;
         };
@@ -8530,7 +8553,10 @@ PYEOF"#;
                 }
             }
             // 上で先に畳んでいる（借用の外で処理する必要があるため）。
-            AgentEvent::SessionLost | AgentEvent::Steered { .. } => {}
+            AgentEvent::SessionLost
+            | AgentEvent::Steered { .. }
+            | AgentEvent::AgentProcess { .. }
+            | AgentEvent::BackgroundTaskNotified => {}
             // 起動してすぐ終わった: 終わり方と stderr の末尾をカードに出す（画面だけ・保存しない）。
             // transcript に残る失敗の 1 行は、続いて届く `Failed`（stderr を含まない文）が書く。
             AgentEvent::ExitedAtStartup(exited) => {
@@ -8601,6 +8627,7 @@ PYEOF"#;
                 ensure_reveal = animate_visible_stream;
             }
             AgentEvent::ToolStarted(mut info) => {
+                thread.jobs.observe_tool(&info);
                 Self::seat_note_tool_started(thread, &info);
                 // サブエージェントの手順は親の下に畳む。親が transcript に居ない（先に届いた等）なら
                 // 普通の手順として出す（行が消えて見えなくなるのを避ける）。
@@ -8614,6 +8641,7 @@ PYEOF"#;
                 thread.entries.push(build_step_entry(info));
             }
             AgentEvent::ToolUpdated(info) => {
+                thread.jobs.observe_tool(&info);
                 // 席の見張り（FLEET-V2 §5.8-4）: 許可を求めずに編集された＝決まりの漏れ。
                 if let Some(tool) = Self::seat_check_tool_updated(thread, &info) {
                     seat_violation = Some((thread.name.clone(), tool));
@@ -9295,6 +9323,8 @@ PYEOF"#;
         // 送信はスレッド宛て（表示中のタブを変えない）なので、裏のタブでも完了した時点で流す。
         if turn_finished {
             self.flush_queued_prompt_at(thread_index, cx);
+            // スレッドが動いている間に終わったジョブの知らせを 1 通（人の送信待ちが先・[`background_jobs`]）。
+            self.flush_job_notices(thread_index, cx);
         }
         // ログインが通った: 断られていた最後の発話を同じセッションへ送り直す。
         if logged_in {
@@ -15411,6 +15441,7 @@ fn seed_threads() -> Vec<Thread> {
         chat: None,
         session_resumable: false,
         last_active_at_ms: 0,
+        jobs: background_jobs::ThreadJobs::default(),
         usage: usage::CostMeter::default(),
         usage_key: None,
         stock_key: None,
@@ -17454,6 +17485,7 @@ PYEOF"#;
                 output: None,
                 completed: None,
                 parent: None,
+                shell: None,
             })
         };
         panel.update(cx, |panel, cx| {
@@ -17633,6 +17665,7 @@ PYEOF"#;
                 output: None,
                 completed,
                 parent: None,
+                shell: None,
             }
         };
         panel.update(cx, |panel, cx| {
@@ -17970,6 +18003,7 @@ PYEOF"#;
             output: None,
             completed: None,
             parent: parent.map(str::to_string),
+            shell: None,
         };
         let base = panel.update(cx, |panel, cx| {
             let active = panel.active;
