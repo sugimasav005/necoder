@@ -1142,7 +1142,7 @@ fn load_syntax(
         let bytes =
             texts.old.as_ref().map_or(0, String::len) + texts.new.as_ref().map_or(0, String::len);
         let reserved = budget
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(bytes)
             })
             .is_ok();

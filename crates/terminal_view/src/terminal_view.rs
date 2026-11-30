@@ -70,7 +70,7 @@ use gpui::{
     div, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, CursorStyle,
     EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Hsla, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Rgba,
-    ScrollWheelEvent, UTF16Selection, Window,
+    ScrollEvent, UTF16Selection, Window,
 };
 use std::ops::Range;
 use theme_core::Theme;
@@ -1037,7 +1037,7 @@ impl TerminalView {
                 self.refresh_search(true, cx);
             }
             // キーを 1 つ打つ（`shift-enter` など・実際の打鍵と同じ符号化を通す）。
-            "key" => match gpui::Keystroke::parse(argument) {
+            "key" => match keymap_core::parse_keystroke(argument) {
                 Ok(keystroke) => {
                     if let Some(bytes) = keys::keystroke_to_bytes(&keystroke, self.mode, false) {
                         self.write_bytes(bytes);
@@ -1383,7 +1383,7 @@ impl TerminalView {
     /// 代替画面（less / vim 等・履歴なし）は ALTERNATE_SCROLL に従い矢印キー相当を送る。
     fn on_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2374,7 +2374,7 @@ impl Render for TerminalView {
             .on_drop(cx.listener(|this, dragged: &ui::DraggedFile, window, cx| {
                 this.drop_paths(std::slice::from_ref(&dragged.source), window, cx)
             }))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             // テキストを選択できることを示す I ビーム。
             .cursor(CursorStyle::IBeam)
             // クリックでフォーカス（キー入力を受けるように）。
@@ -3225,7 +3225,7 @@ mod action_tests {
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
         });
-        terminal.update_in(cx, |_terminal, window, _cx| window.blur());
+        terminal.update_in(cx, |_terminal, window, _cx| window.blur(_cx));
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
         });

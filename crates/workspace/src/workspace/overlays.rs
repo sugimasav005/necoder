@@ -1524,7 +1524,7 @@ impl Workspace {
             "escape" => self.close_buffer_search(true, window, cx),
             // ⌘Enter（Windows / Linux は Ctrl+Enter）= 全置換（置換行が出ている時のみ）。
             // `platform` だと Windows では Win キーになり、ラベルの Ctrl+Enter が効かない。
-            "enter" if modifiers.secondary() => {
+            "enter" if modifiers.secondary(cx) => {
                 if show_replace {
                     self.replace_all_buffer_matches(cx);
                 }

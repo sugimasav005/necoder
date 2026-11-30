@@ -1014,7 +1014,7 @@ impl SettingsView {
             "backspace" => {
                 editor.typed.pop();
             }
-            "v" if modifiers.secondary() => {
+            "v" if modifiers.secondary(cx) => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     editor.typed.clear();
                     editor.type_digits(&text);

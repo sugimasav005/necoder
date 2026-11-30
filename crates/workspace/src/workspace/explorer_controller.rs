@@ -1897,7 +1897,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let toggle = modifiers.secondary();
+        let toggle = modifiers.secondary(cx);
         if !toggle && !modifiers.shift {
             return false;
         }
@@ -3150,7 +3150,7 @@ mod tests {
         let tab_count = |cx: &mut gpui::VisualTestContext| {
             workspace.read_with(cx, |workspace, _cx| workspace.tabs.len())
         };
-        let secondary = gpui::Modifiers::secondary_key();
+        let secondary = cx.update(|_window, cx| gpui::Modifiers::secondary_key(cx));
         let shift = gpui::Modifiers::shift();
 
         // 普通のクリック = 1 件（ファイルは開く）。
@@ -3559,7 +3559,8 @@ mod tests {
         let (d, e) = (canonical_root.join("d.txt"), canonical_root.join("e.txt"));
         cx.simulate_click(tree_row_point(0), gpui::Modifiers::none());
         draw_explorer(cx);
-        cx.simulate_click(tree_row_point(1), gpui::Modifiers::secondary_key());
+        let secondary = cx.update(|_window, cx| gpui::Modifiers::secondary_key(cx));
+        cx.simulate_click(tree_row_point(1), secondary);
         draw_explorer(cx);
         assert_eq!(selection_of(&workspace, cx).len(), 2);
         assert!(focus_state(cx).0, "⌃ クリックはエクスプローラのまま");

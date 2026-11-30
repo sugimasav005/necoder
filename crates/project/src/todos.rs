@@ -67,13 +67,12 @@ pub fn toggle_todo_line(text: &str, line: usize) -> Option<(String, bool)> {
             format!("{}- [x]{}", &target[..position], &target[position + 5..]),
             true,
         )
-    } else if let Some(position) = target.find("- [x]").or_else(|| target.find("- [X]")) {
+    } else {
+        let position = target.find("- [x]").or_else(|| target.find("- [X]"))?;
         (
             format!("{}- [ ]{}", &target[..position], &target[position + 5..]),
             false,
         )
-    } else {
-        return None;
     };
     let owned = new_line;
     lines[line] = &owned;

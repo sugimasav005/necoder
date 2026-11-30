@@ -44,7 +44,7 @@ jobs:
     env:
       # これが空なら署名/notarize をスキップして「未署名 .dmg」を出す（動線だけ先に作れる）。
       APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-      ZED_SOURCE_REV: b2d9c2e122fbc408d42276b4456243ba4f90f181
+      ZED_SOURCE_REV: a36d4850f3c087bfef8a3552e2e15d72d97efdf4
       # Info.plist の LSMinimumSystemVersion と揃える。ビルド機の macOS を上げても 13 で動く物を作る。
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
@@ -62,7 +62,7 @@ jobs:
             exit 1
           fi
           echo "version OK: v${CARGO_VERSION}"
-      # toolchain は rust-toolchain.toml（1.95.0）で固定 → rustup が自動取得。
+      # toolchain は rust-toolchain.toml（1.100.0）で固定 → rustup が自動取得。
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:

@@ -16,7 +16,7 @@ use alacritty_terminal::vte::ansi::CursorShape;
 use gpui::{
     fill, point, px, size, App, Bounds, CursorStyle, DispatchPhase, Element, ElementId,
     ElementInputHandler, Entity, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    IntoElement, LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString,
+    LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString,
     StrikethroughStyle, Style, TextRun, UnderlineStyle, Window,
 };
 use theme_core::Theme;
@@ -58,13 +58,6 @@ pub(crate) struct TerminalPrepaint {
     /// 文字の大きさ（見た目の設定・O25）。セルごとの shape に使う。
     font_size: Pixels,
     hitbox: Hitbox,
-}
-
-impl IntoElement for TerminalElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 /// 下線の種類（SGR 4 の副引数・21）。

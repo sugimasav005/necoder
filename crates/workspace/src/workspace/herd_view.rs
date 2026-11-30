@@ -1067,7 +1067,7 @@ mod tests {
 
     fn key(stroke: &str) -> KeyDownEvent {
         KeyDownEvent {
-            keystroke: gpui::Keystroke::parse(stroke).expect("キーを解釈できる"),
+            keystroke: keymap_core::parse_keystroke(stroke).expect("キーを解釈できる"),
             is_held: false,
             prefer_character_input: false,
         }
@@ -1173,10 +1173,8 @@ mod tests {
                 session._watch = None;
                 session._watch_pump = None;
             }
-            for index in 0..projects.len() {
-                let panel = workspace.project_sessions.sessions[index]
-                    .agent_panel
-                    .clone();
+            for session in &workspace.project_sessions.sessions[..projects.len()] {
+                let panel = session.agent_panel.clone();
                 panel.update(cx, |panel, cx| {
                     panel.new_thread(cx);
                     panel.new_thread(cx);
@@ -1253,10 +1251,8 @@ mod tests {
                 session._watch = None;
                 session._watch_pump = None;
             }
-            for index in 0..2 {
-                let panel = workspace.project_sessions.sessions[index]
-                    .agent_panel
-                    .clone();
+            for session in &workspace.project_sessions.sessions[..2] {
+                let panel = session.agent_panel.clone();
                 panel.update(cx, |panel, cx| {
                     panel.new_thread(cx);
                     panel.new_thread(cx);

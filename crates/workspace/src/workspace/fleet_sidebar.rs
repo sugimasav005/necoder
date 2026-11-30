@@ -1399,7 +1399,7 @@ impl Workspace {
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                             // ⌘（Windows / Linux は Ctrl）= 選択に足す / 外す・⇧ = 範囲（O21）。
-                            if event.modifiers.secondary() {
+                            if event.modifiers.secondary(cx) {
                                 this.toggle_fleet_selection(space.clone(), cx);
                                 return;
                             }
@@ -1947,8 +1947,8 @@ mod tests {
             for slot in &mut workspace.project_sessions.projects {
                 slot.task_space.repository_id = "repo".to_string();
             }
-            for index in 1..=4 {
-                workspace.project_sessions.projects[index].task_space.kind = SpaceKind::Task;
+            for slot in &mut workspace.project_sessions.projects[1..=4] {
+                slot.task_space.kind = SpaceKind::Task;
             }
             workspace.switch_project(0, window, cx);
             let ids: Vec<SpaceId> = workspace
@@ -2296,8 +2296,11 @@ mod tests {
             workspace.project_sessions.projects[0]
                 .task_space
                 .repository_id = key.clone();
-            for index in 1..=3 {
-                let slot = &mut workspace.project_sessions.projects[index];
+            for (index, slot) in workspace.project_sessions.projects[1..=3]
+                .iter_mut()
+                .enumerate()
+                .map(|(offset, slot)| (offset + 1, slot))
+            {
                 slot.task_space.kind = SpaceKind::Task;
                 slot.task_space.repository_id = key.clone();
                 slot.task_space.title = SharedString::from(format!("task{index}"));
