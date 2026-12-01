@@ -1557,6 +1557,32 @@ mod incremental_tests {
         );
     }
 
+    /// tree-sitter-md 0.5.1 は入れ子が約 254 段を超えると scanner の serialize() が
+    /// 1024 バイトのバッファを越えて書き込み、プロセスごと落ちた（2026-12-01）。
+    /// 0.5.4 で上限が入ったので、深い引用・リストでも解析と編集が通ることを確かめる。
+    #[test]
+    fn markdown_deeply_nested_blocks_do_not_overflow_the_scanner() {
+        let depth = 2000;
+        let quote_line = format!("{}text\n", "> ".repeat(depth));
+        let list_lines: String = (0..depth)
+            .map(|level| format!("{}- item\n", "  ".repeat(level)))
+            .collect();
+        let before = format!("{quote_line}{quote_line}\n{list_lines}");
+
+        let mut highlighter = IncrementalHighlighter::for_extension("md").unwrap();
+        highlighter.reparse_full(&before);
+
+        let start = before.find("text").unwrap();
+        let after = format!(
+            "{}{}",
+            &before[..start],
+            &before[start..].replacen("text", "edited", 1)
+        );
+        highlighter.apply_edit(&after, start, "text", "edited");
+        let spans = highlighter.spans(&after, 0..after.len());
+        assert!(spans.iter().all(|span| span.range.end <= after.len()));
+    }
+
     #[test]
     fn point_helpers_count_rows_and_columns() {
         let text = "ab\ncde\nf";
