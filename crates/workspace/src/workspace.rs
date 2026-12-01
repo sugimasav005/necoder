@@ -604,6 +604,32 @@ impl Render for DraggedEditorTab {
             .child(self.name.clone())
     }
 }
+/// レールのプロジェクト枠のドラッグ（並べ替え）。`index` は掴んだ枠の `projects` 添字。
+/// 掴んでいる間は枠と同じ形（プロジェクト色の枠 + モノグラム）がカーソルに付いてくる。
+#[derive(Clone)]
+struct DraggedRailProject {
+    index: usize,
+    monogram: SharedString,
+    color: Hsla,
+    theme: Theme,
+}
+
+impl Render for DraggedRailProject {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size(px(30.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(self.theme.bg2)
+            .border_2()
+            .border_color(self.color)
+            .text_color(self.theme.fg0)
+            .child(self.monogram.clone())
+    }
+}
+
 /// レール項目の右クリックメニュー（色スウォッチ + 新規窓 / レールから外す / worktree・ブランチ削除・M10-2）。
 struct RailMenuState {
     /// 対象プロジェクトのレール index。
@@ -1103,6 +1129,21 @@ fn active_index_after_removal(active: usize, removed: usize, new_len: usize) -> 
         active.min(new_len - 1)
     } else {
         active
+    }
+}
+
+/// `projects` の `from` を抜いて `to` へ差し込んだ（レールのドラッグ並べ替え）後に、元 `index` に
+/// 居た枠が何番目になるか。動かした枠自身は `to` へ、間に挟まれた枠は 1 つずつ詰まる。
+/// アクティブの添字・開いているメニューの添字を、同じ枠を指したまま付け替えるのに使う。
+fn index_after_move(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < index && index <= to {
+        index - 1
+    } else if to <= index && index < from {
+        index + 1
+    } else {
+        index
     }
 }
 
@@ -3660,6 +3701,22 @@ mod tests {
         assert_eq!(active_index_after_removal(0, 0, 3), 0);
         // 2 枚から active(1) を消す → 0。
         assert_eq!(active_index_after_removal(1, 1, 1), 0);
+    }
+
+    #[test]
+    fn index_after_move_keeps_pointing_at_the_same_slot() {
+        // [A,B,C,D] の A(0) を D の位置(3)へ → [B,C,D,A]。
+        assert_eq!(index_after_move(0, 0, 3), 3, "動かした枠は落とした所");
+        assert_eq!(index_after_move(1, 0, 3), 0, "間の枠は 1 つ前へ詰まる");
+        assert_eq!(index_after_move(3, 0, 3), 2);
+        // D(3) を A の位置(0)へ → [D,A,B,C]。
+        assert_eq!(index_after_move(3, 3, 0), 0);
+        assert_eq!(index_after_move(0, 3, 0), 1, "間の枠は 1 つ後ろへ");
+        assert_eq!(index_after_move(2, 3, 0), 3);
+        // 範囲の外は動かない: [A,B,C,D] の B(1) を C(2) へ → [A,C,B,D]。
+        assert_eq!(index_after_move(0, 1, 2), 0);
+        assert_eq!(index_after_move(3, 1, 2), 3);
+        assert_eq!(index_after_move(2, 1, 2), 1);
     }
 
     #[test]

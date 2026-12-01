@@ -102,6 +102,13 @@ impl Workspace {
         let focused_surface = theme.bg2;
         // ⌘O で選んでいる行の行き先（開いている間だけ・overlays の `switcher_rail_slots`）。
         let switcher_lit = self.switcher_rail_slots(cx);
+        // 掴んでいる枠（添字・色）。落とす位置の線をどの枠のどちら側に用意するかに使う。
+        let drag_source = self.chrome.rail_drag.and_then(|(from, _, _)| {
+            self.project_sessions
+                .projects
+                .get(from)
+                .map(|slot| (from, slot.color))
+        });
         div()
             .id("rail")
             // レールを本物のキーの宛先にする。これが無いとレールは dispatch 経路に載らず、
@@ -180,8 +187,24 @@ impl Workspace {
                     // 色の枠はそのまま残す＝識別はあくまで色、画像は装飾（§1.3 を壊さない）。
                     let icon_image = slot.icon_image.clone();
                     let name = slot.name.clone();
+                    // ドラッグ並べ替え（本人要望・2026-12-01）。掴んだ枠と同じ形がカーソルに付き、
+                    // 別の枠の上に来るとその枠が hover と同じ濃さで点き、落とす位置に線が出る。
+                    let dragged = DraggedRailProject {
+                        index,
+                        monogram: SharedString::from(monogram.clone()),
+                        color,
+                        theme: theme.clone(),
+                    };
+                    let group = SharedString::from(format!("rail-project-{index}"));
+                    let insertion = drag_source
+                        .filter(|(from, _)| *from != index)
+                        .map(|(from, from_color)| {
+                            rail_insertion_bar(group.clone(), from > index, from_color)
+                        });
                     div()
                         .id(("rail-project", index))
+                        .debug_selector(move || format!("rail-project-{index}"))
+                        .group(group)
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
@@ -249,16 +272,38 @@ impl Workspace {
                         .children(self.attention_mark(
                             self.repository_attention(slot.repository_key(), cx),
                         ))
+                        .children(insertion)
                         .tooltip(Tooltip::text(name, theme.clone()))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                // クリック = 切替（従来どおり down で確定）。同時にドラッグ追跡を開始し、
-                                // 窓の外で離せば擬似 tear-off = その位置に新窓（rail.rs）。
+                            cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                                // 押した所からドラッグ追跡を開始する。窓の外で離せば擬似 tear-off =
+                                // その位置に新窓（rail.rs）。窓の中の枠の上で離せば並べ替え（on_drop）。
                                 this.chrome.rail_drag = Some((index, event.position, false));
-                                this.switch_project(index, window, cx)
+                                cx.notify();
                             }),
                         )
+                        // クリック = 切替。**離した時に確定する**（旧: 押した時）。押した時に切り替えると、
+                        // アクティブでない枠を掴んで動かしただけでアクティブが変わってしまう。gpui は 2px を
+                        // 超えて動くとドラッグに昇格させ、その押下のクリックを捨てる＝微動はクリックのまま。
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.switch_project(index, window, cx)
+                        }))
+                        .on_drag(dragged, |dragged, _offset, _window, cx| {
+                            cx.new(|_| dragged.clone())
+                        })
+                        .drag_over::<DraggedRailProject>(move |style, dragged, _window, _cx| {
+                            if dragged.index == index {
+                                style
+                            } else {
+                                style.bg(color.alpha(0.24)).border_color(color)
+                            }
+                        })
+                        .on_drop(cx.listener(
+                            move |this, dragged: &DraggedRailProject, _window, cx| {
+                                this.move_project_slot(dragged.index, index, cx);
+                            },
+                        ))
                 }),
             )
             // ＋ = 統一オープン（フォルダ/ファイル/リモート + 最近を1枚のファジー面に・open_launcher）
@@ -599,6 +644,31 @@ impl Workspace {
 /// レールのプロジェクト枠の一辺（`render_rail` の `size(px(30.))`）と枠線（`border_2`）。
 const RAIL_SLOT_SIZE: f32 = 30.0;
 const RAIL_SLOT_BORDER: f32 = 2.0;
+
+/// ドラッグ中に落とす位置を示す線（枠の子・絶対配置）。上から下へ動かす時は落とす枠の下、下から上へ
+/// 動かす時は上に出る（`move_project_slot` は落とした枠の位置へ差し込むので、その枠の向こう側に入る）。
+/// 普段は透明で、掴んだ枠がこの枠（`group`）の上に来ている間だけ見える。線の色は掴んだプロジェクトの色
+/// ＝「この色がここへ入る」（識別への集約 §1.3）。枠の間（`gap_2` = 8px）の真ん中に置く。
+fn rail_insertion_bar(group: SharedString, above: bool, color: Hsla) -> impl IntoElement {
+    const HEIGHT: f32 = 2.0;
+    const GAP: f32 = 8.0;
+    // 原点は枠線の内側。枠の外縁から隙間の半分だけ外へ、線の半分だけ戻す。
+    let offset = -(RAIL_SLOT_BORDER + GAP / 2.0 + HEIGHT / 2.0);
+    let bar = div()
+        .absolute()
+        .left(px(-RAIL_SLOT_BORDER))
+        .w(px(RAIL_SLOT_SIZE))
+        .h(px(HEIGHT))
+        .rounded(px(HEIGHT / 2.0))
+        .bg(color)
+        .opacity(0.)
+        .group_drag_over::<DraggedRailProject>(group, |style| style.opacity(1.));
+    if above {
+        bar.top(px(offset))
+    } else {
+        bar.bottom(px(offset))
+    }
+}
 
 /// ⌘O で選んでいる行の行き先の枠に添える、レールの左端の縦棒（プロジェクト色・選択の左バー §1.3）。
 /// 枠の子として絶対配置する。原点は枠線の内側なので、レールの左端までの距離（中央寄せの余白 +

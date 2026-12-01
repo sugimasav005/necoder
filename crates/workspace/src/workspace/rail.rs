@@ -77,6 +77,37 @@ impl Workspace {
         }
     }
 
+    // ── ドラッグ並べ替え: レールの枠を掴んで別の枠の上で離すと、そこへ移る（タブと同じ所作）──
+
+    /// `projects` の `from` を抜いて `to` へ差し込む（`to` は差し込んだ後の添字＝落とした枠の位置）。
+    /// `projects` と `sessions` は同じ添字で並ぶので一緒に動かし、アクティブは**同じ枠を指したまま**
+    /// 添字だけ付け替える（動かしたのがアクティブでもそうでなくても、見ている物は変わらない）。
+    /// 色は枠（slot）が持っているので一緒に動く＝並べ替えで色は変わらない。並びは窓セッションに
+    /// 書く（再起動の復元と同じ保存先）。
+    pub(crate) fn move_project_slot(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let count = self.project_sessions.projects.len();
+        if from == to
+            || from >= count
+            || to >= count
+            || self.project_sessions.sessions.len() != count
+        {
+            return;
+        }
+        // 添字で対象を覚えている浮き物は、同じ枠を指すよう付け替える（メニューは閉じる）。
+        self.overlays.rail_menu = None;
+        self.overlays.color_picker = None;
+        if let Some(renaming) = self.chrome.task_renaming.as_mut() {
+            renaming.index = index_after_move(renaming.index, from, to);
+        }
+        let slot = self.project_sessions.projects.remove(from);
+        self.project_sessions.projects.insert(to, slot);
+        let session = self.project_sessions.sessions.remove(from);
+        self.project_sessions.sessions.insert(to, session);
+        self.project_sessions.active = index_after_move(self.project_sessions.active, from, to);
+        self.save_state(cx);
+        cx.notify();
+    }
+
     pub(crate) fn apply_project_color(
         &mut self,
         project_index: usize,
@@ -636,6 +667,211 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// レールの枠のドラッグ並べ替え（本人要望・2026-12-01）: 掴んだ枠を別の枠の上で離すとそこへ移る。
+    /// アクティブは同じプロジェクトを指したまま（動かしたのがアクティブでも、そうでなくても）。
+    /// 2px 未満の微動はクリック（切替）のまま・右クリックはメニュー。色は並べ替えで変わらず、
+    /// 並びは窓セッションに残って、次に組み立てた窓も同じ順で同じ色になる。
+    #[gpui::test]
+    fn dragging_a_rail_slot_reorders_and_survives_restart(cx: &mut gpui::TestAppContext) {
+        const SLOTS: [&str; 3] = ["rail-project-0", "rail-project-1", "rail-project-2"];
+        let root =
+            std::env::temp_dir().join(format!("necoder_rail_reorder_{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).expect("作業フォルダを作れる");
+        let root = paths::canonicalize(&root).expect("正規化できる");
+        let projects: Vec<PathBuf> = ["alpha", "beta", "gamma"]
+            .iter()
+            .map(|name| root.join(name))
+            .collect();
+        for project in &projects {
+            std::fs::create_dir_all(project).expect("作業フォルダを作れる");
+        }
+        let settings_path = root.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"onboarded":true,"agent_prewarm":false}"#,
+        )
+        .expect("設定を書ける");
+        cx.update(|cx| settings::init(Some(settings_path), None, cx));
+        let storage = storage::Storage::open(&root.join("necoder.db")).expect("DB を開ける");
+        let persistence = WindowPersistence {
+            storage: Some(storage.clone()),
+            window_id: Some("rail-reorder".to_string()),
+        };
+        let (workspace, cx) = cx.add_window_view(|_window, cx| {
+            Workspace::new(projects.clone(), Theme::dark(), Some(persistence), cx)
+        });
+        let silence = |workspace: &mut Workspace| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+        };
+        workspace.update_in(cx, |workspace, window, cx| {
+            silence(workspace);
+            workspace.switch_project(1, window, cx); // beta をアクティブに
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+        };
+        // (並び, アクティブの名前, 名前ごとの色)
+        let state = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, _cx| {
+                let sessions = &workspace.project_sessions;
+                let names: Vec<String> = sessions
+                    .projects
+                    .iter()
+                    .map(|slot| slot.name.to_string())
+                    .collect();
+                let colors: HashMap<String, Hsla> = sessions
+                    .projects
+                    .iter()
+                    .map(|slot| (slot.name.to_string(), slot.color))
+                    .collect();
+                let active = names[sessions.active].clone();
+                (names, active, colors)
+            })
+        };
+        let center = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} がレールに描かれている"))
+                .center()
+        };
+        let none = gpui::Modifiers::none;
+        // 掴んだ枠から、途中の枠を通って、落とす枠の上で離す。
+        let drag = |from: &'static str, to: &'static str, cx: &mut gpui::VisualTestContext| {
+            draw(cx);
+            let start = center(from, cx);
+            let end = center(to, cx);
+            cx.simulate_mouse_down(start, MouseButton::Left, none());
+            draw(cx);
+            let middle = gpui::point(start.x, (start.y + end.y) / 2.);
+            cx.simulate_mouse_move(middle, MouseButton::Left, none());
+            draw(cx);
+            cx.simulate_mouse_move(end, MouseButton::Left, none());
+            draw(cx);
+            cx.simulate_mouse_up(end, MouseButton::Left, none());
+            draw(cx);
+        };
+
+        let (before, active, colors_before) = state(cx);
+        assert_eq!(before, ["alpha", "beta", "gamma"]);
+        assert_eq!(active, "beta");
+
+        // 2px 未満の微動はドラッグにしない＝クリックで切り替わる。並びは変わらない。
+        draw(cx);
+        let gamma = center(SLOTS[2], cx);
+        cx.simulate_mouse_down(gamma, MouseButton::Left, none());
+        draw(cx);
+        let jiggled = gpui::point(gamma.x + px(1.), gamma.y + px(1.));
+        cx.simulate_mouse_move(jiggled, MouseButton::Left, none());
+        draw(cx);
+        cx.simulate_mouse_up(jiggled, MouseButton::Left, none());
+        draw(cx);
+        let (order, active, _) = state(cx);
+        assert_eq!(order, ["alpha", "beta", "gamma"], "微動は並べ替えない");
+        assert_eq!(active, "gamma", "微動はクリック＝切替");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.switch_project(1, window, cx); // beta へ戻す
+        });
+
+        // アクティブでない alpha を gamma の位置へ。アクティブ（beta）は変わらない。
+        drag(SLOTS[0], SLOTS[2], cx);
+        let (order, active, _) = state(cx);
+        assert_eq!(order, ["beta", "gamma", "alpha"], "落とした位置へ移る");
+        assert_eq!(active, "beta", "掴んだだけでは切り替わらない");
+
+        // アクティブの beta（いま 0 番）を gamma の位置へ。アクティブのまま添字だけ付いてくる。
+        drag(SLOTS[0], SLOTS[1], cx);
+        let (order, active, colors_after) = state(cx);
+        assert_eq!(order, ["gamma", "beta", "alpha"]);
+        assert_eq!(active, "beta", "動かしたアクティブはアクティブのまま");
+        for (name, color) in &colors_before {
+            assert_eq!(
+                colors_after.get(name),
+                Some(color),
+                "{name} の色が並べ替えで変わった"
+            );
+        }
+
+        // 右クリックはメニュー（切り替えない・並べ替えない）。
+        let alpha = center(SLOTS[2], cx);
+        cx.simulate_mouse_down(alpha, MouseButton::Right, none());
+        cx.simulate_mouse_up(alpha, MouseButton::Right, none());
+        draw(cx);
+        let menu = workspace.read_with(cx, |workspace, _cx| {
+            workspace
+                .overlays
+                .rail_menu
+                .as_ref()
+                .map(|menu| menu.project_index)
+        });
+        assert_eq!(menu, Some(2), "右クリックした枠のメニュー");
+        let (order, active, _) = state(cx);
+        assert_eq!(order, ["gamma", "beta", "alpha"]);
+        assert_eq!(active, "beta");
+
+        // 並びは窓セッションに書かれている（再起動の復元と同じ保存先）。
+        cx.run_until_parked();
+        let rows = storage
+            .claim_window_sessions()
+            .expect("窓セッションを読める");
+        assert_eq!(rows.len(), 1, "窓セッションは 1 行");
+        let (saved, saved_active) =
+            crate::persistence::decode_window_session(&rows[0].1).expect("復元できる");
+        let saved_roots: Vec<PathBuf> = saved.iter().map(|project| project.root.clone()).collect();
+        assert_eq!(
+            saved_roots,
+            vec![
+                projects[2].clone(),
+                projects[1].clone(),
+                projects[0].clone()
+            ],
+            "保存された並びが新しい順"
+        );
+        assert_eq!(saved_active, 1, "保存されたアクティブも beta");
+        workspace.update_in(cx, |workspace, _window, _cx| silence(workspace));
+
+        // 再起動 = 保存された並びで窓を組み立て直す。同じ順・同じ色で開く。
+        let restored_persistence = WindowPersistence {
+            storage: Some(storage.clone()),
+            window_id: None,
+        };
+        let (restored, cx) = cx.add_window_view(|_window, cx| {
+            Workspace::new(saved_roots, Theme::dark(), Some(restored_persistence), cx)
+        });
+        let (names, colors) = restored.update_in(cx, |workspace, _window, _cx| {
+            silence(workspace);
+            let names: Vec<String> = workspace
+                .project_sessions
+                .projects
+                .iter()
+                .map(|slot| slot.name.to_string())
+                .collect();
+            let colors: HashMap<String, Hsla> = workspace
+                .project_sessions
+                .projects
+                .iter()
+                .map(|slot| (slot.name.to_string(), slot.color))
+                .collect();
+            (names, colors)
+        });
+        assert_eq!(names, ["gamma", "beta", "alpha"], "再起動しても順が残る");
+        for (name, color) in &colors_before {
+            assert_eq!(
+                colors.get(name),
+                Some(color),
+                "{name} の色が再起動で変わった"
+            );
+        }
+        drop(storage);
+        std::fs::remove_dir_all(&root).ok();
+    }
 
     /// レールのメニューの「パスをコピー」「ブランチ名をコピー」（O21）: 写して、閉じて、何を写したかを出す。
     #[gpui::test]
