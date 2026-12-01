@@ -103,6 +103,27 @@ impl History {
     }
 }
 
+/// 変更前の byte offset を、`ranges`（変更前座標・start 昇順・非重複）を全て `inserted_len`
+/// バイトのテキストに置換した後の座標へ写す。置換範囲の内側はその範囲の先頭に寄せ、
+/// 挿入位置ちょうど（零幅レンジの start と一致）は挿入の後ろへずらす。
+fn map_offset_through_edits(offset: usize, ranges: &[Range<usize>], inserted_len: usize) -> usize {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for range in ranges {
+        if offset < range.start {
+            break;
+        }
+        if offset >= range.end {
+            added += inserted_len;
+            removed += range.end - range.start;
+        } else {
+            // 消した範囲の内側 → 範囲の先頭へ。
+            return range.start + added - removed;
+        }
+    }
+    offset - removed + added
+}
+
 /// 編集対象のテキストバッファ。rope 本体 + 選択 + undo 履歴を持つ。
 pub struct Buffer {
     rope: Rope,
@@ -652,7 +673,8 @@ impl Buffer {
         self.insert(&format!("\n{indent}{extra}"))
     }
 
-    /// Tab/⌘] インデント（主選択の行域の各非空行頭に `tab_size` 個の空白を挿す）。
+    /// Tab/⌘] インデント（主選択の行域の各行頭に `tab_size` 個の空白を挿す）。
+    /// 選択は編集前のものを行ごとのずれを積み上げて戻す（edit() の「編集箇所ごとにキャレット」にしない）。
     pub fn indent_lines(&mut self, tab_size: usize) -> TransactionId {
         let snapshot = self.snapshot();
         let (first, last) = self.primary_rows();
@@ -663,19 +685,12 @@ impl Buffer {
         }
         let selections = self.selections.clone();
         let id = self.edit(&ranges, &" ".repeat(tab_size));
-        // キャレットを（行数 × tab_size ぶん）追従させる代わりに、単純に各選択を右へずらす。
-        // set_selections 経由 = 長さ・char 境界へクランプ（対象行の外のカーソルは近似追従）。
-        let shift = tab_size;
-        self.set_selections(
-            selections
-                .into_iter()
-                .map(|s| Selection::new(s.anchor + shift, s.head + shift))
-                .collect(),
-        );
+        self.restore_selections_after_line_edit(id, selections, &ranges, tab_size);
         id
     }
 
     /// ⇧Tab/⌘[ アンインデント（各行頭の空白を最大 `tab_size` 個（またはタブ 1 個）外す）。
+    /// 選択は編集前のものを「その位置より前で消した幅」だけ戻す（1 つの選択が行数ぶんのキャレットに化けない）。
     pub fn outdent_lines(&mut self, tab_size: usize) -> TransactionId {
         let snapshot = self.snapshot();
         let (first, last) = self.primary_rows();
@@ -698,7 +713,40 @@ impl Buffer {
         if ranges.is_empty() {
             return self.history.allocate_id();
         }
-        self.edit(&ranges, "")
+        let selections = self.selections.clone();
+        let id = self.edit(&ranges, "");
+        self.restore_selections_after_line_edit(id, selections, &ranges, 0);
+        id
+    }
+
+    /// 行頭の一括編集（indent/outdent）の後、編集前の選択を編集に追従させて戻し、
+    /// 直前の Transaction の `after` もそれにそろえる（redo で複数キャレットに戻らないように）。
+    /// `ranges` は変更前座標・start 昇順・非重複で、全て `inserted_len` バイトのテキストに置換されたもの。
+    fn restore_selections_after_line_edit(
+        &mut self,
+        id: TransactionId,
+        selections: Vec<Selection>,
+        ranges: &[Range<usize>],
+        inserted_len: usize,
+    ) {
+        let is_ours = self
+            .history
+            .undo
+            .last()
+            .is_some_and(|transaction| transaction.id == id);
+        if !is_ours {
+            return; // read_only 等で編集されなかった
+        }
+        let shift = |offset: usize| map_offset_through_edits(offset, ranges, inserted_len);
+        self.set_selections(
+            selections
+                .into_iter()
+                .map(|selection| Selection::new(shift(selection.anchor), shift(selection.head)))
+                .collect(),
+        );
+        if let Some(transaction) = self.history.undo.last_mut() {
+            transaction.after = self.selections.clone();
+        }
     }
 
     // ── multi-cursor（M10-10: ⌘D・⌥⌘↑↓・Esc 単一化） ──
@@ -1837,6 +1885,62 @@ mod tests {
         assert_eq!(buffer.text(), "a\nb\nc");
         buffer.undo();
         assert_eq!(buffer.text(), "a\n    b\nc");
+    }
+
+    #[test]
+    fn outdent_keeps_single_selection_over_same_lines() {
+        // 2 行目は空白が tab_size より少ない・3 行目はタブ字下げ
+        let mut buffer = Buffer::from_str("    a\n  b\n\tc\nd");
+        let end = buffer.len_bytes() - 2; // "\tc" の末尾
+        buffer.set_selections(vec![Selection::new(2, end)]); // 1 行目の空白の途中から
+        buffer.outdent_lines(4);
+        assert_eq!(buffer.text(), "a\nb\nc\nd");
+        // 消した範囲の内側の anchor は行頭へ寄り、head は消した幅の合計 (4+2+1) だけ戻る
+        assert_eq!(buffer.selections(), &[Selection::new(0, end - 7)]);
+        assert_eq!(buffer.text_range(buffer.selections()[0].range()), "a\nb\nc");
+    }
+
+    #[test]
+    fn outdent_reversed_selection_keeps_direction() {
+        let mut buffer = Buffer::from_str("    ab\n    cd");
+        buffer.set_selections(vec![Selection::new(12, 5)]); // "cd" の d 手前 → "ab" の b 手前
+        buffer.outdent_lines(4);
+        assert_eq!(buffer.text(), "ab\ncd");
+        assert_eq!(buffer.selections(), &[Selection::new(4, 1)]);
+    }
+
+    #[test]
+    fn indent_keeps_end_of_multi_line_selection() {
+        let mut buffer = Buffer::from_str("a\nbb\nccc\nd");
+        // "a" の先頭から "ccc" の末尾まで
+        buffer.set_selections(vec![Selection::new(0, 8)]);
+        buffer.indent_lines(4);
+        assert_eq!(buffer.text(), "    a\n    bb\n    ccc\nd");
+        let selection = buffer.selections()[0];
+        assert_eq!(buffer.selections().len(), 1);
+        assert_eq!(buffer.text_range(selection.range()), "a\n    bb\n    ccc");
+    }
+
+    #[test]
+    fn indent_outdent_undo_redo_keep_single_selection() {
+        let mut buffer = Buffer::from_str("    a\n    b\n    c");
+        let before = Selection::new(4, buffer.len_bytes());
+        buffer.set_selections(vec![before]);
+        buffer.outdent_lines(4);
+        let after = buffer.selections().to_vec();
+        assert_eq!(after, vec![Selection::new(0, 5)]);
+        buffer.undo();
+        assert_eq!(buffer.selections(), &[before]);
+        buffer.redo();
+        assert_eq!(buffer.text(), "a\nb\nc");
+        assert_eq!(buffer.selections(), after.as_slice());
+
+        buffer.indent_lines(4);
+        let indented = buffer.selections().to_vec();
+        assert_eq!(indented.len(), 1);
+        buffer.undo();
+        buffer.redo();
+        assert_eq!(buffer.selections(), indented.as_slice());
     }
 
     #[test]
