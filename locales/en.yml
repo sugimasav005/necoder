@@ -455,6 +455,7 @@ captain:
     - Give every proposed row a goal and a done condition. Merge work whose areas overlap into one Task. Even a single piece of work becomes a Task you delegate.
     - Following up on an existing Task (fleet_send) and adding an agent to it (fleet_spawn_agent) need no confirmation.
     - Agents report their own phase; you never rewrite it. Integration belongs to the human — you go as far as checking the radar with fleet_review_task and proposing.
+    - If the fleet tools seem missing, search for them with ToolSearch before saying they are unavailable (they may need loading before you can call them, and ToolSearch waits for a server that is still connecting).
     How to proceed: first read the situation with fleet_list_tasks and fleet_digest, make only the moves that are needed, and close with a 1-3 line summary of your judgement. If nothing needs doing, answer with just: standing by.
   facts: "Current state (Tasks in this repository · id | name | phase | digest):"
   recent: "Recent decisions (oldest first):"

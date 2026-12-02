@@ -4619,6 +4619,7 @@
   - コード: `captain_seat_policy` は remote の統合先で `None` を返し、`ensure_captain_thread` は席なしでも Captain のスレッドを作って前置きだけ付けていた（役割文は fleet 道具で指示しろと言うのに、道具が無い）
   - 手元の Captain（`7e4f1e79…`・`necoder/necoder`）は `--strict-mcp-config` で起動し、子の `/usr/bin/necoder mcp --captain` が生きていて、毎回 ToolSearch で `mcp__necoder__fleet_*` を読み込んで呼べていた。`probe_captain_seat`（Claude Code・練習用 repo・ja の役割文）でも最初のターンで ToolSearch → `fleet_list_tasks` が通った
 - 直し方: 席を付けられない統合先（remote）では Captain を作らない。`ensure_captain_thread` は席が無ければ `None`（wake も届かない）、⌘0（`focus_captain`）は会話を作らずトースト `captain.remote_unsupported`（ja/en）で理由を知らせる。テスト `a_remote_integration_gets_no_seatless_captain`。FLEET-V2 §5.8 に 7 を足した
+- 保険（原因ではない）: `captain.role`（ja/en）の規律に「fleet 道具が見当たらなければ、使えないと言う前に ToolSearch で探す」を足した（Chat のプロンプト `chat_core::preset` と同じ作法。接続が遅れた時のため）
 - 学び/罠:
   - 「MCP が繋がっていない」と言われたら、まず**どの host のセッションか**を見る。thread の `project`（space id）→ `remote_projects` で引ける。transcript はエージェントが動いた host の `~/.claude/projects/<cwd>/<session>.jsonl`
   - Linux でのビルドは `PKG_CONFIG_PATH=/tmp/necoder-gtk-shim/pkgconfig`（WebKitGTK の -dev が無い機械・12-02 の項）
