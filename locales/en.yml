@@ -443,6 +443,7 @@ captain:
   appoint_title: "Appoint a Captain"
   appoint_body: "Give it a goal and it splits the work into Tasks, starts them, and reports back. It writes no code itself."
   appoint_no_agent: "No agent is available. Sign in under Settings → Agents."
+  remote_unsupported: "Captain is not available for remote projects yet (the MCP server with the fleet tools cannot run on the remote host). Use it in a local project"
   log_empty: "No decisions yet"
   role: |
     You are the Captain of the necoder fleet.

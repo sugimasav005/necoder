@@ -235,7 +235,7 @@ impl Workspace {
     }
 
     /// Captain の席の決まり（§5.8）。remote の統合先は `None`（MCP の子プロセスはエージェントと同じ
-    /// host で動くので、手元の necoder を渡せない）＝席なしの従来どおり。
+    /// host で動くので、手元の necoder を渡せない）。席の無い Captain は作らない（[`Self::ensure_captain_thread`]）。
     fn captain_seat_policy(&self, integration: usize) -> Option<agent_panel::SeatPolicy> {
         let slot = self.project_sessions.projects.get(integration)?;
         if slot.worktree.host().is_remote() {
@@ -263,13 +263,17 @@ impl Workspace {
 
     /// Captain の席のスレッドを用意する（席 → 名前の順で探し、無ければ作る）。席の決まりと前置きを付ける。
     /// Captain のエージェントを替えていたら、前の Captain は名前を変えて普通のスレッドに退かせ、新しい席を作る
-    /// （前の会話は残る・§5.7 の交代）。未任命・統合先の panel が無いなら `None`。
+    /// （前の会話は残る・§5.7 の交代）。未任命・統合先の panel が無い・席を付けられない（remote の統合先）なら `None`。
+    ///
+    /// 席の無い Captain は作らない: fleet 道具（necoder の MCP）が無いので「fleet 道具が見つからない」と答えるしかなく、
+    /// 権限モードの固定も効かない（2026-12-03・remote の統合先で任命した Captain がそう答えた）。
     pub(crate) fn ensure_captain_thread(
         &mut self,
         integration: usize,
         cx: &mut Context<Self>,
     ) -> Option<(Entity<AgentPanel>, usize)> {
         let agent = settings::get(cx).captain_agent.clone()?;
+        let seat = self.captain_seat_policy(integration)?;
         let repository = self
             .project_sessions
             .projects
@@ -283,7 +287,6 @@ impl Workspace {
             .fleet_agents
             .first()?
             .clone();
-        let seat = self.captain_seat_policy(integration);
         let context = self.captain_context(&repository, cx);
         let names = captain_thread_names();
         let index = panel.update(cx, |panel, cx| {
@@ -304,9 +307,7 @@ impl Workspace {
             let index = panel.seat_thread(CAPTAIN_SEAT).unwrap_or_else(|| {
                 panel.ensure_named_thread_quietly(&captain_thread_name(), &names, &agent, cx)
             });
-            if let Some(seat) = seat {
-                panel.assign_seat(index, seat, cx);
-            }
+            panel.assign_seat(index, seat, cx);
             panel.set_prompt_context(index, context);
             index
         });

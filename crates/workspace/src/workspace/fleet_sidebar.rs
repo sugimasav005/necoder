@@ -562,6 +562,21 @@ impl Workspace {
         }
         self.chrome.captain_appointing = false;
         // 席（道具 = Captain 用の MCP・権限の問いは necoder が答える）と前置きを付けて前面へ（§5.8）。
+        // remote の統合先には席を付けられない（necoder の MCP を remote で動かせない）ので、席なしで話させずに知らせる。
+        if self.project_sessions.projects[index]
+            .worktree
+            .host()
+            .is_remote()
+        {
+            let accent = self.accent();
+            self.push_toast(
+                SharedString::from(i18n::t!("captain.remote_unsupported")),
+                accent,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         let Some((panel, thread)) = self.ensure_captain_thread(index, cx) else {
             return;
         };
@@ -2251,6 +2266,68 @@ mod tests {
                 workspace.fleet_tokens_total(cx),
                 11_000,
                 "statusbar の Σ = Task 行 + Captain（1 回だけ・統合先の普通の会話は数えない）"
+            );
+        });
+        if let Err(error) = std::fs::remove_dir_all(&base) {
+            eprintln!("一時ディレクトリを消せない: {error}");
+        }
+    }
+
+    /// remote の統合先では Captain を席なしで作らない（2026-12-03）。席（necoder の MCP）は手元の necoder を
+    /// 子プロセスで渡すので remote には付けられず、席なしの Captain は fleet 道具が無いまま「見つからない」と答えていた。
+    /// ⌘0 は会話を作らずに理由をトーストで知らせ、wake の側（`ensure_captain_thread`）も `None` を返す。
+    #[gpui::test]
+    fn a_remote_integration_gets_no_seatless_captain(cx: &mut gpui::TestAppContext) {
+        use crate::workspace::tests::RenderAuditHost;
+        let base = std::env::temp_dir().join(format!(
+            "necoder_fleet_remote_captain_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("main");
+        std::fs::create_dir_all(&root).unwrap();
+        let settings_path = base.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"onboarded":true,"agent_prewarm":false,"captain_agent":"Claude Code"}"#,
+        )
+        .unwrap();
+        cx.update(|cx| settings::init(Some(settings_path), None, cx));
+        let remote: Arc<dyn Host> = Arc::new(RenderAuditHost::new(true));
+        let sources = vec![ProjectSource::new(remote, root.clone())];
+        let (workspace, cx) =
+            cx.add_window_view(|_, cx| Workspace::new_sources(sources, Theme::dark(), None, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            workspace.project_sessions.projects[0]
+                .task_space
+                .repository_id = "repo-remote".to_string();
+            workspace.switch_project(0, window, cx);
+            assert!(
+                workspace.ensure_captain_thread(0, cx).is_none(),
+                "席を付けられない統合先に Captain を作らない"
+            );
+            workspace.focus_captain(&FocusCaptain, window, cx);
+            let panel = workspace.project_sessions.sessions[0].agent_panel.read(cx);
+            assert!(
+                crate::workspace::captain::captain_thread_names()
+                    .iter()
+                    .all(|name| panel.thread_index_named(name).is_none()),
+                "⌘0 でも席なしの Captain の会話を作らない"
+            );
+            assert!(
+                workspace
+                    .notifications
+                    .toasts
+                    .iter()
+                    .any(|toast| toast.text.as_ref() == i18n::t!("captain.remote_unsupported")),
+                "使えない理由を知らせる"
             );
         });
         if let Err(error) = std::fs::remove_dir_all(&base) {

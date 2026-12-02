@@ -4610,3 +4610,16 @@
   - XWayland で動くので、GPUI が起動する外部コマンド（URL を開く等）には WAYLAND_DISPLAY が付かない（GPUI の `GraphicalEnvironment::apply_to`）
   - task/linux-html（未対応パネルの「ブラウザで開く」）と合わせた時: Linux も WebView を持つようになったので、向こうのテスト `open_in_browser_button_hands_the_file_to_the_browser` は「作れなかった時」として確かめる（`linux::make_unavailable_on_this_thread`・テストのスレッドだけに効く）
 - 次: 実機の打鍵でフォーカスの返却（⌘P・エディタへのクリック後に日本語入力が GPUI へ戻るか）を確かめる。artifact の Network プロセスの溜まり。PDF.js が読めない原因
+
+## 2026-12-03 — Captain が「fleet 道具が見つからない」と答えた原因（remote の統合先）と直し方
+- 起きたこと: Captain（Claude Code）に話しかけたら「necoder の MCP サーバが接続されていないようで、fleet 道具が見つかりませんでした」と返った
+- 確かめた事実:
+  - necoder.db の turns: 失敗したのはスレッド `1796252119990-15`（Captain・Claude Code・ACP セッション `fdca2ac8…`）。そのターンは **ToolSearch を呼んだうえで**見つからなかった（step = ToolSearch → 上の答え）。「役割文に ToolSearch の案内が無い」仮説は外れ
+  - そのセッションの transcript は手元に無く、**remote（`gpu_ubuntu` の `ditaot-template-test`）**の `~/.claude/projects` にあった。`ToolSearch {"query":"fleet"}` が空振り、deferred の一覧に `mcp__necoder__*` は 1 つも無く、claude.ai のコネクタ（Claude Docs）が載っていた＝strict でもない＝**席が付いていない**。remote 側に `necoder mcp` のプロセスも無い
+  - コード: `captain_seat_policy` は remote の統合先で `None` を返し、`ensure_captain_thread` は席なしでも Captain のスレッドを作って前置きだけ付けていた（役割文は fleet 道具で指示しろと言うのに、道具が無い）
+  - 手元の Captain（`7e4f1e79…`・`necoder/necoder`）は `--strict-mcp-config` で起動し、子の `/usr/bin/necoder mcp --captain` が生きていて、毎回 ToolSearch で `mcp__necoder__fleet_*` を読み込んで呼べていた。`probe_captain_seat`（Claude Code・練習用 repo・ja の役割文）でも最初のターンで ToolSearch → `fleet_list_tasks` が通った
+- 直し方: 席を付けられない統合先（remote）では Captain を作らない。`ensure_captain_thread` は席が無ければ `None`（wake も届かない）、⌘0（`focus_captain`）は会話を作らずトースト `captain.remote_unsupported`（ja/en）で理由を知らせる。テスト `a_remote_integration_gets_no_seatless_captain`。FLEET-V2 §5.8 に 7 を足した
+- 学び/罠:
+  - 「MCP が繋がっていない」と言われたら、まず**どの host のセッションか**を見る。thread の `project`（space id）→ `remote_projects` で引ける。transcript はエージェントが動いた host の `~/.claude/projects/<cwd>/<session>.jsonl`
+  - Linux でのビルドは `PKG_CONFIG_PATH=/tmp/necoder-gtk-shim/pkgconfig`（WebKitGTK の -dev が無い機械・12-02 の項）
+- 次: remote の統合先で Captain を使えるようにするなら、remote のエージェントに渡す MCP を通り道で手元の `necoder mcp --captain` へ戻す（REMOTE-CHANNEL に MCP の中継を足す）。既に remote に作られた「Captain」という名前のスレッドは普通のスレッドとして残る
