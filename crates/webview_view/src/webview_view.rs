@@ -147,6 +147,27 @@ struct WebState {
     ipc: bool,
 }
 
+/// WebView を持たない環境の未対応表示に添えるもの（[`WebViewView::browser_fallback`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowserFallback {
+    /// 「ブラウザで開く」ボタンを出す（手元のファイル）。
+    Offer,
+    /// SSH 先のファイルなので開けない、と書く。
+    Remote,
+    /// 閉じ込めて見せる HTML（artifact）なので渡さない、と書く。
+    Sandboxed,
+}
+
+/// 「ブラウザで開く」を押した結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BrowserStatus {
+    /// ブラウザを起こすコマンドの終わりを待っている。
+    Opening,
+    Opened,
+    /// 開けなかった理由（表示する文）。
+    Failed(String),
+}
+
 /// このビルドがネイティブ WebView を提供できるか。
 pub const fn is_supported() -> bool {
     cfg!(any(target_os = "macos", target_os = "windows"))
@@ -188,6 +209,10 @@ pub struct WebViewView {
     sandbox_root: Option<PathBuf>,
     /// Web タブ（[`Self::localhost`]）の状態。`None` はファイルを見るプレビュー。
     web: Option<WebState>,
+    /// SSH 先のファイル（[`Self::remote_file`]）。手元に無いので WebView にもブラウザにも渡せない。
+    remote: bool,
+    /// WebView を持たない環境で「ブラウザで開く」を押した結果（[`BrowserFallback::Offer`] の下に出す）。
+    browser_status: Option<BrowserStatus>,
     /// wry / AppKit のコールバックから知らせを受ける口（WebView を作る時・Web タブは生成時に用意）。
     native_events: Option<NativeEvents>,
     /// Web Inspector の開閉（`</>` の点灯・macOS のみ）。
@@ -229,6 +254,77 @@ impl WebViewView {
         Self::with_source(path, url, error, theme)
     }
 
+    /// SSH 先の HTML ファイル。WebView を持たない環境（Linux）で、プレビューを開いた時に
+    /// 「ブラウザで開けない理由」を出すためだけに作る（黙って何も起きない、にしない）。
+    /// WebView を持つ環境でも中身は読まない（エラー表示になる）。
+    pub fn remote_file(path: impl Into<PathBuf>, theme: Theme) -> Self {
+        let error = is_supported().then(|| i18n::t!("webview.browser_remote").to_string());
+        let mut view = Self::with_source(path.into(), None, error, theme);
+        view.remote = true;
+        view
+    }
+
+    /// WebView を持たない環境で、未対応の表示に「ブラウザで開く」を添えるか（添えないならその理由）。
+    /// WebView を持つ環境（macOS / Windows）と Web タブ（ツールバーに自前の口がある）は `None`。
+    fn browser_fallback(&self) -> Option<BrowserFallback> {
+        if is_supported() || self.web.is_some() {
+            return None;
+        }
+        if self.remote {
+            return Some(BrowserFallback::Remote);
+        }
+        // エージェントが書いた HTML は閉じ込めて見せる約束（外部通信なし）。ブラウザへ渡すと約束が外れる。
+        if self.sandbox_root.is_some() {
+            return Some(BrowserFallback::Sandboxed);
+        }
+        if self.error.is_some() {
+            return None;
+        }
+        Some(BrowserFallback::Offer)
+    }
+
+    /// 「ブラウザで開く」: 既定のブラウザに `file://` を渡し、終わり方を待って結果を表示に残す。
+    fn open_in_browser(&mut self, cx: &mut Context<Self>) {
+        if self.browser_fallback() != Some(BrowserFallback::Offer) {
+            return;
+        }
+        match localhost::open_file_in_browser(&self.path) {
+            Ok(None) => self.browser_status = Some(BrowserStatus::Opened),
+            Ok(Some(mut child)) => {
+                self.browser_status = Some(BrowserStatus::Opening);
+                cx.spawn(async move |this, cx| {
+                    let finished = cx.background_spawn(async move { child.wait() }).await;
+                    let status = match finished {
+                        Ok(exit) if exit.success() => BrowserStatus::Opened,
+                        Ok(exit) => BrowserStatus::Failed(
+                            i18n::t!("webview.browser_failed", "error" => exit.to_string())
+                                .to_string(),
+                        ),
+                        Err(error) => BrowserStatus::Failed(
+                            i18n::t!("webview.browser_failed", "error" => error.to_string())
+                                .to_string(),
+                        ),
+                    };
+                    if let BrowserStatus::Failed(reason) = &status {
+                        eprintln!("webview_view: {reason}");
+                    }
+                    // 待つ間に view が閉じられていれば、知らせる先が無いだけ。
+                    this.update(cx, |view, cx| {
+                        view.browser_status = Some(status);
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            Err(reason) => {
+                eprintln!("webview_view: {reason}");
+                self.browser_status = Some(BrowserStatus::Failed(reason));
+            }
+        }
+        cx.notify();
+    }
+
     fn with_source(
         path: PathBuf,
         url: Option<String>,
@@ -246,6 +342,8 @@ impl WebViewView {
             evict_after: default_evict_after(),
             sandbox_root: None,
             web: None,
+            remote: false,
+            browser_status: None,
             native_events: None,
             devtools: Devtools::default(),
             _evict_task: None,
@@ -1213,6 +1311,61 @@ impl WebViewView {
     }
 }
 
+impl WebViewView {
+    fn render_browser_fallback(
+        &self,
+        fallback: BrowserFallback,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let note = |text: String| div().max_w(px(640.)).text_size(px(11.)).child(text);
+        match fallback {
+            BrowserFallback::Remote => {
+                note(i18n::t!("webview.browser_remote").to_string()).into_any_element()
+            }
+            BrowserFallback::Sandboxed => {
+                note(i18n::t!("webview.browser_sandboxed").to_string()).into_any_element()
+            }
+            BrowserFallback::Offer => {
+                let status = self.browser_status.as_ref().map(|status| match status {
+                    BrowserStatus::Opening => i18n::t!("webview.browser_opening").to_string(),
+                    BrowserStatus::Opened => i18n::t!("webview.browser_opened").to_string(),
+                    BrowserStatus::Failed(reason) => reason.clone(),
+                });
+                let failed = matches!(self.browser_status, Some(BrowserStatus::Failed(_)));
+                let theme = &self.theme;
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("webview-open-in-browser")
+                            .debug_selector(|| "webview-open-in-browser".to_string())
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.bg2)
+                            .text_color(theme.fg0)
+                            .text_size(px(12.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.bg3))
+                            .child(i18n::t!("webview.open_in_browser").to_string())
+                            .on_click(cx.listener(|view, _, _, cx| view.open_in_browser(cx))),
+                    )
+                    .when_some(status, |element, status| {
+                        element.child(
+                            note(status).when(failed, |element| element.text_color(theme.err)),
+                        )
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+}
+
 impl Render for WebViewView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fallback = self
@@ -1236,6 +1389,9 @@ impl Render for WebViewView {
                 .text_color(self.theme.fg2)
                 .child(headline)
                 .child(div().max_w(px(640.)).text_size(px(11.)).child(error))
+                .when_some(self.browser_fallback(), |element, fallback| {
+                    element.child(self.render_browser_fallback(fallback, cx))
+                })
                 .child(
                     div()
                         .text_size(px(10.))
@@ -1492,6 +1648,72 @@ mod tests {
         view.set_key_focus(false);
         assert!(!view.focus_when_ready, "返したら予約も消える");
         assert!(!view.wants_key_focus());
+    }
+
+    /// WebView を持たない環境では、手元のファイルにだけ「ブラウザで開く」を出し、SSH 先と artifact には
+    /// 理由を書く。WebView を持つ環境（macOS / Windows）では何も添えない（挙動を変えない）。
+    #[test]
+    fn browser_fallback_only_where_there_is_no_webview() {
+        let local = WebViewView::local_file(std::env::temp_dir().join("a.html"), Theme::dark());
+        let remote = WebViewView::remote_file("/srv/site/index.html", Theme::dark());
+        let root = std::env::temp_dir();
+        let artifact = WebViewView::sandboxed(root.clone(), root.join("a.html"), Theme::dark());
+        if is_supported() {
+            assert_eq!(local.browser_fallback(), None);
+            assert_eq!(remote.browser_fallback(), None);
+            assert_eq!(artifact.browser_fallback(), None);
+            assert!(remote.error.is_some(), "SSH 先は WebView でも読まない");
+        } else {
+            assert_eq!(local.browser_fallback(), Some(BrowserFallback::Offer));
+            assert_eq!(remote.browser_fallback(), Some(BrowserFallback::Remote));
+            assert_eq!(
+                artifact.browser_fallback(),
+                Some(BrowserFallback::Sandboxed)
+            );
+        }
+    }
+
+    /// 消えたファイルは起動を試みずに理由を返す（黙って失敗しない）。
+    #[test]
+    fn missing_file_is_not_handed_to_the_browser() {
+        let missing = std::env::temp_dir().join(format!(
+            "necoder_webview_missing_{}.html",
+            std::process::id()
+        ));
+        let error = localhost::open_file_in_browser(&missing).expect_err("無いファイルは開かない");
+        assert!(error.contains("necoder_webview_missing"), "{error}");
+    }
+
+    /// WebView を持たない環境: 未対応パネルの「ブラウザで開く」を押すと、そのファイルの `file://` が
+    /// ブラウザへ渡る（ここでは開発用のログに落とす＝本人のブラウザを起こさない）。
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[gpui::test]
+    fn open_in_browser_button_hands_the_file_to_the_browser(cx: &mut gpui::TestAppContext) {
+        let directory =
+            std::env::temp_dir().join(format!("necoder_webview_browser_{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("作業用のフォルダを作れる");
+        let page = directory.join("page.html");
+        std::fs::write(&page, "<p>hi</p>").expect("HTML を書ける");
+        let log = directory.join("browser.log");
+        std::env::set_var("NECODER_WEBVIEW_BROWSER_LOG", &log);
+        let page_for_view = page.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            WebViewView::local_file(page_for_view, Theme::dark())
+        });
+        cx.run_until_parked();
+        let button = cx
+            .debug_bounds("webview-open-in-browser")
+            .expect("未対応パネルに「ブラウザで開く」が描かれている");
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        std::env::remove_var("NECODER_WEBVIEW_BROWSER_LOG");
+        let logged = std::fs::read_to_string(&log).expect("ブラウザへ渡した URL が残る");
+        let expected = url::Url::from_file_path(&page).expect("file URL").to_string();
+        assert_eq!(logged.trim(), expected);
+        view.update(cx, |view, _| {
+            assert_eq!(view.browser_status, Some(BrowserStatus::Opened));
+        });
+        std::fs::remove_dir_all(&directory).ok();
     }
 
     fn preview(cx: &mut gpui::TestAppContext) -> gpui::Entity<WebViewView> {

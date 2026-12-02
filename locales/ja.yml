@@ -1445,7 +1445,14 @@ breadcrumb:
 webview:
   outside_sandbox: このファイルは表示できる範囲の外にあります
   failed: HTML プレビューを開けませんでした
-  unsupported: HTML プレビューは現在 macOS / Windows に対応しています
+  unsupported: Linux ではアプリ内のプレビューに対応していません。既定のブラウザで開けます
+  open_in_browser: ブラウザで開く
+  browser_opening: ブラウザを起動しています…
+  browser_opened: 既定のブラウザに渡しました
+  browser_failed: "ブラウザで開けませんでした: %{error}"
+  browser_missing: "手元にファイルが見つからないため、ブラウザで開けません: %{path}"
+  browser_remote: SSH 先のファイルは手元に無いため、ブラウザで開けません。手元に保存するか、Web タブで開発サーバを開いてください
+  browser_sandboxed: エージェントが書いた HTML は閉じ込めて表示するため、ブラウザへは渡しません
   hidden_by_overlay: "前面の UI を閉じると再表示されます"
   outside_localhost: localhost の URL だけ開けます
   web_failed: プレビューを開けませんでした

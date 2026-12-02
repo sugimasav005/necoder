@@ -16,6 +16,7 @@
 //! ここは OS も wry も知らない純粋なロジックだけを置く（どの OS の CI でも検証できるように）。
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 use url::{Host, Url};
 
 /// 最上位の文書として Web タブに読み込んでよい URL か（ループバックの http(s)・ポートは任意）。
@@ -169,6 +170,49 @@ pub fn display_label(url: &str) -> String {
 /// 開発用: debug ビルドで `NECODER_WEBVIEW_BROWSER_LOG=<file>` を置くと、ブラウザを起こさずに
 /// そのファイルへ URL を追記する（隔離した検証で本人のブラウザにタブを増やさないため）。
 pub fn open_in_browser(url: &str) {
+    if logged_instead_of_browser(url) {
+        return;
+    }
+    crate::sandbox::open_in_browser(url);
+}
+
+/// 手元の HTML ファイルを既定のブラウザで開く（`file://` を渡す）。WebView を持たない環境（Linux）の
+/// プレビューの代わり。渡せるのは**手元に在るファイル**だけ（SSH 先のパスや消えたファイルは理由を返す）。
+///
+/// 起動できたら子プロセスを返す（`None` = 開発用のログへ書いただけ）。終わり方（`xdg-open` が開く先を
+/// 見つけられなかった等）は呼ぶ側が待って確かめる。起動したコマンドは標準エラーにも 1 行残す。
+pub fn open_file_in_browser(path: &Path) -> Result<Option<std::process::Child>, String> {
+    if !path.is_file() {
+        return Err(
+            i18n::t!("webview.browser_missing", "path" => path.display().to_string()).to_string(),
+        );
+    }
+    let url = Url::from_file_path(path)
+        .map_err(|_| {
+            i18n::t!("webview.browser_missing", "path" => path.display().to_string()).to_string()
+        })?
+        .to_string();
+    if logged_instead_of_browser(&url) {
+        return Ok(None);
+    }
+    let mut command = crate::sandbox::browser_command(&url);
+    eprintln!(
+        "webview_view: ブラウザで開く: {} {}",
+        command.get_program().to_string_lossy(),
+        command
+            .get_args()
+            .map(|argument| argument.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    command.spawn().map(Some).map_err(|error| {
+        i18n::t!("webview.browser_failed", "error" => error.to_string()).to_string()
+    })
+}
+
+/// 開発用: debug ビルドで `NECODER_WEBVIEW_BROWSER_LOG=<file>` があれば、ブラウザを起こさずに URL を追記して
+/// `true` を返す。
+fn logged_instead_of_browser(url: &str) -> bool {
     #[cfg(debug_assertions)]
     if let Some(log) = std::env::var_os("NECODER_WEBVIEW_BROWSER_LOG") {
         use std::io::Write as _;
@@ -184,9 +228,11 @@ pub fn open_in_browser(url: &str) {
             }
             Err(error) => eprintln!("WEBVIEW_BROWSER_LOG: 開けない: {error}"),
         }
-        return;
+        return true;
     }
-    crate::sandbox::open_in_browser(url);
+    #[cfg(not(debug_assertions))]
+    let _ = url;
+    false
 }
 
 #[cfg(test)]

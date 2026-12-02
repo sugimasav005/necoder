@@ -353,16 +353,25 @@ impl EditorView {
             highlighter.reparse_full(&buffer.text()); // 開いた直後の全文パース（以後は増分）
         }
         let highlight_version = buffer.version();
+        // SSH 先の HTML は WebView を持つ環境（macOS / Windows）ではプレビューを作らない（従来どおり）。
+        // WebView を持たない環境（Linux）では「ブラウザで開けない理由」を出すためだけに作る。
+        let remote = buffer.host().is_remote();
         let html_preview = buffer
             .path()
             .filter(|path| {
-                !buffer.host().is_remote()
+                (!remote || !webview_view::is_supported())
                     && lang::language_for_path(path) == Some(lang::LanguageId::Html)
             })
             .map(|path| {
                 let path = path.to_path_buf();
                 let preview_theme = theme.clone();
-                cx.new(move |_| webview_view::WebViewView::local_file(path, preview_theme))
+                cx.new(move |_| {
+                    if remote {
+                        webview_view::WebViewView::remote_file(path, preview_theme)
+                    } else {
+                        webview_view::WebViewView::local_file(path, preview_theme)
+                    }
+                })
             });
         Self {
             buffer,
@@ -833,10 +842,12 @@ impl EditorView {
         let Some(path) = self.buffer.path().map(std::path::Path::to_path_buf) else {
             return;
         };
-        if self
-            .html_preview
-            .as_ref()
-            .is_none_or(|preview| preview.read(cx).is_sandboxed())
+        // SSH 先（Linux だけが持つ・理由を出す表示）は閉じ込める配信の根を持たないので差し替えない。
+        if self.buffer.host().is_remote()
+            || self
+                .html_preview
+                .as_ref()
+                .is_none_or(|preview| preview.read(cx).is_sandboxed())
         {
             return;
         }
