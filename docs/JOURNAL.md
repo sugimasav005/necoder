@@ -4592,3 +4592,21 @@
 - やったこと: Ubuntu 26.04（Wayland / GNOME）で起動できたが Dock が汎用アイコンだった。窓に `app_id`（`workspace::APP_ID` = `dev.necoder.editor`・mac の bundle ID / 通知の身元と同じ）を付け（`main.rs` と `explorer_controller.rs` の 2 か所の `WindowOptions`）、`packaging/linux/dev.necoder.editor.desktop` を新設。アイコンは `scripts/make-icon-linux.py`（角丸済み `necoder.png` → hicolor 16〜512 を BOX 縮小・target/ に出す中間物）。入れ方は 2 通り: `scripts/install-linux.sh`（~/.local へ・sudo 不要）と `scripts/bundle-deb.sh`（cargo-deb・`[package.metadata.deb]` は crates/necoder/Cargo.toml）
 - 学び/罠: GNOME の Dock は **窓の app_id と同じ名前の .desktop** を探してアイコンを出す。`set_app_identity` は通知の身元で窓の app_id にはならない。app_id が無いとパッケージ形式に関係なく汎用アイコンのまま。deb の Depends は `$auto` で libxcb / libxkbcommon だけ（Wayland 系は実行時に読み込むため出ない）
 - 次: deb を実機に入れて Dock のアイコン・ピン留め・`necoder <path>` の起動を目視で確認。CI で deb を作るかは未定
+
+## 2026-12-02 — for-me: Linux の HTML プレビューを WebKitGTK で表示（main へは出さない）
+- やったこと:
+  - `webview_view` の Linux の cfg ゲートを外し、wry の Linux 版（`os-webview` + `x11`・WebKitGTK 4.1 / GTK 3）を有効化。`is_supported()` は Linux では実行時の判定（WebView を作れなかったら false にして、WebView を持たない環境と同じ未対応の表示へ倒す・未対応パネルと unsupported 系の locale は並行 Task task/linux-html の「ブラウザで開く」の土台なので触らない）。位置・大きさの追従 / 表示・非表示 / オーバーレイ中に隠す / 自動破棄 / キーフォーカスの受け渡しは mac・Windows と同じ `set_active`・`sync_native_view`・`evict_if_hidden`・`set_key_focus` に載せた（Linux 固有は新設 `linux.rs` に寄せ、webview_view.rs は cfg の分岐の差し替えに留めた）
+  - **埋め込み方式 = XWayland（X11）**。wry の `build_as_child` は X11 の窓にしか子を付けられない（Wayland の面に GTK の面は埋め込めない。別窓を重ねる案は Wayland ではクライアントが窓の位置を決められないので不可）。`necoder/src/main.rs` の `prefer_x11_for_webviews` が `Application::with_windowing` で `wayland_display: None` の環境を渡し、Wayland のセッションでも necoder を XWayland で開く（プロセスの環境変数は書き換えない＝端末の子は Wayland のまま）。`NECODER_WAYLAND=1` で従来どおり Wayland（その時プレビューは作れず、理由をログに出して未対応の表示へ倒す）
+  - GTK は**最初の WebView を作る時に**主スレッドで X11 限定で初期化（`gdk::set_allowed_backends("x11")` + `gtk::init`）。起動時には触らない。GTK のイベントは WebView が生きている間だけ 8ms ごとに `main_iteration_do(false)` を回す（`linux::Lease`。最後の WebView が消えると止まる＝プレビューを閉じていれば起床は増えない）
+  - GPUI の X11 は XCB の窓ハンドルを出すが wry は Xlib しか受けない → XID を Xlib のハンドルに詰め替えて渡す。位置は GPUI の倍率で物理ピクセルにして渡す（wry が GDK の倍率で割る）
+  - `crates/necoder/Cargo.toml` に `gpui_platform` の `wayland`/`x11` feature（for-me の 6967ceb と同じ行。マージでは重ならずに 1 つにまとまった）。無いと GPUI a36d485 の Linux は**窓を出さずヘッドレスで起動する**
+  - PDF タブは Linux では載せない（`pdf_view::viewer_supported`）: WebKitGTK 2.52 の内蔵 PDF.js は枠までは出るが `file://` の PDF のページを読めず（file アクセスの設定を緩めても 0 / 0）、白紙より理由のカードを残した
+  - Design Mode の切り抜き（`snapshot`）と Inspector の見張りは Linux 対象外のまま
+- 検証（この機械・Ubuntu 26.04 GNOME Wayland + XWayland・Xft.dpi 192 = ×2）: `NECODER_HTML_PREVIEW_PROBE=1` で mock/fleet-v2.html がタブ内に描画（WebKit の子窓 1144×1344 がエディタ枠と一致）/ 窓を 2000×1300 に縮めると子窓も 584×1044 に追従 / `necoder cli` でタブを README.md に切り替えると子窓が unmap、戻すと map / `NECODER_FINDER_PROBE=1`（⌘P）中は unmap して「前面の UI を閉じると再表示されます」/ ファイルを外で書き換えると読み直し（↻ と保存も同じ `reload()`）/ `NECODER_WEBVIEW_EVICT_MS` + `NECODER_HTML_PREVIEW_TOGGLE_MS` で破棄→再生成。スクショは XWayland の窓を XGetImage で撮った（ルート窓の取得は XWayland が拒む・XTest のクリック/キーも Wayland 側のフォーカスに阻まれ届かない）
+- 学び/罠:
+  - **必要なシステムパッケージ**: ビルドに `libwebkit2gtk-4.1-dev`（`libgtk-3-dev`・`libsoup-3.0-dev`・`libjavascriptcoregtk-4.1-dev` を連れてくる）。実行には `libwebkit2gtk-4.1-0`（Ubuntu デスクトップには既定で入っている）。今回は sudo が無かったので `/tmp/necoder-gtk-shim` に実行時ライブラリを指す仮の .pc を置いて `PKG_CONFIG_PATH` で通した（本来は `sudo apt install libwebkit2gtk-4.1-dev`）
+  - WebKitGTK は WebView を destroy しても **Web プロセス（~225MB）を残す** → 手放す前に `terminate_web_process()`（`linux::dispose`・タブを閉じた時の `Drop` も）。wry は WebContext を WebView ごとに作り、その **Network プロセス（~53MB）が往復ごとに溜まる** → custom protocol を使わない WebView（プレビュー・Web タブ）は WebContext を 1 つ共有（`linux::with_web_context`）。artifact（sandbox）は WebView ごとにハンドラを登録するので共有しない（溜まる問題が残る）
+  - キーフォーカス: wry の Linux の `focus` / `focus_parent` は GTK の中の grab_focus と GDK の focus だけで、X の入力フォーカスは動かさない。X は「フォーカス窓の子孫にポインタがあればそこへキーを配る」ので、ポインタがプレビューの上にある間はキーがページへ行く可能性がある。XTest が届かず実打鍵で未確認
+  - XWayland で動くので、GPUI が起動する外部コマンド（URL を開く等）には WAYLAND_DISPLAY が付かない（GPUI の `GraphicalEnvironment::apply_to`）
+  - task/linux-html（未対応パネルの「ブラウザで開く」）と合わせた時: Linux も WebView を持つようになったので、向こうのテスト `open_in_browser_button_hands_the_file_to_the_browser` は「作れなかった時」として確かめる（`linux::make_unavailable_on_this_thread`・テストのスレッドだけに効く）
+- 次: 実機の打鍵でフォーカスの返却（⌘P・エディタへのクリック後に日本語入力が GPUI へ戻るか）を確かめる。artifact の Network プロセスの溜まり。PDF.js が読めない原因
