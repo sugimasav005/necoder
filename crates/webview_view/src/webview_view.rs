@@ -31,6 +31,9 @@
 //! necoder から閉じる口が無いので開くだけ（[`can_close_devtools`]）。
 
 pub mod design;
+// for-me: Linux の WebKitGTK（X11 の窓へ埋め込む・GTK の初期化とイベント・後片付け）。
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod inspector;
 pub mod localhost;
@@ -43,8 +46,8 @@ pub mod static_server;
 use futures::channel::mpsc;
 use futures::StreamExt as _;
 use gpui::{canvas, div, prelude::*, px, App, Context, EventEmitter, IntoElement, Task, Window};
-// ネイティブ子ビューを置く OS（mac / Windows）だけが使う。Linux で未使用の警告を出さない。
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+// ネイティブ子ビューを置く OS（mac / Windows / Linux）だけが使う。
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use gpui::{Bounds, Pixels};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -55,6 +58,8 @@ use wry::{
     dpi::{LogicalPosition, LogicalSize},
     Rect, WebView, WebViewBuilder,
 };
+#[cfg(target_os = "linux")]
+use wry::{Rect, WebView, WebViewBuilder};
 
 /// Web タブ（[`WebViewView::localhost`]）の WebView から GPUI 側へ届く知らせ。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +77,7 @@ pub enum WebViewEvent {
 
 /// wry / AppKit のコールバック（主スレッド・`'static`）から GPUI の Entity へ渡す中継。
 /// WebView を持たない OS（Linux）では積む側が居ない。
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
 enum NativeEvent {
     PageLoad {
         url: String,
@@ -133,7 +138,7 @@ const DEVTOOLS_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const DEVTOOLS_WATCH_INTERVAL: Duration = Duration::from_millis(300);
 
 /// Web タブだけが持つ状態。WebView を持たない OS（Linux）では生成に使う欄が読まれない。
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
 struct WebState {
     /// ページのズーム（WKWebView の pageZoom / WebView2 の ZoomFactor）。破棄→再生成でも保つ。
     zoom: f64,
@@ -148,7 +153,12 @@ struct WebState {
 }
 
 /// このビルドがネイティブ WebView を提供できるか。
-pub const fn is_supported() -> bool {
+pub fn is_supported() -> bool {
+    // for-me: Linux は WebKitGTK。作れなかった（Wayland の窓・GTK を初期化できない）後は false
+    // ＝未対応の表示に倒す（`linux::is_available`）。
+    #[cfg(target_os = "linux")]
+    return linux::is_available();
+    #[cfg(not(target_os = "linux"))]
     cfg!(any(target_os = "macos", target_os = "windows"))
 }
 
@@ -163,7 +173,7 @@ pub fn disable_native_webviews_for_tests() {
     NATIVE_DISABLED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn native_disabled() -> bool {
     NATIVE_DISABLED.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -197,13 +207,16 @@ pub struct WebViewView {
     /// WebView の枠の見張り（WebKit が Web Inspector を付けたら別の窓へ出す・`inspector`）。WebView より先に外す。
     #[cfg(target_os = "macos")]
     frame_watch: Option<inspector::FrameWatch>,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     webview: Option<WebView>,
     /// Web タブの移動判定を最上位だけに掛ける delegate（[`main_frame`]）。WebView と同じ寿命。
     #[cfg(target_os = "macos")]
     main_frame_delegate: Option<objc2::rc::Retained<main_frame::MainFrameOnlyDelegate>>,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     last_bounds: Option<Bounds<Pixels>>,
+    /// GTK のイベントを回し続けてもらう借り（WebView と同じ寿命・[`linux`]）。WebView より後に外す。
+    #[cfg(target_os = "linux")]
+    gtk_lease: Option<linux::Lease>,
     /// WebView を作っている途中（[`Self::build_outside_update`]）。待つ間の描画で二つ目を作らない。
     #[cfg(target_os = "windows")]
     build_pending: bool,
@@ -218,6 +231,16 @@ pub struct WebViewView {
 }
 
 impl EventEmitter<WebViewEvent> for WebViewView {}
+
+/// Linux: タブを閉じた時も Web プロセスを残さない（`linux::dispose`。mac / Windows は WebView の Drop で足りる）。
+#[cfg(target_os = "linux")]
+impl Drop for WebViewView {
+    fn drop(&mut self) {
+        if let Some(webview) = self.webview.take() {
+            linux::dispose(webview);
+        }
+    }
+}
 
 impl WebViewView {
     pub fn local_file(path: impl Into<PathBuf>, theme: Theme) -> Self {
@@ -251,12 +274,14 @@ impl WebViewView {
             _evict_task: None,
             #[cfg(target_os = "macos")]
             frame_watch: None,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             webview: None,
             #[cfg(target_os = "macos")]
             main_frame_delegate: None,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             last_bounds: None,
+            #[cfg(target_os = "linux")]
+            gtk_lease: None,
             #[cfg(target_os = "windows")]
             build_pending: false,
             #[cfg(target_os = "macos")]
@@ -362,7 +387,7 @@ impl WebViewView {
             return;
         };
         web.zoom = zoom;
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(webview) = &self.webview {
             if let Err(error) = webview.zoom(zoom) {
                 eprintln!("webview_view: ズームを変えられない: {error}");
@@ -371,7 +396,7 @@ impl WebViewView {
     }
 
     pub fn can_go_back(&self) -> bool {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(webview) = &self.webview {
             return webview.can_go_back().unwrap_or(false);
         }
@@ -379,7 +404,7 @@ impl WebViewView {
     }
 
     pub fn can_go_forward(&self) -> bool {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(webview) = &self.webview {
             return webview.can_go_forward().unwrap_or(false);
         }
@@ -387,7 +412,7 @@ impl WebViewView {
     }
 
     pub fn go_back(&mut self) {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(webview) = &self.webview {
             if let Err(error) = webview.go_back() {
                 eprintln!("webview_view: 戻れない: {error}");
@@ -396,7 +421,7 @@ impl WebViewView {
     }
 
     pub fn go_forward(&mut self) {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(webview) = &self.webview {
             if let Err(error) = webview.go_forward() {
                 eprintln!("webview_view: 進めない: {error}");
@@ -428,7 +453,7 @@ impl WebViewView {
     pub fn open_devtools(&mut self, cx: &mut Context<Self>) {
         if !can_close_devtools() {
             // WebView2 の DevTools は元から別の窓。開いているかを知れないので点灯もしない。
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             if let Some(webview) = &self.webview {
                 webview.open_devtools();
             }
@@ -625,8 +650,9 @@ impl WebViewView {
             use wry::WebViewExtMacOS as _;
             return inspector::holds_first_responder(&webview.webview());
         }
-        // WebView2 の OS のフォーカスは読まない（閉じる口が無いので Esc の判定にも使わない）。要求の記録で代える。
-        #[cfg(target_os = "windows")]
+        // WebView2 / WebKitGTK の OS のフォーカスは読まない（閉じる口が無いので Esc の判定にも使わない）。
+        // 要求の記録で代える。
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         if self.webview.is_some() {
             return self.key_focus;
         }
@@ -635,7 +661,7 @@ impl WebViewView {
 
     /// ページの中でスクリプトを走らせる（結果は捨てる）。WebView がまだ無ければ `false`。
     pub fn evaluate_script(&self, script: &str) -> bool {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(webview) = &self.webview {
             return match webview.evaluate_script(script) {
                 Ok(()) => true,
@@ -645,7 +671,7 @@ impl WebViewView {
                 }
             };
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let _ = script;
         false
     }
@@ -710,7 +736,7 @@ impl WebViewView {
         script: &str,
         callback: impl Fn(String) + Send + 'static,
     ) -> bool {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(webview) = &self.webview {
             return match webview.evaluate_script_with_callback(script, callback) {
                 Ok(()) => true,
@@ -720,7 +746,7 @@ impl WebViewView {
                 }
             };
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let _ = (script, callback);
         false
     }
@@ -757,7 +783,7 @@ impl WebViewView {
                 web.loading = false;
                 web.failed = Some(description);
                 // WKWebView は失敗しても白いままなので、隠して理由を GPUI 側に出す。
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                 if let Some(webview) = &self.webview {
                     if let Err(error) = webview.set_visible(false) {
                         eprintln!("webview_view: 隠せない: {error}");
@@ -831,7 +857,7 @@ impl WebViewView {
         }
         // 読み込みに失敗した Web タブは、表示中でも WebView を隠したまま理由を出す（render）。
         let visible = active && self.load_failure().is_none();
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(webview) = &self.webview {
             if let Err(error) = webview.set_visible(visible) {
                 self.error = Some(error.to_string());
@@ -847,7 +873,7 @@ impl WebViewView {
         let Some(evict_after) = self.evict_after else {
             return;
         };
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if self.webview.is_none() {
             return;
         }
@@ -862,7 +888,7 @@ impl WebViewView {
         if self.active {
             return;
         }
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             // 念のため破棄直前にもフォーカスを返す（隠した時点で返しているが、Drop 後に
             // first responder が消えたビューを指す状態を作らない防御）。
@@ -877,7 +903,17 @@ impl WebViewView {
             // wry の Drop が removeFromSuperview まで行う＝ここで None にするだけで
             // ネイティブ子ビューと WebContent プロセスが解放される（開いていた Web Inspector も、
             // ページを閉じる WebKit が一緒に閉じる）。
+            // Linux は Web プロセスを明示的に終わらせてから手放す（`linux::dispose`）。
+            #[cfg(target_os = "linux")]
+            if let Some(webview) = self.webview.take() {
+                linux::dispose(webview);
+            }
             self.webview = None;
+            // GTK が WebView を畳み終えるまで 1 周は回す（借りを返すと回し手は次の周で止まる）。
+            #[cfg(target_os = "linux")]
+            {
+                self.gtk_lease = None;
+            }
             // 包んでいた delegate は WebView の後に手放す（先に外すと wry の delegate が外れる）。
             #[cfg(target_os = "macos")]
             {
@@ -893,7 +929,7 @@ impl WebViewView {
     /// キーボードフォーカスをネイティブ子ビューから GPUI のウィンドウへ返す。
     /// macOS では親 NSView を first responder に戻し、Windows では親 HWND に SetFocus する。
     /// 失敗はプレビューの表示エラーにせず標準エラーへ出すだけに留める（フォーカス移動は付随処理）。
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     fn return_focus_to_parent(webview: &WebView) {
         if let Err(error) = webview.focus_parent() {
             eprintln!("webview_view: フォーカスを親ウィンドウへ返せませんでした: {error}");
@@ -906,7 +942,7 @@ impl WebViewView {
         if let Some(web) = self.web.as_mut() {
             if web.failed.take().is_some() {
                 web.loading = true;
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                 if let (Some(webview), Some(url)) = (&self.webview, self.url.as_deref()) {
                     if let Err(error) = webview.load_url(url) {
                         self.error = Some(error.to_string());
@@ -918,7 +954,7 @@ impl WebViewView {
                 return;
             }
         }
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(webview) = &self.webview {
             if let Err(error) = webview.reload() {
                 self.error = Some(error.to_string());
@@ -941,7 +977,7 @@ impl WebViewView {
         let owns = owns && self.active; // 非表示のビューにキーは渡さない
         self.key_focus = owns;
         self.focus_when_ready = owns; // 遅延生成前なら、生成時にこれが効く
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(webview) = &self.webview {
             let result = if owns {
                 webview.focus()
@@ -967,7 +1003,7 @@ impl WebViewView {
         self.active
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     fn sync_native_view(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -977,7 +1013,10 @@ impl WebViewView {
         if !self.active || native_disabled() {
             return;
         }
+        #[cfg(not(target_os = "linux"))]
         let native_bounds = rect(bounds);
+        #[cfg(target_os = "linux")]
+        let native_bounds = linux::native_rect(bounds, window.scale_factor());
         if self.webview.is_none() {
             #[cfg(target_os = "windows")]
             if self.build_pending {
@@ -988,28 +1027,40 @@ impl WebViewView {
             };
             // Web タブの読み込み・IPC と、macOS の枠の見張り（全部の WebView）がこの口へ積む。
             let events = self.native_events(cx);
-            let mut builder = WebViewBuilder::new();
-            if let Some(root) = self.sandbox_root.clone() {
-                builder = sandboxed_builder(builder, root);
-            } else if let Some(web) = &self.web {
-                builder = localhost_builder(builder, web, &events);
-            }
-            let builder = builder
-                .with_url(url)
-                .with_bounds(native_bounds)
-                .with_visible(true)
-                .with_back_forward_navigation_gestures(true)
-                // 右クリック →「要素の詳細を表示」で Web Inspector を開けるようにする（HTML を書く用途の
-                // プレビューなので常時 ON。release で効かせるには wry の `devtools` feature が要る）。
-                // macOS では付いたら別の窓へ出す（`after_macos_build` の枠の見張り）。
-                .with_devtools(true);
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let builder = self.configure_builder(WebViewBuilder::new(), url, native_bounds, &events);
             #[cfg(target_os = "macos")]
             {
-                let result = builder.build_as_child(window);
+                let result = builder
+                    .build_as_child(window)
+                    .map_err(|error| error.to_string());
                 self.finish_build(result, bounds, events, cx);
             }
             #[cfg(target_os = "windows")]
             self.build_outside_update(builder, bounds, events, window, cx);
+            // Linux: custom protocol を登録しない WebView（HTML プレビュー・PDF・Web タブ）は WebContext を
+            // 共有する（`linux::with_web_context`）。artifact は閉じ込めの配信を WebView ごとに登録するので別。
+            #[cfg(target_os = "linux")]
+            {
+                let shared = self.sandbox_root.is_none();
+                let result = linux::with_web_context(shared, |context| {
+                    let builder = match context {
+                        Some(context) => WebViewBuilder::new_with_web_context(context),
+                        None => WebViewBuilder::new(),
+                    };
+                    let builder = self.configure_builder(builder, url, native_bounds, &events);
+                    linux::build_as_child(builder, window)
+                });
+                match result {
+                    Ok(webview) => self.finish_build(Ok(webview), bounds, events, cx),
+                    // 作れない（Wayland の窓・GTK を初期化できない等）: 以後 `is_supported()` が false になり、
+                    // 未対応の表示（WebView を持たない環境と同じ）に倒す。
+                    Err(reason) => {
+                        linux::mark_unavailable(&reason);
+                        cx.notify();
+                    }
+                }
+            }
             return;
         }
         if self.last_bounds != Some(bounds) {
@@ -1044,11 +1095,36 @@ impl WebViewView {
 }
 
 impl WebViewView {
+    /// 入口（ファイル / artifact / Web タブ）ごとの設定と、置き場所・見た目の共通の設定を足す。
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    fn configure_builder<'a>(
+        &self,
+        mut builder: WebViewBuilder<'a>,
+        url: String,
+        native_bounds: Rect,
+        events: &mpsc::UnboundedSender<NativeEvent>,
+    ) -> WebViewBuilder<'a> {
+        if let Some(root) = self.sandbox_root.clone() {
+            builder = sandboxed_builder(builder, root);
+        } else if let Some(web) = &self.web {
+            builder = localhost_builder(builder, web, events);
+        }
+        builder
+            .with_url(url)
+            .with_bounds(native_bounds)
+            .with_visible(true)
+            .with_back_forward_navigation_gestures(true)
+            // 右クリック →「要素の詳細を表示」で Web Inspector を開けるようにする（HTML を書く用途の
+            // プレビューなので常時 ON。release で効かせるには wry の `devtools` feature が要る）。
+            // macOS では付いたら別の窓へ出す（`after_macos_build` の枠の見張り）。
+            .with_devtools(true)
+    }
+
     /// 作った WebView を据える（作れなければ理由を出す）。
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     fn finish_build(
         &mut self,
-        result: wry::Result<WebView>,
+        result: Result<WebView, String>,
         bounds: Bounds<Pixels>,
         events: mpsc::UnboundedSender<NativeEvent>,
         cx: &mut Context<Self>,
@@ -1056,7 +1132,7 @@ impl WebViewView {
         let webview = match result {
             Ok(webview) => webview,
             Err(error) => {
-                self.error = Some(error.to_string());
+                self.error = Some(error);
                 cx.notify();
                 return;
             }
@@ -1075,6 +1151,10 @@ impl WebViewView {
         }
         self.webview = Some(webview);
         self.last_bounds = Some(bounds);
+        #[cfg(target_os = "linux")]
+        {
+            self.gtk_lease = Some(linux::Lease::acquire(cx));
+        }
         // WebView を作る前に頼まれていた Inspector（パレット・破棄の後の再表示の前）。
         #[cfg(target_os = "macos")]
         if self.devtools.open {
@@ -1114,7 +1194,9 @@ impl WebViewView {
             if cx.update_window(window_handle, |_, _, _| ()).is_err() {
                 return;
             }
-            let result = builder.build_as_child(&parent);
+            let result = builder
+                .build_as_child(&parent)
+                .map_err(|error| error.to_string());
             this.update(cx, |view, cx| {
                 view.build_pending = false;
                 view.finish_build(result, bounds, events, cx);
@@ -1179,7 +1261,7 @@ impl WebViewView {
     }
 
     /// Web タブの WebView を作った直後の仕上げ: 移動判定を最上位だけにする（macOS）・ズームを戻す。
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     fn after_web_build(
         &mut self,
         webview: &WebView,
@@ -1309,9 +1391,9 @@ impl Render for WebViewView {
                     |bounds, _, _| bounds,
                     move |bounds, _, window, cx: &mut App| {
                         view.update(cx, |view, cx| {
-                            #[cfg(any(target_os = "macos", target_os = "windows"))]
+                            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                             view.sync_native_view(bounds, window, cx);
-                            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
                             let _ = (view, bounds, window, cx);
                         });
                     },
@@ -1324,7 +1406,7 @@ impl Render for WebViewView {
 
 /// 閉じ込め用の設定を足す: 専用スキームでの配信・外への移動の禁止・新しい窓の禁止。
 /// **IPC ハンドラは付けない**（ページから necoder を呼ぶ口を作らない）。
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn sandboxed_builder(builder: WebViewBuilder<'_>, root: PathBuf) -> WebViewBuilder<'_> {
     use std::borrow::Cow;
     use wry::http::{header, Response};
@@ -1377,7 +1459,7 @@ fn sandboxed_builder(builder: WebViewBuilder<'_>, root: PathBuf) -> WebViewBuild
 /// Web タブ用の設定を足す: 最上位の文書が localhost から出る移動と新しい窓はキャンセルして既定の
 /// ブラウザへ（[`localhost`]）。読み込み・タイトル・（付けた時だけ）IPC は GPUI 側へ中継する。
 /// iframe の中の移動はここを通さない（macOS は [`main_frame`]・WebView2 は元から最上位だけ）。
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn localhost_builder<'a>(
     builder: WebViewBuilder<'a>,
     web: &WebState,
@@ -1573,7 +1655,7 @@ mod tests {
 
     /// IPC の送り手は wry が `http::Uri` に通してから渡す。localhost の文書の URL はその形でも
     /// localhost と判定され（fragment は Uri が落とす）、外部の iframe は外部のまま。
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn ipc_senders_keep_their_host_through_the_uri() {
         for (sender, allowed) in [

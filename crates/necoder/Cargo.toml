@@ -46,6 +46,11 @@ url.workspace = true
 image = { workspace = true, optional = true }
 
 # 端末から CLI として使う時に親のコンソールへ繋ぐ（console.rs・GUI サブシステムのため）。
+# Linux の表示バックエンド。GPUI a36d485 以降、gpui_platform は gpui_linux を default-features = false で
+# 引くため、ここで Wayland / X11 を有効にしないと窓が出ずヘッドレスで起動する（2026-12-02 に Ubuntu 26.04 で確認）。
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { workspace = true, features = ["wayland", "x11"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 

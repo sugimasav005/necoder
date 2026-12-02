@@ -30,6 +30,15 @@ url.workspace = true
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 wry = { version = "=0.56.1", default-features = false, features = ["devtools"] }
 
+# for-me: Linux も wry（WebKitGTK/GTK）で表示する。`x11` は X11 の窓へ子として埋め込む `build_as_child` に要る
+# （Wayland の窓には子を埋め込めないため、Linux では necoder を XWayland で動かす。`necoder/src/main.rs`）。
+# ビルドには `libwebkit2gtk-4.1-dev`（GTK 3 / libsoup 3 / JavaScriptCore の -dev を連れてくる）が要る。
+[target.'cfg(target_os = "linux")'.dependencies]
+wry = { version = "=0.56.1", default-features = false, features = ["devtools", "os-webview", "x11"] }
+gtk = "0.18"
+# WebView を手放す時に Web プロセスを明示的に終わらせる（`terminate_web_process`・linux::dispose）。版は wry と同じ。
+webkit2gtk = { version = "=2.0.2", features = ["v2_38"] }
+
 # macOS の Web タブ: wry の navigation delegate を包んで移動判定を最上位だけにする（`main_frame.rs`）・
 # Design Mode の切り抜き（WKWebView の takeSnapshotWithConfiguration → PNG・`snapshot.rs`）・
 # Web Inspector を窓の中に付けない見張り（WKWebView の枠の通知・first responder・`inspector.rs`）。

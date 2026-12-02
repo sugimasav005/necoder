@@ -14,12 +14,19 @@
 //! タブを閉じた時（`Drop`）に消す。ディスク側が変わったら再取得して同じ複製を書き換える（`set_bytes`）。
 //!
 //! 制約（意図的な非対応。フォールバックカードを出して黙って失敗しない）:
-//! - Linux: `webview_view::is_supported()` が false（WebKitGTK を引かない判断・DECISIONS）
+//! - Linux（for-me）: HTML プレビューは WebKitGTK で出せるが、PDF は載せない。WebKitGTK 2.52 の内蔵 PDF.js は
+//!   ビューアの枠までは出るが `file://` の PDF のページを読めなかった（file アクセスの設定を緩めても 0 / 0 のまま・
+//!   2026-12-02）。白紙のビューアより理由のカードの方が伝わるので、フォールバックのまま（[`viewer_supported`]）
 //!
 //! 色は識別に集約（UI-SPEC）: 器は bg1、フォールバック文言は fg2 のみ。
 
 use crate::workspace::*;
 use webview_view::WebViewView;
+
+/// PDF を WebView で見せられる環境か（Linux は WebView はあるが PDF は載せない・冒頭の制約）。
+fn viewer_supported() -> bool {
+    webview_view::is_supported() && !cfg!(target_os = "linux")
+}
 
 /// PDF としてタブ表示する拡張子か。非対応なら None＝テキストとして開く既存経路へ。
 pub(crate) fn is_pdf_path(path: &Path) -> bool {
@@ -105,7 +112,7 @@ impl PdfView {
             (true, None) => None,
         };
         let viewer = source
-            .filter(|_| webview_view::is_supported())
+            .filter(|_| viewer_supported())
             .map(|source| {
                 let viewer_theme = theme.clone();
                 cx.new(move |_| WebViewView::local_file(source, viewer_theme))

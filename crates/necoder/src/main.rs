@@ -697,6 +697,26 @@ fn reopen_windows(cx: &mut App) {
     cx.activate(true);
 }
 
+/// for-me（Linux）: HTML プレビュー（WebKitGTK・`webview_view`）は X11 の窓にしか子として付けられない
+/// （Wayland の面には GTK の面を埋め込めない）ので、Wayland のセッションでも XWayland で窓を開く。
+/// プロセスの環境は書き換えない（端末から起こす子は Wayland のまま）。`NECODER_WAYLAND=1` で従来どおり
+/// Wayland で開く（その時プレビューは理由を出すだけ）。GTK 自体は最初の WebView を作る時に初期化する
+/// （`webview_view` の `linux.rs`。プレビューを開かない日は GTK を読まない）。
+#[cfg(target_os = "linux")]
+fn prefer_x11_for_webviews(app: gpui::Application) -> gpui::Application {
+    let environment = gpui::GraphicalEnvironment::detect();
+    if std::env::var_os("NECODER_WAYLAND").is_some()
+        || environment.wayland_display.is_none()
+        || environment.x11_display.is_none()
+    {
+        return app;
+    }
+    app.with_windowing(gpui::WindowingRequest::Windowed(gpui::GraphicalEnvironment {
+        wayland_display: None,
+        ..environment
+    }))
+}
+
 fn main() {
     // Windows の GUI サブシステムでも、端末から叩いた CLI の出力が端末に出るように（console.rs）。
     // 何より先に: 以降の出力（askpass の答えを除く）が全部ここに依る。
@@ -784,6 +804,8 @@ fn main() {
     #[cfg(not(target_os = "macos"))]
     drop(quit_requests_tx);
     let app = application().with_assets(Assets);
+    #[cfg(target_os = "linux")]
+    let app = prefer_x11_for_webviews(app);
     app.on_open_urls(move |urls| {
         let _ = open_urls_tx.unbounded_send(urls);
     });
