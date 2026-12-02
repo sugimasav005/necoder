@@ -1818,6 +1818,8 @@ impl Workspace {
                     traffic_light_position: Some(point(px(13.0), px(13.0))),
                 }),
                 is_movable: crate::WINDOW_IS_MOVABLE,
+                // Linux の Dock がアイコンを引くための身元（定数の doc 参照）。
+                app_id: Some(crate::APP_ID.into()),
                 ..Default::default()
             },
             move |window, cx| {

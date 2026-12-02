@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+description = "Code editor with color-coded projects and branches, and native AI agents (ACP)"
 default-run = "necoder" # `cargo run -p necoder` は本体を実行（hello は切り分け用の別 bin）
 
 [features]
@@ -46,12 +47,12 @@ url.workspace = true
 image = { workspace = true, optional = true }
 
 # 端末から CLI として使う時に親のコンソールへ繋ぐ（console.rs・GUI サブシステムのため）。
-[target.'cfg(windows)'.dependencies]
 # Linux の表示バックエンド。GPUI a36d485 以降、gpui_platform は gpui_linux を default-features = false で
 # 引くため、ここで Wayland / X11 を有効にしないと窓が出ずヘッドレスで起動する（2026-12-02 に Ubuntu 26.04 で確認）。
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 
+[target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
 # exe にアイコンと版情報を埋め込む（build.rs・埋め込むのは Windows 向けのビルドだけ）。MIT。gpui が
@@ -66,3 +67,28 @@ objc2.workspace = true
 
 [dev-dependencies]
 workspace = { workspace = true, features = ["silent"] }
+
+# .deb の中身（scripts/bundle-deb.sh → cargo deb -p necoder）。アイコンは make-icon-linux.py が
+# target/linux-icons へ作る中間物。.desktop の名前・Icon= は workspace::APP_ID と揃える（Dock の
+# アイコン解決がこの一致に依存）。依存ライブラリは $auto（dpkg-shlibdeps）に任せる。
+[package.metadata.deb]
+name = "necoder"
+maintainer = "necoder project"
+copyright = "necoder contributors"
+license-file = ["../../LICENSE", "0"]
+extended-description = "GPUI-based code editor with color-coded projects and branches, and native AI agent (ACP) support."
+section = "editors"
+priority = "optional"
+depends = "$auto"
+assets = [
+    ["target/release/necoder", "usr/bin/", "755"],
+    ["../../packaging/linux/dev.necoder.editor.desktop", "usr/share/applications/", "644"],
+    ["../../target/linux-icons/hicolor/16x16/apps/dev.necoder.editor.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+    ["../../target/linux-icons/hicolor/24x24/apps/dev.necoder.editor.png", "usr/share/icons/hicolor/24x24/apps/", "644"],
+    ["../../target/linux-icons/hicolor/32x32/apps/dev.necoder.editor.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+    ["../../target/linux-icons/hicolor/48x48/apps/dev.necoder.editor.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["../../target/linux-icons/hicolor/64x64/apps/dev.necoder.editor.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+    ["../../target/linux-icons/hicolor/128x128/apps/dev.necoder.editor.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["../../target/linux-icons/hicolor/256x256/apps/dev.necoder.editor.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["../../target/linux-icons/hicolor/512x512/apps/dev.necoder.editor.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+]

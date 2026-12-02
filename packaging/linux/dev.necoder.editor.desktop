@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=necoder
+GenericName=Text Editor
+GenericName[ja]=テキストエディタ
+Comment=Code editor with color-coded projects, branches and AI agents
+Comment[ja]=色で迷わない、プロジェクト横断・AI エージェントネイティブのエディタ
+Exec=necoder %F
+Icon=dev.necoder.editor
+Terminal=false
+Categories=Development;TextEditor;IDE;
+Keywords=editor;code;ide;acp;agent;
+MimeType=text/plain;inode/directory;
+StartupNotify=true
+StartupWMClass=dev.necoder.editor

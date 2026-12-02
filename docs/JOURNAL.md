@@ -4587,3 +4587,8 @@
   - mac / Linux で止めた後にジョブのシェルが残るかは未確認（手元に mac が無く、WSL に Linux 版の claude も無い）
 - 次: mac で確かめる（猶予を 1 分にして `sleep 150` を run_in_background → claude を止めた後も `ps` にシェルが残るか）。残るなら
   `SystemJobWatcher::shells_outlive_agent` を mac でも `true` にする（見張りの部品は mac / Linux 向けも型は通してある）
+
+## 2026-12-02 — Linux の Dock にアイコンが出ない・.deb を作れるようにする
+- やったこと: Ubuntu 26.04（Wayland / GNOME）で起動できたが Dock が汎用アイコンだった。窓に `app_id`（`workspace::APP_ID` = `dev.necoder.editor`・mac の bundle ID / 通知の身元と同じ）を付け（`main.rs` と `explorer_controller.rs` の 2 か所の `WindowOptions`）、`packaging/linux/dev.necoder.editor.desktop` を新設。アイコンは `scripts/make-icon-linux.py`（角丸済み `necoder.png` → hicolor 16〜512 を BOX 縮小・target/ に出す中間物）。入れ方は 2 通り: `scripts/install-linux.sh`（~/.local へ・sudo 不要）と `scripts/bundle-deb.sh`（cargo-deb・`[package.metadata.deb]` は crates/necoder/Cargo.toml）
+- 学び/罠: GNOME の Dock は **窓の app_id と同じ名前の .desktop** を探してアイコンを出す。`set_app_identity` は通知の身元で窓の app_id にはならない。app_id が無いとパッケージ形式に関係なく汎用アイコンのまま。deb の Depends は `$auto` で libxcb / libxkbcommon だけ（Wayland 系は実行時に読み込むため出ない）
+- 次: deb を実機に入れて Dock のアイコン・ピン留め・`necoder <path>` の起動を目視で確認。CI で deb を作るかは未定

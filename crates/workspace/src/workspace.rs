@@ -402,6 +402,10 @@ const TITLEBAR_HEIGHT: f32 = 38.0;
 /// **窓をドラッグで動かす手段が無い**（2026-10-09 Windows 11 のユーザー報告。最大化と
 /// Win+矢印は効くのに移動だけできない、という症状）。
 pub const WINDOW_IS_MOVABLE: bool = cfg!(target_os = "windows");
+/// 窓の app_id（Linux の Wayland app_id / X11 WM_CLASS）。GNOME などの Dock は、これと同じ名前の
+/// `.desktop`（`packaging/linux/dev.necoder.editor.desktop`）を探してアイコンと名前を出す。
+/// 無いと汎用アイコンになり、ピン留めもできない。mac の bundle ID・通知の身元（`set_app_identity`）と揃える。
+pub const APP_ID: &str = "dev.necoder.editor";
 const TABSTRIP_HEIGHT: f32 = 34.0;
 const BREADCRUMB_HEIGHT: f32 = 26.0;
 const STATUSBAR_HEIGHT: f32 = 26.0;

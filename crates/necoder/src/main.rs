@@ -613,6 +613,8 @@ fn open_planned_windows(
                 }),
                 // mac は自前ドラッグのため false・Windows は OS のドラッグのため true（定数の doc 参照）。
                 is_movable: workspace::WINDOW_IS_MOVABLE,
+                // Linux の Dock がアイコンを引くための身元（定数の doc 参照）。
+                app_id: Some(workspace::APP_ID.into()),
                 ..Default::default()
             },
             move |window, cx| {
@@ -843,7 +845,7 @@ fn main() {
         stage(&startup, "settings_ready");
         // OS 通知（O12）の身元。Windows の通知は AppUserModelID が無いと出ない（mac は bundle ID
         // が身元なので何もしない・Linux は表示名だけ使う）。bundle-mac.sh の CFBundleIdentifier と揃える。
-        cx.set_app_identity("dev.necoder.editor", "necoder");
+        cx.set_app_identity(workspace::APP_ID, "necoder");
         // 通知を押した時の行き先と、Dock の要対応バッジの数え直し（O12）。
         workspace::install_agent_notifications(cx);
         // エージェントが作業している間はスリープさせない（O13・設定 `keep_awake`）。
