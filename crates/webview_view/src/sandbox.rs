@@ -169,6 +169,14 @@ pub fn open_in_browser(url: &str) {
     if !opens_in_browser(url) {
         return;
     }
+    if let Err(error) = browser_command(url).spawn() {
+        eprintln!("リンクをブラウザで開けない: {error}");
+    }
+}
+
+/// `target`（URL）を既定のブラウザへ渡すコマンド（macOS `open` / Windows `rundll32` / それ以外 `xdg-open`）。
+/// 引数として渡すだけでシェルを通さない。何を渡してよいかの判定は呼ぶ側が持つ。
+pub(crate) fn browser_command(target: &str) -> std::process::Command {
     let mut command = if cfg!(target_os = "macos") {
         child_process::command("open")
     } else if cfg!(target_os = "windows") {
@@ -178,9 +186,8 @@ pub fn open_in_browser(url: &str) {
     } else {
         child_process::command("xdg-open")
     };
-    if let Err(error) = command.arg(url).spawn() {
-        eprintln!("リンクをブラウザで開けない: {error}");
-    }
+    command.arg(target);
+    command
 }
 
 #[cfg(test)]

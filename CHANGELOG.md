@@ -11,6 +11,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 - **Reorder projects on the rail by dragging**: drag a project icon onto another one and it moves to that place. While you drag, the icon follows the pointer, the icon under it lights up, and a line in the dragged project's color shows where it will go. The active project stays active, and moving another project does not change which one is active. Project colors do not change. The order is saved with the window session, so it comes back after a restart, and everything that follows the rail order (⌘1..9, ⌃⌘↑↓, the thread list, Fleet's "Order: rail", Resources) uses the new order. A small movement under 2 px is still a click.
 
+- **Linux: open an HTML preview in your default browser**: necoder has no built-in web view on Linux, so the HTML preview used to stop at "HTML preview currently supports macOS and Windows". The panel now says that you can open the file in your browser and has an **Open in Browser** button, which hands the local `.html` file to your default browser (`xdg-open`). If it can't be opened, the panel says why (the file is missing, or the browser command failed). For a file on an SSH host it explains that the file isn't on this computer, and HTML written by an agent stays sandboxed and is not handed to the browser. macOS and Windows are unchanged.
+
 ### Changed
 
 - **Clicking a project on the rail switches when you release the button** (it used to switch on press), so that dragging a project that is not active does not switch to it.
@@ -29,6 +31,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 - **エクスプローラのツリーで複数の項目を選べるようにしました**: ⌘+クリック（Windows は Ctrl+クリック）で足す・外す、Shift+クリックで起点からその行まで、見えている行の並びで選びます（閉じたフォルダの中は入りません）。どちらもファイルは開きません。普通のクリックで 1 件に戻り、Esc は 1 件に戻してから作業面へ戻ります。選んでいる行を右クリックすると選択はそのままで、複製・ゴミ箱に入れる・完全に削除…・ダウンロード…・ステージ・変更を破棄… が選んでいる全部に効きます（ステージと破棄は変更のあるファイルだけ）。メニューには件数が出ます。選んだフォルダの中のものはフォルダごと処理し、二重には処理しません。手元で複数をゴミ箱に入れた・複製したときは ⌘Z の 1 回で全部戻ります。接続先で複数を完全に削除するときは 1 回だけ、名前の一覧を出して確かめます。複数のダウンロードは保存先のフォルダを選び、同じ名前があれば断ります。エクスプローラのキーを足しました: ⌘⌫ と Delete（Windows は Delete）で選んでいる全部をゴミ箱へ（接続先は確かめてから削除）、⌥⌘C で選んでいる全部のパスを 1 行ずつコピーします。
 
 - **レールのプロジェクトをドラッグで並べ替えられるようにしました**: アイコンを掴んで別のアイコンの上で離すと、その位置へ移ります。掴んでいる間はアイコンがカーソルに付き、下のアイコンが点き、掴んだプロジェクトの色の線で落とす位置を示します。アクティブなプロジェクトはアクティブのままで、ほかのプロジェクトを動かしてもアクティブは変わりません。プロジェクトの色も変わりません。並びは窓セッションに保存するので再起動しても残り、レールの順を使う所（⌘1..9・⌃⌘↑↓・スレッド一覧・Fleet の「並び: レール」・リソース）も新しい順になります。2px 未満の微動はクリックのままです。
+
+- **Linux で HTML プレビューを既定のブラウザで開けるようにしました**: Linux の necoder はアプリ内の WebView を持たないため、HTML のプレビューは「macOS / Windows に対応しています」と出るだけで止まっていました。今はブラウザで開けることを書き、**ブラウザで開く** ボタンで手元の `.html` を既定のブラウザ（`xdg-open`）に渡します。開けなかったときは理由（ファイルが見つからない・ブラウザを起動するコマンドが失敗した）を出します。SSH 先のファイルは手元に無いので開けないことを、エージェントが書いた HTML は閉じ込めて表示するのでブラウザへ渡さないことを書きます。macOS と Windows の挙動は変わりません。
 
 ### 変更
 

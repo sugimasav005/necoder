@@ -1444,7 +1444,14 @@ breadcrumb:
 webview:
   outside_sandbox: This file is outside the folder that may be shown
   failed: Unable to open HTML preview
-  unsupported: HTML preview currently supports macOS and Windows
+  unsupported: In-app preview isn't available on Linux. You can open the file in your default browser
+  open_in_browser: Open in Browser
+  browser_opening: Starting the browser…
+  browser_opened: Opened in the default browser
+  browser_failed: "Couldn't open in the browser: %{error}"
+  browser_missing: "Can't open in the browser because the file isn't on this computer: %{path}"
+  browser_remote: Files on an SSH host aren't on this computer, so they can't be opened in the browser. Save a local copy, or open the dev server in a Web tab
+  browser_sandboxed: HTML written by an agent is shown sandboxed, so it isn't handed to the browser
   hidden_by_overlay: Returns when the panel in front closes
   outside_localhost: Only localhost URLs can be opened
   web_failed: Unable to open the preview
