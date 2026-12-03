@@ -33,6 +33,40 @@ pub struct SeatPolicy {
     pub violation_notice: String,
 }
 
+/// 名前で予約した席（FLEET-V2 §5.8）。席（[`SeatPolicy`]）はメモリにだけあり、再起動で戻ったスレッドは
+/// 席を持たない。席の持ち主が呼び出しの契機（⌘0・wake）で付け直すのを待つと、その前に立ったセッション
+/// （表示中のタブの先張り・「再開」・タブへの直接の送信）は席の MCP を持たずに `session/load` / `--resume`
+/// で起き、道具が見つからない（2026-12-03・再起動後の remote の Captain）。そこで持ち主は名前と解決の
+/// 手段を予約しておき、パネルは**セッションを立てる前に**解決して席を付ける。
+#[derive(Clone)]
+pub struct SeatClaim {
+    /// 席に座るスレッドの名前（表示言語を切り替えた後の前の言語の名前も含める）。
+    pub names: Vec<String>,
+    /// 今の席の決まり。通信しない・他の Entity を読まない（パネルの update の中で呼ぶ）。
+    pub resolve: Rc<dyn Fn(&App) -> SeatResolution>,
+}
+
+impl std::fmt::Debug for SeatClaim {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SeatClaim")
+            .field("names", &self.names)
+            .finish_non_exhaustive()
+    }
+}
+
+/// [`SeatClaim::resolve`] の答え。
+#[derive(Debug, Clone, PartialEq)]
+pub enum SeatResolution {
+    /// 席は空いていない（例: Captain が未任命）。普通のスレッドとして立てる。
+    Free,
+    /// この決まりで席に座らせてから立てる。
+    Seat(SeatPolicy),
+    /// 席に座らせるべきだが今は付けられない（例: remote の中継口がまだ無い）。席の無いセッションは
+    /// 立てない（道具の無いまま話させない）。文言は送信の失敗として transcript に出る。
+    Unavailable(String),
+}
+
 /// 席のスレッドで走っている道具 1 本（見張りと、題名の無い許可要求の突き合わせに使う）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct SeatToolCall {
@@ -122,6 +156,59 @@ impl AgentPanel {
         cx.notify();
     }
 
+    /// 名前で席を予約する（[`SeatClaim`]）。予約した時点で、その名前の席の無いスレッドに席を付ける
+    /// （もう立っているセッションは、次の送信で席の決まりで立て直る）。`None` で予約を外す
+    /// （付いている席はそのまま）。
+    pub fn set_seat_claim(&mut self, claim: Option<SeatClaim>, cx: &mut Context<Self>) {
+        self.seat_claim = claim;
+        let unseated: Vec<usize> = self
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, thread)| thread.seat.is_none() && self.claims_thread_name(&thread.name))
+            .map(|(index, _)| index)
+            .collect();
+        for index in unseated {
+            // 今は付けられない予約（中継口がまだ無い等）はここでは黙る。セッションを立てる時に
+            // もう一度解決し、付けられなければ送信の失敗として理由を出す。
+            if self.claim_seat_before_session(index, cx).is_err() {
+                continue;
+            }
+        }
+    }
+
+    fn claims_thread_name(&self, name: &str) -> bool {
+        self.seat_claim
+            .as_ref()
+            .is_some_and(|claim| claim.names.iter().any(|known| known == name))
+    }
+
+    /// セッションを立てる前に、予約された席を付ける（`start_session` から）。付けられない予約の名前なら
+    /// `Err`（セッションを立てない）。
+    pub(crate) fn claim_seat_before_session(
+        &mut self,
+        thread_index: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(thread) = self.threads.get(thread_index) else {
+            return Ok(());
+        };
+        if thread.seat.is_some() || !self.claims_thread_name(&thread.name) {
+            return Ok(());
+        }
+        let Some(claim) = self.seat_claim.clone() else {
+            return Ok(());
+        };
+        match (claim.resolve)(cx) {
+            SeatResolution::Free => Ok(()),
+            SeatResolution::Seat(policy) => {
+                self.assign_seat(thread_index, policy, cx);
+                Ok(())
+            }
+            SeatResolution::Unavailable(reason) => Err(reason),
+        }
+    }
+
     /// 席を外す（普通のスレッドに戻す）。前置きも外す。セッションは次の送信で立て直す。
     pub fn clear_seat(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(thread) = self.threads.get_mut(index) else {
@@ -133,6 +220,11 @@ impl AgentPanel {
         let id = thread.id.clone();
         self.prompt_context.remove(&id);
         cx.notify();
+    }
+
+    /// スレッドの席の決まり（席でなければ `None`）。
+    pub fn thread_seat(&self, index: usize) -> Option<&SeatPolicy> {
+        self.threads.get(index)?.seat.as_ref()
     }
 
     /// その名前の席に座っているスレッド。

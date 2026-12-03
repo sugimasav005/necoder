@@ -47,7 +47,7 @@ const VIEW_DWELL: std::time::Duration = std::time::Duration::from_millis(700);
 
 pub use chat::{snippet_around, ChatRow};
 pub use history::fresh_agent_sessions;
-pub use seat::{seat_permission_mode, SeatPolicy};
+pub use seat::{seat_permission_mode, SeatClaim, SeatPolicy, SeatResolution};
 // 履歴ビュー（O15）が一覧の会話を扱うための再輸出（workspace は acp_client の型を直接持たない）。
 pub use acp_client::history::{AgentSessionSummary, SessionListing};
 // 管制（P3）が許可ボタンの種類を見分けるための再輸出（workspace は acp_client を直接知らない）。
@@ -2586,6 +2586,9 @@ pub struct AgentPanel {
     /// 先張りで立てたセッションを持つスレッド id（古い順）。[`MAX_IDLE_PREWARMED_SESSIONS`] を
     /// 超えたら、まだ使われていない古い物から畳む。
     prewarm_order: Vec<String>,
+    /// 名前で予約された席（[`seat::SeatClaim`]）。席はメモリにだけあるので、再起動で戻ったスレッドは
+    /// セッションを立てる前にここで席へ戻す。
+    seat_claim: Option<SeatClaim>,
     /// このパネルで先張りしてよいか。Fleet の Task セルは **false** — 画面に N 枚並べただけで
     /// エージェントのプロセスが N 本立つのを避ける（あちらは送信で立てる）。
     prewarm_allowed: bool,
@@ -3165,6 +3168,7 @@ PYEOF"#;
             typing_woken: std::collections::HashSet::new(),
             job_watcher: Rc::new(background_jobs::SystemJobWatcher),
             prewarm_order: Vec::new(),
+            seat_claim: None,
             prewarm_allowed: true,
             prewarm_on_screen: true,
             chat_mode: false,
@@ -8072,6 +8076,9 @@ PYEOF"#;
             .get(thread_index)
             .map(|thread| thread.id.clone())
             .unwrap_or_default();
+        // 予約された席の名前のスレッドは、席を付けてから立てる（付けられなければ立てない）。
+        // 再起動で戻った Captain が先張り・再開・送信のどれで起きても necoder の MCP を持つ。
+        self.claim_seat_before_session(thread_index, cx)?;
         let host = self.dest_host.clone();
         self.prepare_session_cwd(&cwd)?;
         // 組み込み・設定で足したエージェント（H1）のどちらも、今の設定の一覧から引く。
@@ -17575,6 +17582,107 @@ PYEOF"#;
             let seated = panel.seat_session_preferences(active, user_choice, cx);
             assert_eq!(seated.mode.as_deref(), Some("default"));
             assert_eq!(seated.mcp_servers, vec![server("necoder")]);
+        });
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    /// 再起動で戻った席のスレッド（席はメモリにだけある）は、**セッションを立てる前に**予約から席を付ける
+    /// （2026-12-03・入れ替え後に `--resume` で起き直した Captain に necoder の MCP が渡らなかった）。
+    /// 先張り・「再開」・送信はどれも `start_session` を通るので、ここで付けば全部の道で席の MCP を持つ。
+    /// 付けられない予約（remote の中継口がまだ無い）ならセッションを立てない（道具の無いまま話させない）。
+    #[gpui::test]
+    fn a_restored_seat_thread_takes_its_seat_before_the_session_starts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // `enabled_agents` が空 = エージェントは起こさない（start_session は席を付けた後で断る）。
+        let settings_path = init_test_settings(cx, "seat_claim");
+        let cwd = std::env::temp_dir();
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        let necoder = acp_client::mcp::McpServerConfig {
+            name: "necoder".to_string(),
+            source: acp_client::mcp::McpSource::Relay,
+            enabled: true,
+            transport: acp_client::mcp::McpTransport::Stdio {
+                command: "necoder-remote-server".into(),
+                args: vec!["relay".into(), "--token".into(), "t0ken".into()],
+                env: Default::default(),
+            },
+        };
+        panel.update(cx, |panel, cx| {
+            let captain = panel.active;
+            let other = panel.new_thread_index(cx);
+            // 前回の会話を引き継ぐ Captain（再起動で戻った＝席なし）と、普通のスレッド。
+            panel.threads[captain].name = "Captain".into();
+            panel.threads[captain].agent = "Claude Code".into();
+            panel.threads[captain].acp_session_id = Some("previous-session".into());
+            panel.threads[other].name = "相談".into();
+
+            // 中継口がまだ無い: 予約しても席は付かず、セッションも立てない（理由を返す）。
+            panel.set_seat_claim(
+                Some(SeatClaim {
+                    names: vec!["Captain".into()],
+                    resolve: Rc::new(|_| SeatResolution::Unavailable("まだ中継できない".into())),
+                }),
+                cx,
+            );
+            assert!(panel.threads[captain].seat.is_none());
+            assert_eq!(
+                panel.start_session(captain, cwd.clone(), cx).err().as_deref(),
+                Some("まだ中継できない"),
+                "席を付けられない Captain は MCP 無しで起こさない"
+            );
+
+            // 繋がった: 次にセッションを立てる時（先張り・再開・送信）に席を付けてから立てる。
+            let seat = test_seat(vec![necoder.clone()]);
+            let resolved = seat.clone();
+            panel.seat_claim = Some(SeatClaim {
+                names: vec!["Captain".into()],
+                resolve: Rc::new(move |_| SeatResolution::Seat(resolved.clone())),
+            });
+            assert_ne!(
+                panel.start_session(captain, cwd.clone(), cx).err(),
+                None,
+                "試験ではエージェントを起こさない"
+            );
+            assert_eq!(panel.threads[captain].seat.as_ref(), Some(&seat));
+            assert_eq!(panel.seat_thread("captain"), Some(captain));
+            let preferences = panel.seat_session_preferences(
+                captain,
+                acp_client::SessionPreferences {
+                    mode: Some("bypassPermissions".into()),
+                    resume: panel.threads[captain].acp_session_id.clone(),
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(
+                preferences.mcp_servers,
+                vec![necoder.clone()],
+                "引き継いだセッションにも necoder の MCP（mcp__necoder__fleet_*）を渡す"
+            );
+            assert_eq!(preferences.resume.as_deref(), Some("previous-session"));
+            assert_eq!(preferences.mode.as_deref(), Some("default"));
+
+            // 名前の違うスレッドは予約に関係なく普通のまま。
+            assert_ne!(panel.start_session(other, cwd.clone(), cx).err(), None);
+            assert!(panel.threads[other].seat.is_none());
+        });
+
+        // 予約を付けた時点で、もう立っている（席なしの）セッションの Captain にも席を付ける
+        // （次の送信で `session_seated` との食い違いから席の決まりで立て直る）。
+        panel.update(cx, |panel, cx| {
+            let captain = panel.seat_thread("captain").expect("席がある");
+            panel.threads[captain].seat = None;
+            let seat = test_seat(vec![necoder.clone()]);
+            let resolved = seat.clone();
+            panel.set_seat_claim(
+                Some(SeatClaim {
+                    names: vec!["Captain".into()],
+                    resolve: Rc::new(move |_| SeatResolution::Seat(resolved.clone())),
+                }),
+                cx,
+            );
+            assert_eq!(panel.threads[captain].seat.as_ref(), Some(&seat));
         });
         let _ = std::fs::remove_file(settings_path);
     }

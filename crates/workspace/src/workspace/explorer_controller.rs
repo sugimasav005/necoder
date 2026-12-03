@@ -1506,6 +1506,8 @@ impl Workspace {
             // 台帳に Task として残す（再起動してもブランチ名の判定で統合先へ戻らない）。
             self.make_task_space(index, cx);
         }
+        // 統合先が増えたら Captain の席を予約する（再起動後の席の付け直しと同じ・captain.rs）。
+        self.sync_captain_seat_claims(cx);
         // レールの worktree が増えた = Fleet の worktree 一覧を読み直す（O21・作った直後の worktree を
         // 「消えています」と見間違えない）。
         self.forget_fleet_worktrees();
@@ -1595,6 +1597,7 @@ impl Workspace {
             // アクティブを外した → 新しいアクティブスロットのビュー（タブ/LSP/端末/git/監視）へ張り替える。
             self.load_active_slot(window, cx);
         }
+        self.sync_captain_seat_claims(cx);
         self.save_state(cx);
         cx.notify();
     }

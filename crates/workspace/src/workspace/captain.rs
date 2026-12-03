@@ -150,6 +150,48 @@ fn captain_event_line(event: &storage::RepositoryEvent) -> String {
     format!("#{} {}{title}: {detail}", event.event.id, event.event.task_id)
 }
 
+/// Captain の席の決まり（§5.8）の中身。統合先の host・root・repository id だけで決まる（Workspace を
+/// 読まない＝パネルの update の中の予約の解決からも呼べる）。中継できない remote なら `None`。
+fn captain_seat_policy_for(
+    host: &dyn host::Host,
+    root: &str,
+    repository: &str,
+) -> Option<agent_panel::SeatPolicy> {
+    let exe = std::env::current_exe().ok()?.display().to_string();
+    let (source, command, args) = if host.is_remote() {
+        let local_args = vec![
+            "mcp".to_string(),
+            "--captain".to_string(),
+            format!("--remote-repository={repository}"),
+            root.to_string(),
+        ];
+        let relay = host.relay_to_local(&exe, &local_args)?;
+        (acp_client::mcp::McpSource::Relay, relay.program, relay.args)
+    } else {
+        (
+            acp_client::mcp::McpSource::Necoder,
+            exe,
+            vec!["mcp".to_string(), "--captain".to_string(), root.to_string()],
+        )
+    };
+    Some(agent_panel::SeatPolicy {
+        id: CAPTAIN_SEAT,
+        mcp_servers: vec![acp_client::mcp::McpServerConfig {
+            name: "necoder".to_string(),
+            source,
+            enabled: true,
+            transport: acp_client::mcp::McpTransport::Stdio {
+                command,
+                args,
+                env: std::collections::BTreeMap::new(),
+            },
+        }],
+        allowed_tools: CAPTAIN_MCP_TOOLS.iter().map(|tool| tool.to_string()).collect(),
+        denied_notice: i18n::t!("captain.seat_denied"),
+        violation_notice: i18n::t!("captain.seat_violation"),
+    })
+}
+
 /// 会話を交代するか（§5.6）。上限が分からない（0）エージェントは回数だけで決める。
 fn should_rotate_captain(tokens_used: u32, tokens_max: u32, wakes_since_rotation: u32) -> bool {
     let over_context = tokens_max > 0
@@ -243,40 +285,56 @@ impl Workspace {
     /// （[`Self::ensure_captain_thread`]）。通信はしない（UI スレッドから呼ぶ）。
     pub(crate) fn captain_seat_policy(&self, integration: usize) -> Option<agent_panel::SeatPolicy> {
         let slot = self.project_sessions.projects.get(integration)?;
-        let exe = std::env::current_exe().ok()?.display().to_string();
+        captain_seat_policy_for(
+            slot.worktree.host().as_ref(),
+            &slot.worktree.root().display().to_string(),
+            slot.repository_key(),
+        )
+    }
+
+    /// 統合先の panel に Captain の席を名前で予約する（[`agent_panel::SeatClaim`]）。他の slot の panel
+    /// からは外す。席はメモリにだけあるので、再起動で戻った Captain のスレッドは、⌘0 や wake の前に
+    /// 先張り・「再開」・タブへの直接の送信で起きると necoder の MCP を持たない（`--resume` に
+    /// `--mcp-config` が付かない・2026-12-03）。予約があれば、パネルはセッションを立てる前に席を付ける。
+    ///
+    /// 統合先かどうか・repository id は slot の状態で変わる（復元した remote は git に聞くまで仮の id）ので、
+    /// slot が増減した時・git の事実が入った時・復元の後に呼び直す。中継口の有無（remote が繋がったか）は
+    /// 予約の解決の時に見る。
+    pub(crate) fn sync_captain_seat_claims(&mut self, cx: &mut Context<Self>) {
+        for index in 0..self.project_sessions.sessions.len() {
+            let claim = self.captain_seat_claim(index);
+            let Some(session) = self.project_sessions.sessions.get(index) else {
+                continue;
+            };
+            for (position, panel) in session.fleet_agents.iter().enumerate() {
+                // Captain が住むのは統合先の最初の panel（`ensure_captain_thread` と同じ）。
+                let claim = if position == 0 { claim.clone() } else { None };
+                panel.update(cx, |panel, cx| panel.set_seat_claim(claim, cx));
+            }
+        }
+    }
+
+    fn captain_seat_claim(&self, index: usize) -> Option<agent_panel::SeatClaim> {
+        let slot = self.project_sessions.projects.get(index)?;
+        let repository = slot.repository_key().to_string();
+        if self.captain_integration_index(&repository) != Some(index) {
+            return None;
+        }
+        let host = slot.worktree.host().clone();
         let root = slot.worktree.root().display().to_string();
-        let host = slot.worktree.host();
-        let (source, command, args) = if host.is_remote() {
-            let local_args = vec![
-                "mcp".to_string(),
-                "--captain".to_string(),
-                format!("--remote-repository={}", slot.repository_key()),
-                root,
-            ];
-            let relay = host.relay_to_local(&exe, &local_args)?;
-            (acp_client::mcp::McpSource::Relay, relay.program, relay.args)
-        } else {
-            (
-                acp_client::mcp::McpSource::Necoder,
-                exe,
-                vec!["mcp".to_string(), "--captain".to_string(), root],
-            )
-        };
-        Some(agent_panel::SeatPolicy {
-            id: CAPTAIN_SEAT,
-            mcp_servers: vec![acp_client::mcp::McpServerConfig {
-                name: "necoder".to_string(),
-                source,
-                enabled: true,
-                transport: acp_client::mcp::McpTransport::Stdio {
-                    command,
-                    args,
-                    env: std::collections::BTreeMap::new(),
-                },
-            }],
-            allowed_tools: CAPTAIN_MCP_TOOLS.iter().map(|tool| tool.to_string()).collect(),
-            denied_notice: i18n::t!("captain.seat_denied"),
-            violation_notice: i18n::t!("captain.seat_violation"),
+        Some(agent_panel::SeatClaim {
+            names: captain_thread_names(),
+            resolve: std::rc::Rc::new(move |cx: &App| {
+                if settings::get(cx).captain_agent.is_none() {
+                    return agent_panel::SeatResolution::Free;
+                }
+                match captain_seat_policy_for(host.as_ref(), &root, &repository) {
+                    Some(policy) => agent_panel::SeatResolution::Seat(policy),
+                    None => agent_panel::SeatResolution::Unavailable(i18n::t!(
+                        "captain.remote_unsupported"
+                    )),
+                }
+            }),
         })
     }
 

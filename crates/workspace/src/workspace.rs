@@ -3104,7 +3104,7 @@ mod tests {
         armed: AtomicBool,
         calls: AtomicUsize,
         /// 中継できる接続先のふり（`relay_to_local` が返す物・REMOTE-CHANNEL §2.1）。
-        relay: Option<host::StdioRelay>,
+        relay: std::sync::Mutex<Option<host::StdioRelay>>,
         /// `relay_to_local` に渡された手元のコマンド（最後の 1 回）。
         relayed: std::sync::Mutex<Option<(String, Vec<String>)>>,
     }
@@ -3116,16 +3116,22 @@ mod tests {
                 remote,
                 armed: AtomicBool::new(false),
                 calls: AtomicUsize::new(0),
-                relay: None,
+                relay: std::sync::Mutex::new(None),
                 relayed: std::sync::Mutex::new(None),
             }
         }
 
         /// 中継口を持つ接続先（remote の Captain の席を付けられる）。
         pub(super) fn with_relay(relay: host::StdioRelay) -> Self {
-            Self {
-                relay: Some(relay),
-                ..Self::new(true)
+            let host = Self::new(true);
+            host.set_relay(Some(relay));
+            host
+        }
+
+        /// 中継口ができた / 消えた（繋がった・切れた remote-server のふり）。
+        pub(super) fn set_relay(&self, relay: Option<host::StdioRelay>) {
+            if let Ok(mut current) = self.relay.lock() {
+                *current = relay;
             }
         }
 
@@ -3181,7 +3187,7 @@ mod tests {
             if let Ok(mut relayed) = self.relayed.lock() {
                 *relayed = Some((program.to_string(), args.to_vec()));
             }
-            self.relay.clone()
+            self.relay.lock().ok().and_then(|relay| relay.clone())
         }
 
         fn project_uri(&self, path: &Path) -> Option<String> {
