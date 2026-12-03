@@ -466,6 +466,7 @@ captain:
   line_human_send: "人間が直接指示した「%{text}」"
   line_approved: "分解案が承認され、necoder が Task を切って担当を起こした（最初の指示は送り済み）。切った: %{approved}／外した: %{skipped}"
   line_rejected: "分解案が却下された（何も切っていない）"
+  line_row_failed: "分解案の「%{title}」の Task を作れなかった（Task はまだ無い・この id は分解案の id なので fleet_digest では引けない。人間が直して「やり直す」を押すと作られ、その時に知らせが届く）: %{reason}"
   rotated: "会話を交代しました（現況と直近の采配は前置きで渡します）"
   retired_name: "Captain（%{agent}・交代前）"
   seat_denied: "⚑ Captain の席では使えないので断った:"

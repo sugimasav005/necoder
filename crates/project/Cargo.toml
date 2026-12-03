@@ -27,3 +27,7 @@ notify.workspace = true
 # Windows のごみ箱・エクスプローラー・既定のアプリ（windows_shell.rs・SHFileOperationW / ShellExecuteW）。
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[dev-dependencies]
+# 試験で SSH の host（project の外を断る daemon）を同じプロセスで使う（RemoteHost::connect_in_process）。
+host = { workspace = true, features = ["test-support"] }
