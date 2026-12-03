@@ -2441,6 +2441,105 @@ mod tests {
         }
     }
 
+    /// 再起動で戻った remote の統合先の Captain（2026-12-03・0.1.41 へ入れ替えた後）。スレッドは会話を
+    /// 引き継いで戻るが席はメモリにだけあり、⌘0 も wake も無いまま先張り・「再開」・タブへの直接の送信で
+    /// 起きると、`--resume` に `--mcp-config` が付かず fleet 道具が無かった。復元の後と git の事実が入った後に
+    /// 統合先の panel へ席を予約し、中継口ができた時点で席（接続先の `relay` = mcp__necoder__fleet_*）を付ける。
+    #[gpui::test]
+    fn a_restored_remote_captain_is_seated_once_the_relay_is_up(cx: &mut gpui::TestAppContext) {
+        use crate::workspace::tests::RenderAuditHost;
+        let base = std::env::temp_dir().join(format!(
+            "necoder_fleet_restored_captain_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("main");
+        std::fs::create_dir_all(&root).unwrap();
+        let settings_path = base.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"onboarded":true,"agent_prewarm":false,"captain_agent":"Claude Code"}"#,
+        )
+        .unwrap();
+        cx.update(|cx| settings::init(Some(settings_path), None, cx));
+        // まだ繋がっていない remote（中継口なし）。
+        let audit = Arc::new(RenderAuditHost::new(true));
+        let remote: Arc<dyn Host> = audit.clone();
+        let sources = vec![ProjectSource::new(remote, root.clone())];
+        let (workspace, cx) =
+            cx.add_window_view(|_, cx| Workspace::new_sources(sources, Theme::dark(), None, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            workspace.switch_project(0, window, cx);
+            // 前回の Captain の会話が戻った（席なし）。人間がそのタブを開いている。
+            let panel = workspace.project_sessions.sessions[0].fleet_agents[0].clone();
+            let captain = panel.update(cx, |panel, cx| {
+                let index = panel.ensure_named_thread_quietly(
+                    &crate::workspace::captain::captain_thread_name(),
+                    &crate::workspace::captain::captain_thread_names(),
+                    "Claude Code",
+                    cx,
+                );
+                panel.focus_thread(index, cx);
+                index
+            });
+            workspace.sync_captain_seat_claims(cx);
+            assert!(
+                panel.read(cx).thread_seat(captain).is_none(),
+                "中継口が無いうちは席を付けない（セッションも立てない）"
+            );
+
+            // 繋がって git の事実が入った（repository id が確定・中継口ができた）。
+            let relay = host::StdioRelay {
+                program: "/home/me/.local/share/necoder/remote/servers/v/necoder-remote-server"
+                    .to_string(),
+                args: vec![
+                    "relay".to_string(),
+                    "--socket".to_string(),
+                    "/tmp/necoder-remote-1000-v-p4/abc.relay".to_string(),
+                    "--token".to_string(),
+                    "t0ken".to_string(),
+                ],
+            };
+            audit.set_relay(Some(relay.clone()));
+            workspace.project_sessions.projects[0]
+                .task_space
+                .repository_id = "ssh://me@box:/srv/repo/.git".to_string();
+            workspace.sync_captain_seat_claims(cx);
+            let panel = panel.read(cx);
+            let seat = panel
+                .thread_seat(captain)
+                .expect("⌘0 も wake も無しに、戻った Captain が席に座る");
+            assert_eq!(seat.id, crate::workspace::captain::CAPTAIN_SEAT);
+            assert_eq!(seat.mcp_servers.len(), 1);
+            let server = &seat.mcp_servers[0];
+            assert_eq!(server.name, "necoder", "道具は mcp__necoder__fleet_*");
+            assert_eq!(server.source, acp_client::mcp::McpSource::Relay);
+            assert_eq!(
+                server.transport,
+                acp_client::mcp::McpTransport::Stdio {
+                    command: relay.program.clone(),
+                    args: relay.args.clone(),
+                    env: std::collections::BTreeMap::new(),
+                }
+            );
+            let (_, args) = audit.relayed().expect("手元のコマンドを登録した");
+            assert_eq!(
+                args[2], "--remote-repository=ssh://me@box:/srv/repo/.git",
+                "確定した repository id で台帳を引く"
+            );
+        });
+        if let Err(error) = std::fs::remove_dir_all(&base) {
+            eprintln!("一時ディレクトリを消せない: {error}");
+        }
+    }
+
     /// レールを切り替えたら編隊ごと入れ替わる。統合先は Task 行に混ぜず別行にする。
     #[gpui::test]
     fn task_rows_are_scoped_to_the_selected_repository(cx: &mut gpui::TestAppContext) {

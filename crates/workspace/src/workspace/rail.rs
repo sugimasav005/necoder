@@ -104,6 +104,8 @@ impl Workspace {
         let session = self.project_sessions.sessions.remove(from);
         self.project_sessions.sessions.insert(to, session);
         self.project_sessions.active = index_after_move(self.project_sessions.active, from, to);
+        // 統合先が複数ある時の「最初の 1 つ」は並びで決まる（Captain の席の予約を付け直す）。
+        self.sync_captain_seat_claims(cx);
         self.save_state(cx);
         cx.notify();
     }

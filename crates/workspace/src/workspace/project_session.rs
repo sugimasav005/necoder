@@ -417,6 +417,8 @@ impl Workspace {
                 }
                 // Captain: 裁いていない分解案と ⚑ 帰属を戻し、未読があれば 1 回起こす（FLEET-V2 §5.3 / §5.5）。
                 workspace.restore_captain_proposals(cx);
+                // 戻った Captain のスレッドは席を持たない。先張り・再開・直接の送信で起きる前に席を予約する。
+                workspace.sync_captain_seat_claims(cx);
                 workspace.resume_captains(cx);
                 cx.notify();
             });
@@ -1321,6 +1323,7 @@ impl Workspace {
                         slot.worktree.set_ignore_source(&contents);
                     }
                     // git に聞いた項目（repository_id / HEAD / task ブランチ）をここで確定させる。
+                    let git_known = git.is_some();
                     if let Some(git) = git {
                         slot.task_space = TaskSpace::from_git_facts(&slot.worktree, git);
                     }
@@ -1335,6 +1338,11 @@ impl Workspace {
                     // 無視規則が入ってからツリーを読む（薄字表示の判定に要る）。読み取りは
                     // 背景（`refresh_explorer_for`）。
                     workspace.refresh_explorer_for(index, cx);
+                    // repository id と統合先かどうかが確定した（復元した remote はここまで仮の id）。
+                    // 繋がった後なので中継口もある＝Captain の席を予約し直す。
+                    if git_known {
+                        workspace.sync_captain_seat_claims(cx);
+                    }
                     cx.notify();
                 });
             })
