@@ -613,7 +613,7 @@ impl Workspace {
         self.exit_agent_full_screen(cx);
         // ローカルの `.html` を**行指定なしで**指された時は、ソースではなく整形プレビューを出す
         // （「見せたい」意図で貼られるため。行番号つきならその行の source を見たいので下へ流す）。
-        // リモートの HTML は webview を持てない（`EditorView::html_preview` が local 限定）。
+        // リモートの HTML はソースで開く（プレビューはタブの「プレビュー」ボタンで出せる）。
         if local && line.is_none() && lang::language_for_path(&path) == Some(lang::LanguageId::Html)
         {
             self.project_sessions.sessions[session_index].pending_preview = Some(path);

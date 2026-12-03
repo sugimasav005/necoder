@@ -155,10 +155,8 @@ struct WebState {
 /// WebView を持たない環境の未対応表示に添えるもの（[`WebViewView::browser_fallback`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BrowserFallback {
-    /// 「ブラウザで開く」ボタンを出す（手元のファイル）。
+    /// 「ブラウザで開く」ボタンを出す（手元のファイル・SSH 先のファイルの手元の写し）。
     Offer,
-    /// SSH 先のファイルなので開けない、と書く。
-    Remote,
     /// 閉じ込めて見せる HTML（artifact）なので渡さない、と書く。
     Sandboxed,
 }
@@ -171,6 +169,53 @@ enum BrowserStatus {
     Opened,
     /// 開けなかった理由（表示する文）。
     Failed(String),
+}
+
+/// SSH 先の HTML の手元の写し（[`WebViewView::remote_file`]）。view ごとに専用の一時フォルダを作り
+/// （Unix では本人だけが読める 0700）、元と同じファイル名で置く（タイトルや `<base>` 無しの見え方を
+/// 揃える）。view と一緒に消える＝フォルダごと消す。
+struct RemoteCopy {
+    directory: PathBuf,
+    path: PathBuf,
+}
+
+impl RemoteCopy {
+    fn create(remote_path: &Path, content: &str) -> std::io::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "necoder-remote-html-{}-{serial}",
+            std::process::id()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(&directory)?;
+        let file_name = remote_path
+            .file_name()
+            .map_or_else(|| "index.html".into(), std::ffi::OsStr::to_os_string);
+        let copy = Self {
+            path: directory.join(file_name),
+            directory,
+        };
+        // 書けなければ作ったフォルダも Drop で消える。
+        std::fs::write(&copy.path, content)?;
+        Ok(copy)
+    }
+}
+
+impl Drop for RemoteCopy {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.directory) {
+            eprintln!(
+                "webview_view: SSH 先の HTML の写しを消せない（{}）: {error}",
+                self.directory.display()
+            );
+        }
+    }
 }
 
 /// このビルドがネイティブ WebView を提供できるか。
@@ -219,8 +264,9 @@ pub struct WebViewView {
     sandbox_root: Option<PathBuf>,
     /// Web タブ（[`Self::localhost`]）の状態。`None` はファイルを見るプレビュー。
     web: Option<WebState>,
-    /// SSH 先のファイル（[`Self::remote_file`]）。手元に無いので WebView にもブラウザにも渡せない。
-    remote: bool,
+    /// SSH 先のファイルを手元で見せるための写し（[`Self::remote_file`]）。`path` は SSH 先のパスのまま
+    /// （表示用）で、WebView とブラウザにはこの写しを渡す。
+    remote_copy: Option<RemoteCopy>,
     /// WebView を持たない環境で「ブラウザで開く」を押した結果（[`BrowserFallback::Offer`] の下に出す）。
     browser_status: Option<BrowserStatus>,
     /// wry / AppKit のコールバックから知らせを受ける口（WebView を作る時・Web タブは生成時に用意）。
@@ -277,14 +323,47 @@ impl WebViewView {
         Self::with_source(path, url, error, theme)
     }
 
-    /// SSH 先の HTML ファイル。WebView を持たない環境（Linux）で、プレビューを開いた時に
-    /// 「ブラウザで開けない理由」を出すためだけに作る（黙って何も起きない、にしない）。
-    /// WebView を持つ環境でも中身は読まない（エラー表示になる）。
-    pub fn remote_file(path: impl Into<PathBuf>, theme: Theme) -> Self {
-        let error = is_supported().then(|| i18n::t!("webview.browser_remote").to_string());
-        let mut view = Self::with_source(path.into(), None, error, theme);
-        view.remote = true;
-        view
+    /// SSH 先の HTML ファイル。手元にファイルが無いので、呼び手（エディタ）が持っている**中身**を
+    /// 手元の一時フォルダへ写し、その写しを `file://` で見せる（WebView もブラウザも手元のファイルしか
+    /// 読めないため）。中身が変わったら [`Self::set_remote_content`] で写しを書き直してから
+    /// [`Self::reload`] する。同じフォルダの CSS・画像などの相対参照は写さないので読めない。
+    pub fn remote_file(path: impl Into<PathBuf>, content: &str, theme: Theme) -> Self {
+        let path = path.into();
+        match RemoteCopy::create(&path, content) {
+            Ok(copy) => {
+                let mut view = Self::local_file(copy.path.clone(), theme);
+                view.path = path;
+                view.remote_copy = Some(copy);
+                view
+            }
+            Err(error) => {
+                let error = i18n::t!("webview.remote_copy_failed", "error" => error.to_string())
+                    .to_string();
+                Self::with_source(path, None, Some(error), theme)
+            }
+        }
+    }
+
+    /// SSH 先のファイルの写しを書き直す（保存・外部変更の取り込みの後。表示へ反映するのは続く
+    /// [`Self::reload`]）。手元のファイル（写しを持たない）では何もしない。
+    pub fn set_remote_content(&mut self, content: &str) {
+        let Some(copy) = &self.remote_copy else {
+            return;
+        };
+        if let Err(error) = std::fs::write(&copy.path, content) {
+            self.error = Some(
+                i18n::t!("webview.remote_copy_failed", "error" => error.to_string()).to_string(),
+            );
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote_copy.is_some()
+    }
+
+    /// SSH 先のファイルの手元の写しの場所（手元のファイルは `None`）。
+    pub fn remote_copy_path(&self) -> Option<&Path> {
+        self.remote_copy.as_ref().map(|copy| copy.path.as_path())
     }
 
     /// WebView を持たない環境で、未対応の表示に「ブラウザで開く」を添えるか（添えないならその理由）。
@@ -292,9 +371,6 @@ impl WebViewView {
     fn browser_fallback(&self) -> Option<BrowserFallback> {
         if is_supported() || self.web.is_some() {
             return None;
-        }
-        if self.remote {
-            return Some(BrowserFallback::Remote);
         }
         // エージェントが書いた HTML は閉じ込めて見せる約束（外部通信なし）。ブラウザへ渡すと約束が外れる。
         if self.sandbox_root.is_some() {
@@ -311,7 +387,11 @@ impl WebViewView {
         if self.browser_fallback() != Some(BrowserFallback::Offer) {
             return;
         }
-        match localhost::open_file_in_browser(&self.path) {
+        let file = self
+            .remote_copy
+            .as_ref()
+            .map_or(self.path.as_path(), |copy| copy.path.as_path());
+        match localhost::open_file_in_browser(file) {
             Ok(None) => self.browser_status = Some(BrowserStatus::Opened),
             Ok(Some(mut child)) => {
                 self.browser_status = Some(BrowserStatus::Opening);
@@ -365,7 +445,7 @@ impl WebViewView {
             evict_after: default_evict_after(),
             sandbox_root: None,
             web: None,
-            remote: false,
+            remote_copy: None,
             browser_status: None,
             native_events: None,
             devtools: Devtools::default(),
@@ -1401,9 +1481,6 @@ impl WebViewView {
     ) -> gpui::AnyElement {
         let note = |text: String| div().max_w(px(640.)).text_size(px(11.)).child(text);
         match fallback {
-            BrowserFallback::Remote => {
-                note(i18n::t!("webview.browser_remote").to_string()).into_any_element()
-            }
             BrowserFallback::Sandboxed => {
                 note(i18n::t!("webview.browser_sandboxed").to_string()).into_any_element()
             }
@@ -1732,27 +1809,69 @@ mod tests {
         assert!(!view.wants_key_focus());
     }
 
-    /// WebView を持たない環境では、手元のファイルにだけ「ブラウザで開く」を出し、SSH 先と artifact には
-    /// 理由を書く。WebView を持つ環境（macOS / Windows）では何も添えない（挙動を変えない）。
+    /// WebView を持たない環境では、手元のファイルと SSH 先のファイル（手元の写し）に「ブラウザで開く」を出し、
+    /// artifact には理由を書く。WebView を持つ環境（macOS / Windows）では何も添えない（挙動を変えない）。
     #[test]
     fn browser_fallback_only_where_there_is_no_webview() {
         let local = WebViewView::local_file(std::env::temp_dir().join("a.html"), Theme::dark());
-        let remote = WebViewView::remote_file("/srv/site/index.html", Theme::dark());
+        let remote =
+            WebViewView::remote_file("/srv/site/index.html", "<p>hi</p>", Theme::dark());
         let root = std::env::temp_dir();
         let artifact = WebViewView::sandboxed(root.clone(), root.join("a.html"), Theme::dark());
         if is_supported() {
             assert_eq!(local.browser_fallback(), None);
             assert_eq!(remote.browser_fallback(), None);
             assert_eq!(artifact.browser_fallback(), None);
-            assert!(remote.error.is_some(), "SSH 先は WebView でも読まない");
+            assert!(remote.error.is_none(), "SSH 先も手元の写しを WebView で見せる");
         } else {
             assert_eq!(local.browser_fallback(), Some(BrowserFallback::Offer));
-            assert_eq!(remote.browser_fallback(), Some(BrowserFallback::Remote));
+            assert_eq!(
+                remote.browser_fallback(),
+                Some(BrowserFallback::Offer),
+                "SSH 先も手元の写しをブラウザへ渡せる"
+            );
             assert_eq!(
                 artifact.browser_fallback(),
                 Some(BrowserFallback::Sandboxed)
             );
         }
+    }
+
+    /// SSH 先の HTML は中身を手元の写しへ書いて `file://` で見せ、表示するパスは SSH 先のまま。
+    /// 書き直しは写しへ届き、view を閉じたら写しのフォルダごと消える。
+    #[test]
+    fn remote_file_is_previewed_from_a_local_copy() {
+        let mut view =
+            WebViewView::remote_file("/srv/site/index.html", "<p>one</p>", Theme::dark());
+        assert!(view.is_remote());
+        assert_eq!(view.path, PathBuf::from("/srv/site/index.html"));
+        let copy = view.remote_copy.as_ref().map(|copy| copy.path.clone());
+        let Some(copy) = copy else {
+            panic!("写しが作られていない");
+        };
+        assert!(copy.starts_with(std::env::temp_dir()));
+        assert_eq!(copy.file_name(), Some(std::ffi::OsStr::new("index.html")));
+        assert_eq!(std::fs::read_to_string(&copy).ok().as_deref(), Some("<p>one</p>"));
+        assert_eq!(view.url, file_url(&copy).ok(), "WebView には写しを渡す");
+
+        view.set_remote_content("<p>two</p>");
+        assert_eq!(std::fs::read_to_string(&copy).ok().as_deref(), Some("<p>two</p>"));
+        assert!(view.error.is_none());
+
+        let directory = copy.parent().map(Path::to_path_buf);
+        drop(view);
+        assert!(!copy.exists(), "閉じたら写しを残さない");
+        assert!(directory.is_some_and(|directory| !directory.exists()));
+    }
+
+    /// 手元のファイルは写しを持たない（従来どおり元のファイルを `file://` で開く）。
+    #[test]
+    fn local_file_has_no_remote_copy() {
+        let path = std::env::temp_dir().join("a.html");
+        let mut view = WebViewView::local_file(path.clone(), Theme::dark());
+        assert!(!view.is_remote());
+        view.set_remote_content("<p>ignored</p>");
+        assert_eq!(view.url, file_url(&path).ok());
     }
 
     /// 消えたファイルは起動を試みずに理由を返す（黙って失敗しない）。

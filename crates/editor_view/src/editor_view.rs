@@ -353,24 +353,21 @@ impl EditorView {
             highlighter.reparse_full(&buffer.text()); // 開いた直後の全文パース（以後は増分）
         }
         let highlight_version = buffer.version();
-        // SSH 先の HTML は WebView を持つ環境（macOS / Windows）ではプレビューを作らない（従来どおり）。
-        // WebView を持たない環境（Linux）では「ブラウザで開けない理由」を出すためだけに作る。
+        // SSH 先の HTML は手元にファイルが無いので、開いた中身（バッファ）を手元へ写して見せる
+        // （`WebViewView::remote_file`）。保存・外部変更のたびに写しを書き直す（`reload_html_preview`）。
         let remote = buffer.host().is_remote();
         let html_preview = buffer
             .path()
-            .filter(|path| {
-                (!remote || !webview_view::is_supported())
-                    && lang::language_for_path(path) == Some(lang::LanguageId::Html)
-            })
+            .filter(|path| lang::language_for_path(path) == Some(lang::LanguageId::Html))
             .map(|path| {
                 let path = path.to_path_buf();
                 let preview_theme = theme.clone();
-                cx.new(move |_| {
-                    if remote {
-                        webview_view::WebViewView::remote_file(path, preview_theme)
-                    } else {
-                        webview_view::WebViewView::local_file(path, preview_theme)
+                let content = remote.then(|| buffer.text());
+                cx.new(move |_| match content {
+                    Some(content) => {
+                        webview_view::WebViewView::remote_file(path, &content, preview_theme)
                     }
+                    None => webview_view::WebViewView::local_file(path, preview_theme),
                 })
             });
         Self {
@@ -842,7 +839,7 @@ impl EditorView {
         let Some(path) = self.buffer.path().map(std::path::Path::to_path_buf) else {
             return;
         };
-        // SSH 先（Linux だけが持つ・理由を出す表示）は閉じ込める配信の根を持たないので差し替えない。
+        // SSH 先（手元の写しを見せる）は閉じ込める配信の根を持たないので差し替えない。
         if self.buffer.host().is_remote()
             || self
                 .html_preview
@@ -856,6 +853,13 @@ impl EditorView {
             Some(cx.new(move |_| webview_view::WebViewView::sandboxed(root, path, theme)));
     }
 
+    /// SSH 先の HTML を見せる手元の写しの場所（手元のファイル・HTML 以外は `None`）。
+    pub fn html_preview_remote_copy(&self, cx: &App) -> Option<std::path::PathBuf> {
+        self.html_preview
+            .as_ref()
+            .and_then(|preview| preview.read(cx).remote_copy_path().map(Into::into))
+    }
+
     pub fn html_preview_is_sandboxed(&self, cx: &App) -> bool {
         self.html_preview
             .as_ref()
@@ -863,10 +867,18 @@ impl EditorView {
     }
 
     /// 保存済み HTML を再読込する。未生成なら初回表示が最新ファイルを読むため何もしない。
+    /// SSH 先のファイルは手元の写しを今のバッファの中身で書き直してから読み直す（呼ばれるのは保存直後・
+    /// 外部変更の取り込み直後・↻ なので、バッファ＝SSH 先の中身。↻ は未保存の編集も見せる）。
     pub fn reload_html_preview(&mut self, cx: &mut Context<Self>) {
         self.preview_reload_task = None; // 今読み直すので、予約していた分は要らない
         if let Some(preview) = &self.html_preview {
-            preview.update(cx, |preview, _| preview.reload());
+            let content = preview.read(cx).is_remote().then(|| self.buffer.text());
+            preview.update(cx, |preview, _| {
+                if let Some(content) = &content {
+                    preview.set_remote_content(content);
+                }
+                preview.reload();
+            });
         }
     }
 

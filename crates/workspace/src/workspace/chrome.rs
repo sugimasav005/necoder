@@ -1287,8 +1287,10 @@ impl Workspace {
         let html_toggle = path
             .as_deref()
             .filter(|path| lang::language_for_path(path) == Some(lang::LanguageId::Html))
-            .filter(|_| !editor.read(cx).buffer().host().is_remote())
             .map(|_| {
+                // SSH 先の HTML もプレビューは出す（中身を手元へ写して見せる・`WebViewView::remote_file`）。
+                // ただし「Web タブで開く」の内蔵配信は手元のフォルダを配るので、SSH 先には出さない。
+                let remote = editor.read(cx).buffer().host().is_remote();
                 let on = editor.read(cx).rendered_html();
                 let label = if on {
                     i18n::t!("breadcrumb.html_source")
@@ -1300,7 +1302,9 @@ impl Workspace {
                 // 内蔵の配信で Web タブに開く（Design Mode が使える）。artifact（閉じ込めた表示）と
                 // Chat には出さない（エージェントの書いた HTML を配信へ載せない）。
                 let web_tab_file = path.clone().filter(|_| {
-                    on && !self.chat_mode() && !editor.read(cx).html_preview_is_sandboxed(cx)
+                    on && !remote
+                        && !self.chat_mode()
+                        && !editor.read(cx).html_preview_is_sandboxed(cx)
                 });
                 div()
                     .flex()
