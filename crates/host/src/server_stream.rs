@@ -23,6 +23,10 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 /// `ne` の open を client に頼んでから待つ上限。
 #[cfg(unix)]
 const CLI_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// stdio の中継（`relay`）を client に開いてもらうまで待つ上限（REMOTE-CHANNEL §2.1）。手元は
+/// コマンドを起こすだけなので、これを超えるのは client が古い・固まっている時。
+#[cfg(unix)]
+const RELAY_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// client との 1 接続の書き口。daemon は 1 つの session に 1 つだけ持つ（新しい接続が来たら古い方を切る）。
 pub(crate) struct Link {
@@ -82,6 +86,19 @@ pub(crate) struct ServerStreams {
     /// 端末に足す環境変数（`ne` の shim の PATH と受け口・daemon だけが設定する）。
     #[cfg(unix)]
     terminal_env: Mutex<Vec<(String, String)>>,
+    /// 中継口に繋がってきて、client の答え（開く / 断る）を待っている接続（REMOTE-CHANNEL §2.1）。
+    #[cfg(unix)]
+    relay_waiting: Mutex<HashMap<u64, PendingRelay>>,
+    #[cfg(unix)]
+    next_relay: std::sync::atomic::AtomicU64,
+}
+
+/// client の答えを待っている中継の 1 本。
+#[cfg(unix)]
+struct PendingRelay {
+    connection: std::os::unix::net::UnixStream,
+    /// 答えが出た（開いた・断った）ことを、繋がってきた側のスレッドへ知らせる。
+    settled: mpsc::Sender<()>,
 }
 
 impl ServerStreams {
@@ -430,6 +447,176 @@ impl ServerStreams {
             let _late = sender.send(response);
         }
     }
+
+    /// 中継口（`<session>.relay`）に 1 本繋がってきた（REMOTE-CHANNEL §2.1）。最初の 1 行（`{"token":…}`）を読み、
+    /// client へ [`crate::ServerEvent::RelayOpen`] で開くか訊く。開けば以後この接続は stdio の中継になる
+    /// （[`Self::open_relay`]）。client が居ない・答えない・断ったら 1 行の理由を返して閉じる。
+    #[cfg(unix)]
+    pub(crate) fn accept_relay(
+        &self,
+        mut connection: std::os::unix::net::UnixStream,
+    ) -> Result<()> {
+        connection.set_read_timeout(Some(RELAY_OPEN_TIMEOUT))?;
+        let line = read_line_unbuffered(&mut connection, 4096)?;
+        connection.set_read_timeout(None)?;
+        let token = serde_json::from_str::<serde_json::Value>(&line)
+            .ok()
+            .and_then(|request| request.get("token")?.as_str().map(str::to_string));
+        let Some(token) = token else {
+            return answer_relay(&mut connection, Err("中継の要求が読めない"));
+        };
+        let Some(link) = self.current_link().filter(|link| link.is_alive()) else {
+            return answer_relay(&mut connection, Err("接続元の necoder が繋がっていない"));
+        };
+        let relay = self.next_relay.fetch_add(1, Ordering::Relaxed) + 1;
+        let (settled, outcome) = mpsc::channel();
+        self.relay_waiting
+            .lock()
+            .map_err(|_| anyhow!("中継の待ち行列が壊れている"))?
+            .insert(
+                relay,
+                PendingRelay {
+                    connection: connection.try_clone()?,
+                    settled,
+                },
+            );
+        let sent = serde_json::to_vec(&crate::ServerEvent::RelayOpen { relay, token })
+            .map_err(anyhow::Error::from)
+            .and_then(|meta| {
+                link.write(&Frame {
+                    kind: crate::FrameKind::Event,
+                    id: 0,
+                    meta,
+                    body: Vec::new(),
+                })
+            });
+        let reason = match sent {
+            Ok(()) => match outcome.recv_timeout(RELAY_OPEN_TIMEOUT) {
+                Ok(()) => return Ok(()),
+                Err(_) => "接続元の necoder から答えが無い（古い版か、固まっている）".to_string(),
+            },
+            Err(error) => format!("接続元へ頼めない: {error:#}"),
+        };
+        if let Some(pending) = self.take_relay(relay) {
+            let mut connection = pending.connection;
+            answer_relay(&mut connection, Err(&reason))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn take_relay(&self, relay: u64) -> Option<PendingRelay> {
+        self.relay_waiting
+            .lock()
+            .ok()
+            .and_then(|mut waiting| waiting.remove(&relay))
+    }
+
+    /// client が中継を開いた（[`crate::Request::OpenRelay`]）。待っていた接続を `stream_id` のストリームにする。
+    /// 種類はプロセスと同じ扱い（切れても控えを持って待ち、繋ぎ直した client が続きを受け取る＝欠けを許さない）。
+    #[cfg(unix)]
+    pub(crate) fn open_relay(&self, link: &Arc<Link>, relay: u64, stream_id: u64) -> Result<()> {
+        let pending = self
+            .take_relay(relay)
+            .with_context(|| format!("中継 {relay} はもう待っていない（時間切れ）"))?;
+        let mut connection = pending.connection;
+        answer_relay(&mut connection, Ok(()))?;
+        let reader = connection.try_clone()?;
+        let writer = UnixWriteHalf(connection.try_clone()?);
+        let stream = ServerStream::new(
+            stream_id,
+            StreamKind::Process,
+            link,
+            Control::Socket(connection),
+        );
+        self.insert(stream.clone())?;
+        stream.start_input(Box::new(writer))?;
+        spawn_named("necoder-stream-relay", move || {
+            stream.pump_output(0, reader)
+        })?;
+        let _settled = pending.settled.send(());
+        Ok(())
+    }
+
+    /// client が中継を断った（[`crate::Request::RefuseRelay`]）。理由を返して閉じる。
+    #[cfg(unix)]
+    pub(crate) fn refuse_relay(&self, relay: u64, reason: &str) {
+        if let Some(pending) = self.take_relay(relay) {
+            let mut connection = pending.connection;
+            if let Err(error) = answer_relay(&mut connection, Err(reason)) {
+                remote_stream_trace(&format!("中継を断った理由を返せない: {error:#}"));
+            }
+            let _closed = connection.shutdown(std::net::Shutdown::Both);
+            let _settled = pending.settled.send(());
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn open_relay(&self, _link: &Arc<Link>, _relay: u64, _stream_id: u64) -> Result<()> {
+        bail!("この remote-server は中継を持たない（接続先は unix のみ）")
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn refuse_relay(&self, _relay: u64, _reason: &str) {}
+}
+
+/// 中継の接続へ答えの 1 行を返す（`{"ok":true}` か `{"ok":false,"error":…}`）。この後は生のバイト。
+#[cfg(unix)]
+fn answer_relay(
+    connection: &mut std::os::unix::net::UnixStream,
+    outcome: std::result::Result<(), &str>,
+) -> Result<()> {
+    let answer = match outcome {
+        Ok(()) => serde_json::json!({ "ok": true }),
+        Err(reason) => serde_json::json!({ "ok": false, "error": reason }),
+    };
+    writeln!(connection, "{answer}")?;
+    connection.flush()?;
+    Ok(())
+}
+
+/// 1 行を 1 byte ずつ読む（後ろに続く中継のバイトを先読みで食わない）。改行は含めない。
+#[cfg(unix)]
+pub(crate) fn read_line_unbuffered(source: &mut impl Read, limit: usize) -> Result<String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match source.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) if byte[0] == b'\n' => break,
+            Ok(_) => {
+                line.push(byte[0]);
+                if line.len() > limit {
+                    bail!("1 行が長すぎる");
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    String::from_utf8(line).context("1 行が UTF-8 ではない")
+}
+
+/// 中継の上り（client → 接続先のプロセス）の書き口。drop で書く側だけ閉じる（相手に EOF が届く）。
+#[cfg(unix)]
+struct UnixWriteHalf(std::os::unix::net::UnixStream);
+
+#[cfg(unix)]
+impl Write for UnixWriteHalf {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixWriteHalf {
+    fn drop(&mut self) {
+        let _closed = self.0.shutdown(std::net::Shutdown::Write);
+    }
 }
 
 fn spawn_named(name: &str, body: impl FnOnce() + Send + 'static) -> Result<()> {
@@ -458,6 +645,9 @@ enum Control {
         master: std::os::fd::OwnedFd,
     },
     Tcp(std::net::TcpStream),
+    /// stdio の中継（接続先のプロセスが中継口に繋いだ Unix socket・REMOTE-CHANNEL §2.1）。
+    #[cfg(unix)]
+    Socket(std::os::unix::net::UnixStream),
 }
 
 impl Control {
@@ -896,6 +1086,11 @@ impl ServerStream {
         };
         let pid = match self.control.lock().as_deref() {
             Ok(Control::Tcp(socket)) => {
+                let _closed = socket.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+            #[cfg(unix)]
+            Ok(Control::Socket(socket)) => {
                 let _closed = socket.shutdown(std::net::Shutdown::Both);
                 return;
             }

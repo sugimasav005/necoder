@@ -274,15 +274,29 @@ pub(crate) fn digest(task_id: &str) -> Result<Value> {
 
 /// Captain の分解案（FLEET-V2 §5.5）。worktree は作らない。GUI が居なければ（DB を開ける）DB へ直接置き、
 /// 次の起動で要対応に出る。GUI が居れば（DB がロック中）GUI に頼み、要対応にすぐ出る。
-pub(crate) fn propose_tasks(root: &Path, arguments: &Value) -> Result<Value> {
+///
+/// `repository` は remote の統合先の Captain（`necoder mcp --captain --remote-repository=<id>`）: `root` は接続先の
+/// パスなので手元で解決せず、台帳の repository id もこの値を使う。GUI には両方を渡し、GUI は repository id で
+/// 統合先を探す（手元に同じパスのプロジェクトがあっても取り違えない）。
+pub(crate) fn propose_tasks(
+    root: &Path,
+    repository: Option<&str>,
+    arguments: &Value,
+) -> Result<Value> {
     let (tasks, note) =
         workspace::validate_proposed_tasks(arguments).map_err(|message| anyhow::anyhow!(message))?;
-    let root = paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root = match repository {
+        Some(_) => root.to_path_buf(),
+        None => paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
+    };
     match open_storage() {
         Ok(storage) => {
             let record = storage::CaptainProposalRecord {
                 id: workspace::new_proposal_id(),
-                repository_id: project::repository_id_on(LocalHost::shared().as_ref(), &root),
+                repository_id: match repository {
+                    Some(repository) => repository.to_string(),
+                    None => project::repository_id_on(LocalHost::shared().as_ref(), &root),
+                },
                 root,
                 note,
                 tasks: serde_json::to_string(&tasks).context("分解案を JSON にできない")?,
@@ -301,7 +315,7 @@ pub(crate) fn propose_tasks(root: &Path, arguments: &Value) -> Result<Value> {
         }
         Err(error) if is_lock_error(&error) => gui_request(
             "propose_tasks",
-            json!({ "root": root, "tasks": tasks, "note": note }),
+            json!({ "root": root, "repository": repository, "tasks": tasks, "note": note }),
         ),
         Err(error) => Err(error),
     }
@@ -522,7 +536,11 @@ fn repository_id_of(root: &Path) -> String {
 }
 
 pub(crate) fn list_tasks(root: &Path) -> Result<Vec<TaskSpaceRecord>> {
-    let repository_id = repository_id_of(root);
+    list_tasks_in(&repository_id_of(root))
+}
+
+/// 台帳上の repository id で Task を引く（remote の統合先の Captain は id を渡される・手元の git では決められない）。
+pub(crate) fn list_tasks_in(repository_id: &str) -> Result<Vec<TaskSpaceRecord>> {
     Ok(load_task_records()?
         .into_iter()
         .filter(|task| task.repository_id == repository_id)

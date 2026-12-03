@@ -5,6 +5,7 @@
 //! 通り道（ssh 1 本の上にファイル操作・プロセス・端末・TCP を載せる）は `docs/REMOTE-CHANNEL.md`。
 //! Zed の GPL コードは取り込まず、公開仕様を基に独立実装する。
 
+mod relay;
 mod server_stream;
 mod ssh_link;
 mod stream;
@@ -33,6 +34,7 @@ pub use ssh_link::{
     askpass_attempt, askpass_token_is_live, test_ssh_connection, RemoteDeployError,
     RemoteDeployFailure, SshConnectError, SshFailure,
 };
+pub use relay::StdioRelay;
 pub use stream::{HostPty, ProcessExit, PtyExitWatch, PtySize};
 
 /// v4: ストリーム（プロセス・PTY・TCP）を同じ接続に載せた（docs/REMOTE-CHANNEL.md §2）。
@@ -838,6 +840,15 @@ pub trait Host: Send + Sync {
     /// 到達不能が続くと 60 秒までバックオフするので、「復帰したのに次の試行まで待つ」を
     /// ユーザー操作で短絡するための入口。
     fn reconnect(&self) {}
+
+    /// 接続先のプロセスの stdio を、手元の `program args…` の stdio へ中継するコマンドを返す
+    /// （REMOTE-CHANNEL §2.1・remote の Captain の MCP）。接続先で起こすと手元のコマンドが起きる。
+    /// 中継できない（手元の host・まだ繋がっていない・中継口を持たない古い daemon）なら `None`。
+    /// 通信はしない（UI スレッドから呼べる）。
+    fn relay_to_local(&self, _program: &str, _args: &[String]) -> Option<StdioRelay> {
+        None
+    }
+
     /// 接続先の TCP ポート `remote_port` を手元の 127.0.0.1 へ転送する（O5・手元で待ち受け、来た接続を
     /// RPC の TCP ストリームで中継する）。手元の番号は、同じ番号が空いていればそれ、塞がっていれば空いている番号。
     /// 返すのは手元の番号（すでに転送していればその番号）。再接続しても待ち受けはそのまま。
@@ -2277,6 +2288,18 @@ enum Request {
         request: u64,
         response: serde_json::Value,
     },
+    /// stdio の中継（[`ServerEvent::RelayOpen`]）を開く。手元はもうコマンドを起こしてあり、
+    /// `stream_id` のストリームで繋ぐ（REMOTE-CHANNEL §2.1）。
+    OpenRelay {
+        relay: u64,
+        stream_id: u64,
+    },
+    /// stdio の中継を断る（手元が知らない token・コマンドを起こせない）。`reason` は接続先のプロセスの
+    /// stderr に出る。
+    RefuseRelay {
+        relay: u64,
+        reason: String,
+    },
     Ping,
     Shutdown,
 }
@@ -2290,6 +2313,8 @@ impl Request {
             Self::OpenTcp { .. } => "OpenTcp",
             Self::Attach { .. } => "Attach",
             Self::CliOpenResult { .. } => "CliOpenResult",
+            Self::OpenRelay { .. } => "OpenRelay",
+            Self::RefuseRelay { .. } => "RefuseRelay",
             Self::Hello { .. } => "Hello",
             Self::OpenProject { .. } => "OpenProject",
             Self::Canonicalize { .. } => "Canonicalize",
@@ -2328,6 +2353,10 @@ enum Response {
         os: String,
         arch: String,
         capabilities: Vec<String>,
+        /// stdio の中継口（daemon だけが持つ・REMOTE-CHANNEL §2.1）。無い（`serve --stdio`・中継を知らない古い
+        /// daemon）なら `None`。足した field なので、古い相手とも JSON のまま読み合える（protocol は v4 のまま）。
+        #[serde(default)]
+        relay: Option<RelayEndpoint>,
     },
     ProjectOpened {
         project_id: u64,
@@ -2373,6 +2402,17 @@ enum ServerEvent {
     /// 接続先の端末で `ne <path>…` が打たれた。client は接続元の GUI で開き、
     /// [`Request::CliOpenResult`] で答える。
     CliOpen { request: u64, paths: Vec<String> },
+    /// 接続先のプロセスが中継口に繋いできた（REMOTE-CHANNEL §2.1）。client は `token` に登録した手元の
+    /// コマンドを起こして [`Request::OpenRelay`] で繋ぐか、[`Request::RefuseRelay`] で断る。
+    RelayOpen { relay: u64, token: String },
+}
+
+/// 接続先の中継口（[`Response::Hello`] で daemon が教える）。接続先で `program relay --socket <socket>
+/// --token <token>` を起こすと、その stdio が手元のコマンドの stdio に繋がる。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RelayEndpoint {
+    program: String,
+    socket: String,
 }
 
 /// remote watch が 1 イベントで運ぶ相対パスの上限（frame を肥大させない）。
@@ -2533,6 +2573,8 @@ struct ServerState {
     projects: HashMap<u64, PathBuf>,
     next_project_id: u64,
     shutdown: bool,
+    /// stdio の中継口（daemon が起動時に作る・Hello で client へ教える）。
+    relay: Option<RelayEndpoint>,
 }
 
 impl ServerState {
@@ -2541,6 +2583,7 @@ impl ServerState {
             projects: HashMap::new(),
             next_project_id: 1,
             shutdown: false,
+            relay: None,
         }
     }
 
@@ -2632,6 +2675,11 @@ fn handle_request(
                     "search-v1".to_string(),
                     "session-daemon-v1".to_string(),
                 ],
+                relay: state
+                    .lock()
+                    .map_err(|_| anyhow!("server state lock poisoned"))?
+                    .relay
+                    .clone(),
             },
             Vec::new(),
         )),
@@ -2737,7 +2785,9 @@ fn handle_request(
         | Request::OpenTerminal { .. }
         | Request::OpenTcp { .. }
         | Request::Attach { .. }
-        | Request::CliOpenResult { .. } => {
+        | Request::CliOpenResult { .. }
+        | Request::OpenRelay { .. }
+        | Request::RefuseRelay { .. } => {
             bail!(
                 "{} は接続スコープで処理する（handle_request では未対応）",
                 request.name()
@@ -2903,6 +2953,13 @@ fn serve_connection(
                         streams.cli_result(request, response);
                         Ok((Response::Ack, Vec::new()))
                     }
+                    Ok(Request::OpenRelay { relay, stream_id }) => streams
+                        .open_relay(&link, relay, stream_id)
+                        .map(|()| (Response::Opened, Vec::new())),
+                    Ok(Request::RefuseRelay { relay, reason }) => {
+                        streams.refuse_relay(relay, &reason);
+                        Ok((Response::Ack, Vec::new()))
+                    }
                     Ok(request) => handle_request(&state, request, frame.body),
                     Err(error) => Err(error),
                 };
@@ -3019,6 +3076,19 @@ fn serve_daemon(socket: &Path) -> Result<()> {
             None
         }
     };
+    // 中継口も同じく、作れなければ警告だけ（remote の Captain の席が付かない・REMOTE-CHANNEL §2.1）。
+    let relay_gate = match relay::RelayGate::start(socket, &streams) {
+        Ok(gate) => {
+            if let Ok(mut state) = state.lock() {
+                state.relay = Some(gate.endpoint()?);
+            }
+            Some(gate)
+        }
+        Err(error) => {
+            eprintln!("necoder-remote-server: 中継口を作れない: {error:#}");
+            None
+        }
+    };
     let mut idle_since = Instant::now();
     let result = loop {
         match listener.accept() {
@@ -3071,6 +3141,7 @@ fn serve_daemon(socket: &Path) -> Result<()> {
     };
     streams.close_all();
     drop(cli_gate);
+    drop(relay_gate);
     let _cleanup = std::fs::remove_file(socket);
     result
 }
@@ -3366,6 +3437,9 @@ pub fn serve_remote_server_cli() -> Result<()> {
     if args.first().is_some_and(|command| command == "cli") {
         return run_remote_cli(&args[1..]);
     }
+    if args.first().is_some_and(|command| command == "relay") {
+        return relay::run_relay(&args[1..]);
+    }
     match args.as_slice() {
         [command] if command == "version" || command == "--version" => {
             println!("{SERVER_VERSION} protocol={PROTOCOL_VERSION}");
@@ -3386,7 +3460,7 @@ pub fn serve_remote_server_cli() -> Result<()> {
             serve_daemon(Path::new(socket))
         }
         _ => bail!(
-            "使い方: necoder-remote-server <serve --stdio | proxy --session ID | cli [PATH]... | version>"
+            "使い方: necoder-remote-server <serve --stdio | proxy --session ID | cli [PATH]... | relay --socket PATH --token TOKEN | version>"
         ),
     }
 }
@@ -3462,6 +3536,8 @@ struct EventSink {
     streams: Arc<StreamHub>,
     /// `ne` の open を接続元の GUI へ渡す時に刻む接続先（`ssh://user@host:port`）。空なら断る。
     authority: String,
+    /// stdio の中継（中継口の場所と、token ごとの手元のコマンド・REMOTE-CHANNEL §2.1）。
+    relays: Arc<relay::RelayTargets>,
 }
 
 impl EventSink {
@@ -3495,6 +3571,9 @@ impl EventSink {
                 if let Err(error) = spawned {
                     eprintln!("Remote SSH: `ne` のスレッドを起動できない: {error}");
                 }
+            }
+            ServerEvent::RelayOpen { relay, token } => {
+                self.relays.open(&self.streams, relay, token);
             }
         }
     }
@@ -3594,6 +3673,8 @@ fn gui_control_request(request: &serde_json::Value) -> Result<serde_json::Value>
 
 struct RpcClient {
     writer: Mutex<Box<dyn Write + Send>>,
+    /// Hello で知った中継口を覚える先（接続を張り直しても同じ物）。
+    events: Arc<EventSink>,
     pending: PendingResponses,
     next_request_id: AtomicU64,
     /// この接続で受信した総バイト数（reader スレッドが進める）。
@@ -3637,6 +3718,7 @@ impl RpcClient {
             received: received.clone(),
         };
         let reader_pending = pending.clone();
+        let events = event_sink.clone();
         thread::Builder::new()
             .name("necoder-remote-reader".to_string())
             .spawn(move || {
@@ -3679,6 +3761,7 @@ impl RpcClient {
             .expect("remote reader thread spawn");
         Arc::new(Self {
             writer: Mutex::new(writer),
+            events,
             pending,
             next_request_id: AtomicU64::new(1),
             received,
@@ -4144,7 +4227,9 @@ fn verify_hello(client: &RpcClient) -> Result<()> {
         Vec::new(),
     )?;
     let Response::Hello {
-        protocol_version, ..
+        protocol_version,
+        relay,
+        ..
     } = hello
     else {
         bail!("remote server returned invalid hello response");
@@ -4152,6 +4237,8 @@ fn verify_hello(client: &RpcClient) -> Result<()> {
     if protocol_version != PROTOCOL_VERSION {
         bail!("remote protocol mismatch: {protocol_version}");
     }
+    // 繋ぎ直すたびに覚え直す（daemon が作り直された・中継を知らない daemon に替わった）。
+    client.events.relays.set_endpoint(relay);
     Ok(())
 }
 
@@ -4629,7 +4716,9 @@ impl RemoteHost {
             Vec::new(),
         )?;
         let Response::Hello {
-            protocol_version, ..
+            protocol_version,
+            relay,
+            ..
         } = hello
         else {
             bail!("remote server returned invalid hello response");
@@ -4637,6 +4726,7 @@ impl RemoteHost {
         if protocol_version != PROTOCOL_VERSION {
             bail!("remote protocol mismatch: {protocol_version}");
         }
+        client.event_sink().relays.set_endpoint(relay);
         let (opened, _) = client.request(
             &Request::OpenProject {
                 path: to_remote_path(requested_root),
@@ -5152,6 +5242,10 @@ fn relay_forwarded(
 }
 
 impl Host for RemoteHost {
+    fn relay_to_local(&self, program: &str, args: &[String]) -> Option<StdioRelay> {
+        self.client.event_sink().relays.register(program, args)
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

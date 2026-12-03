@@ -4408,7 +4408,10 @@ const MCP_SOURCES: [acp_client::mcp::McpSource; 4] = [
 /// 出所の表示名。キーを literal で並べる（動的に組むと locales の書き忘れに気づけない）。
 fn mcp_source_label(source: acp_client::mcp::McpSource) -> String {
     match source {
-        acp_client::mcp::McpSource::Necoder => i18n::t!("settings.mcp_source_necoder"),
+        // Relay は席が組み立てて渡すだけで設定画面には出ない。出たら necoder の物として見せる。
+        acp_client::mcp::McpSource::Necoder | acp_client::mcp::McpSource::Relay => {
+            i18n::t!("settings.mcp_source_necoder")
+        }
         acp_client::mcp::McpSource::Codex => i18n::t!("settings.mcp_source_codex"),
         acp_client::mcp::McpSource::ClaudeCode => i18n::t!("settings.mcp_source_claude"),
         acp_client::mcp::McpSource::Cursor => i18n::t!("settings.mcp_source_cursor"),

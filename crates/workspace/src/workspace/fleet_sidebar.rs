@@ -562,12 +562,9 @@ impl Workspace {
         }
         self.chrome.captain_appointing = false;
         // 席（道具 = Captain 用の MCP・権限の問いは necoder が答える）と前置きを付けて前面へ（§5.8）。
-        // remote の統合先には席を付けられない（necoder の MCP を remote で動かせない）ので、席なしで話させずに知らせる。
-        if self.project_sessions.projects[index]
-            .worktree
-            .host()
-            .is_remote()
-        {
+        // remote の統合先は MCP を通り道で手元へ中継して席を付ける（§5.8 の 8）。中継できない（まだ繋がって
+        // いない・中継口を持たない古い remote-server）なら、席なしで話させずに理由を知らせる。
+        if self.captain_seat_policy(index).is_none() {
             let accent = self.accent();
             self.push_toast(
                 SharedString::from(i18n::t!("captain.remote_unsupported")),
@@ -2328,6 +2325,115 @@ mod tests {
                     .iter()
                     .any(|toast| toast.text.as_ref() == i18n::t!("captain.remote_unsupported")),
                 "使えない理由を知らせる"
+            );
+        });
+        if let Err(error) = std::fs::remove_dir_all(&base) {
+            eprintln!("一時ディレクトリを消せない: {error}");
+        }
+    }
+
+    /// remote の統合先でも、通り道で MCP を手元へ中継できれば席を付けて任命できる（FLEET-V2 §5.8 の 8）。
+    /// エージェントへ渡すのは接続先の `relay`（`McpSource::Relay`＝remote のセッションにも渡る）で、手元で起きるのは
+    /// `necoder mcp --captain --remote-repository=<id> <接続先の root>`。⌘0 はトーストで断らずに会話を開く。
+    #[gpui::test]
+    fn a_remote_integration_that_can_relay_gets_a_seated_captain(cx: &mut gpui::TestAppContext) {
+        use crate::workspace::tests::RenderAuditHost;
+        let base = std::env::temp_dir().join(format!(
+            "necoder_fleet_remote_relay_captain_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("main");
+        std::fs::create_dir_all(&root).unwrap();
+        let settings_path = base.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"onboarded":true,"agent_prewarm":false,"captain_agent":"Claude Code"}"#,
+        )
+        .unwrap();
+        cx.update(|cx| settings::init(Some(settings_path), None, cx));
+        let relay = host::StdioRelay {
+            program: "/home/me/.local/share/necoder/remote/servers/v/necoder-remote-server"
+                .to_string(),
+            args: vec![
+                "relay".to_string(),
+                "--socket".to_string(),
+                "/tmp/necoder-remote-1000-v-p4/abc.relay".to_string(),
+                "--token".to_string(),
+                "t0ken".to_string(),
+            ],
+        };
+        let audit = Arc::new(RenderAuditHost::with_relay(relay.clone()));
+        let remote: Arc<dyn Host> = audit.clone();
+        let sources = vec![ProjectSource::new(remote, root.clone())];
+        let (workspace, cx) =
+            cx.add_window_view(|_, cx| Workspace::new_sources(sources, Theme::dark(), None, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            workspace.project_sessions.projects[0]
+                .task_space
+                .repository_id = "ssh://me@box:/srv/repo/.git".to_string();
+            workspace.switch_project(0, window, cx);
+            let seat = workspace
+                .captain_seat_policy(0)
+                .expect("中継できれば席を付けられる");
+            let server = &seat.mcp_servers[0];
+            assert_eq!(
+                server.name, "necoder",
+                "道具の名前（mcp__necoder__*）は手元と同じ"
+            );
+            assert_eq!(server.source, acp_client::mcp::McpSource::Relay);
+            assert_eq!(
+                server.transport,
+                acp_client::mcp::McpTransport::Stdio {
+                    command: relay.program.clone(),
+                    args: relay.args.clone(),
+                    env: std::collections::BTreeMap::new(),
+                }
+            );
+            let (program, args) = audit.relayed().expect("手元のコマンドを登録した");
+            assert_eq!(
+                program,
+                std::env::current_exe().unwrap().display().to_string()
+            );
+            assert_eq!(
+                args,
+                vec![
+                    "mcp".to_string(),
+                    "--captain".to_string(),
+                    "--remote-repository=ssh://me@box:/srv/repo/.git".to_string(),
+                    root.display().to_string(),
+                ]
+            );
+            assert_eq!(
+                seat.allowed_tools,
+                crate::workspace::CAPTAIN_MCP_TOOLS
+                    .iter()
+                    .map(|tool| tool.to_string())
+                    .collect::<Vec<_>>(),
+                "席の決まりは手元と同じ"
+            );
+            workspace.focus_captain(&FocusCaptain, window, cx);
+            assert!(
+                !workspace
+                    .notifications
+                    .toasts
+                    .iter()
+                    .any(|toast| toast.text.as_ref() == i18n::t!("captain.remote_unsupported")),
+                "中継できる時は断らない"
+            );
+            let panel = workspace.project_sessions.sessions[0].agent_panel.read(cx);
+            assert!(
+                panel
+                    .seat_thread(crate::workspace::captain::CAPTAIN_SEAT)
+                    .is_some(),
+                "⌘0 で席の付いた Captain の会話ができる"
             );
         });
         if let Err(error) = std::fs::remove_dir_all(&base) {

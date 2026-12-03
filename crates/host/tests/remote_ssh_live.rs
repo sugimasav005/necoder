@@ -662,3 +662,68 @@ fn proc_jiffies_script() -> String {
      done; echo $total"
         .to_string()
 }
+
+/// REMOTE-CHANNEL §2.1 / R11: 接続先のプロセスの stdio が、通り道の中継で手元のコマンド（ここでは `cat`）に繋がる。
+/// remote の Captain の MCP と同じ道（接続先で `necoder-remote-server relay` を daemon の子として起こす）。
+/// ssh を落として繋ぎ直しても、切れている間に書いた分が欠けずに往復する。
+#[cfg(unix)]
+#[test]
+fn remote_ssh_relays_stdio_to_a_local_command() {
+    use std::io::{BufRead as _, Write as _};
+
+    let Some(uri) = test_uri() else {
+        return;
+    };
+    let remote = connect(&uri);
+    let relay = remote
+        .relay_to_local("cat", &[])
+        .expect("配備した remote-server の daemon は中継口を持つ");
+    println!("relay: {} {:?}", relay.program, relay.args);
+    let spec = CommandSpec::new(&relay.program, remote.root()).args(relay.args.clone());
+    let mut process = remote
+        .spawn_process(&spec)
+        .expect("接続先で relay を起こせる");
+    let mut stdin = process.take_stdin().expect("stdin");
+    let mut stdout = std::io::BufReader::new(process.take_stdout().expect("stdout"));
+    let mut line = String::new();
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1}\n")
+        .expect("書ける");
+    stdin.flush().expect("flush");
+    stdout.read_line(&mut line).expect("読める");
+    assert_eq!(
+        line.trim_end(),
+        "{\"jsonrpc\":\"2.0\",\"id\":1}",
+        "手元の cat が返す"
+    );
+
+    let generation = remote.debug_reconnect_generation();
+    remote.debug_drop_connection();
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2}\n")
+        .expect("切れていても書ける");
+    stdin.flush().expect("flush");
+    // 何か 1 つ request を通して繋ぎ直させる（heartbeat を待たない）。
+    read_with_retry(&remote, &remote.root().join("README.md"));
+    assert!(
+        remote.debug_reconnect_generation() > generation,
+        "繋ぎ直した"
+    );
+    line.clear();
+    stdout.read_line(&mut line).expect("繋ぎ直した後も読める");
+    assert_eq!(
+        line.trim_end(),
+        "{\"jsonrpc\":\"2.0\",\"id\":2}",
+        "切れている間の分も届く"
+    );
+
+    drop(stdin);
+    let started = Instant::now();
+    while process.is_alive() && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !process.is_alive(),
+        "stdin を閉じれば手元の cat も接続先の relay も終わる"
+    );
+}
