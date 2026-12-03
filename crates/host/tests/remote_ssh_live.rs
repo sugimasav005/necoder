@@ -62,6 +62,17 @@ fn out_of_band_ssh(uri: &str, remote_command: &str) {
     println!("out-of-band ssh [{remote_command}] -> {status}");
 }
 
+/// この接続の remote-server（proxy・daemon・中継）だけに当たる `pkill -f` の型。session id の先頭 40 桁は
+/// proxy の引数にも daemon / 中継のソケットのパスにも入る。先頭の 1 文字を `[x]` にして、pkill を動かす
+/// 接続先の `sh -c '…'` 自身の引数には当たらないようにする（自分の親を殺さない）。
+fn session_kill_pattern(remote: &RemoteHost) -> String {
+    let session = remote
+        .debug_session_id()
+        .expect("SSH の接続には session id がある");
+    let prefix = &session[..40];
+    format!("[{}]{}", &prefix[..1], &prefix[1..])
+}
+
 /// 接続断からの回復にわずかな時間がかかることがあるので、read を短くリトライする。
 fn read_with_retry(remote: &RemoteHost, path: &std::path::Path) -> host::FileContent {
     let mut last_error = None;
@@ -418,15 +429,23 @@ fn remote_ssh_reconnects_after_server_kill() {
     let remote = connect(&uri);
     let lib = remote.root().join("src/lib.rs");
     let before = remote.read_file(&lib).expect("最初の read");
+    let generation = remote.debug_reconnect_generation();
 
-    // remote の server プロセス（daemon + proxy）を別チャネルで kill
-    out_of_band_ssh(&uri, "pkill -f necoder-remote-server || true");
-    println!("remote server を kill した");
+    // この試験の接続の server プロセス（daemon + proxy）だけを別チャネルで kill する。
+    // `pkill -f necoder-remote-server` だと、同じ接続先に繋いでいる別の necoder（手元と同じ機械を接続先に
+    // した時は人間の GUI の ssh まで＝bootstrap の文字列を含む）を巻き込む（2026-12-03 に実際に起きた）。
+    let pattern = session_kill_pattern(&remote);
+    out_of_band_ssh(&uri, &format!("pkill -f '{pattern}' || true"));
+    println!("remote server を kill した（{pattern}）");
     std::thread::sleep(Duration::from_millis(500));
 
     // 再接続で新しい daemon が立ち上がり project を開き直す（scoped_request が OpenProject 再送）
     let after = read_with_retry(&remote, &lib);
     assert_eq!(after.bytes, before.bytes, "server 再起動後も内容を読める");
+    assert!(
+        remote.debug_reconnect_generation() > generation,
+        "型がこの接続の server に当たって、繋ぎ直した（当たらずに素通りしていない）"
+    );
 }
 
 #[test]

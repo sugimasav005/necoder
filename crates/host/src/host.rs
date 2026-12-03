@@ -4763,6 +4763,17 @@ impl RemoteHost {
         }
     }
 
+    /// 障害注入テスト用: この接続の session id（64 桁の hex）。SSH host のときだけ `Some`。
+    /// 接続先の proxy は `proxy --session <id>`、daemon は `daemon --socket <置き場>/<id の先頭 40 桁>.sock`、
+    /// 中継は `relay --socket <同じ置き場>/<id の先頭 40 桁>.relay` で起きるので、先頭 40 桁でこの接続の
+    /// remote-server だけを選べる（同じ接続先の別の necoder の接続を巻き込まない）。
+    #[doc(hidden)]
+    pub fn debug_session_id(&self) -> Option<String> {
+        self.connector
+            .as_ref()
+            .map(|connector| connector.session().to_string())
+    }
+
     /// 障害注入テスト用: これまでに接続を張り直した回数。0 = 一度も再接続していない。
     /// 「復帰したのは張り直したからか、たまたま元の接続が生きていたからか」を切り分ける。
     #[doc(hidden)]

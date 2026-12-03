@@ -4645,3 +4645,8 @@
   - 中継が運ぶのは program と args だけで env は運ばない。手元のコマンドは GUI の環境を継ぐ（台帳・GUI のソケットも GUI と同じ）。試験で隔離する時は `/usr/bin/env NAME=… <necoder> …` を登録する
   - 中継の 1 行目（token と答え）は 1 byte ずつ読む（`read_line_unbuffered`）。BufReader で読むと後ろの MCP のバイトを食う（bootstrap の `read` と同じ罠）
 - 次: GUI の ⌘0 から remote の統合先で任命して話す実機確認（ユーザー）・Docker の実 SSH 試験に Captain を載せる（Claude Code の認証をコンテナに入れる要がある）・Codex の remote の席・`fleet_review_task` を remote でも（GUI に頼んで接続先の git で）
+
+## 2026-12-03 — live 試験の server kill が、同じ接続先の別の necoder を巻き込まないようにする
+- やったこと: `remote_ssh_reconnects_after_server_kill` の `pkill -f necoder-remote-server` を、その試験の接続の session id の先頭 40 桁（proxy の `--session`・daemon / 中継のソケットのパスに入る）だけに絞った。型の先頭 1 文字は `[x]` にして、pkill を動かす接続先の `sh -c` 自身に当たらないようにした。session id は `RemoteHost::debug_session_id()`（doc(hidden)・SSH host のみ）。当たらずに素通りしないよう「繋ぎ直した」（`debug_reconnect_generation` が増えた）ことも確かめる
+- 検証: 手元と同じ機械をユーザー権限の sshd（127.0.0.1:22422）で接続先にして、別の session の本物の daemon と、GUI の `ssh … gpu_ubuntu` を傍観者に置いたまま server kill の試験 → 緑・傍観者は 2 つとも生存・試験を走らせた shell も無事。live 試験 12 本も全部緑（crud は試験台の sample に TODO を戻して再実行）
+- 残り: `scripts/test-remote-ssh-wsl.ps1` の準備と片付け（85・153 行目）は WSL の中で `pkill -u <uid> -f necoder-remote-server` を打つので、同じ WSL に繋いでいる GUI の daemon を巻き込みうる（試験の中ではなくスクリプトの前後。今回は触っていない）
