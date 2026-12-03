@@ -549,8 +549,8 @@ Captain が実行中ならターン終了で未読を確かめて続けて渡す
 Captain のスレッドは necoder が「席」として扱う。席は AgentPanel の汎用機能（`SeatPolicy`・Fleet を知らない）で、
 workspace が Captain 用の中身を詰めて渡す。
 
-1. **道具 = Captain 用の MCP だけ**。セッション開始時に `necoder mcp --captain <統合先>` を渡し、他の MCP を
-   持ち込ませない。止め方はエージェントごとに違い、`acp_client::preset::restrict_mcp_to` に閉じ込めてある:
+1. **道具 = Captain 用の MCP だけ**。セッション開始時に `necoder mcp --captain <統合先>` を渡し（remote の統合先は
+   通り道の中継・8）、他の MCP を持ち込ませない。止め方はエージェントごとに違い、`acp_client::preset::restrict_mcp_to` に閉じ込めてある:
    **Codex** は codex-acp が Codex 自身の設定（`~/.codex/config.toml`・computer-use など）の MCP サーバも立ち上げるので
    （*2026-09-25* 偽のサーバで確認）、ACP の mcpServers は空にし、`CODEX_CONFIG` で necoder の分
    （`default_tools_approval_mode = "approve"`）と「止める」指定（登録済みの名前に `enabled = false`）を一緒に渡す
@@ -574,10 +574,31 @@ workspace が Captain 用の中身を詰めて渡す。
 5. **席はスレッドの名前ではなく席に付く**。⌘0 と wake が選んだスレッドに付け、同じパネルの他のスレッドからは外す。
    Captain スレッドを改名したら席と前置きを外す（普通のスレッドに戻る。次の ⌘0 で新しい Captain ができる）。
 6. 席が付く前から走っていたセッションは、次の送信で席の決まり（モード・MCP）を持って立ち上げ直す（会話は `session/load` で引き継ぐ）。
-7. **remote の統合先には席を付けられないので Captain を作らない**（*2026-12-03*）。MCP の子プロセスはエージェントと同じ host で
-   動くが、`necoder mcp --captain` は手元の台帳と GUI のソケットを読む。以前は席なしの Captain を作っていて、fleet 道具が無いまま
-   「necoder の MCP サーバが接続されていない」と答えた（権限モードの固定も効かない）。⌘0 はトースト（`captain.remote_unsupported`）で
-   理由を知らせ、wake も届けない。remote で席を付けるには MCP を通り道（REMOTE-CHANNEL）で手元へ戻す仕組みが要る（未着手）。
+7. **席を付けられない統合先には Captain を作らない**（*2026-12-03*）。MCP の子プロセスはエージェントと同じ host で
+   動くが、`necoder mcp --captain` は手元の台帳と GUI のソケットを読む。以前は remote の統合先に席なしの Captain を作っていて、
+   fleet 道具が無いまま「necoder の MCP サーバが接続されていない」と答えた（権限モードの固定も効かない）。今は 8 の中継で
+   remote にも席を付ける。中継できない時（まだ繋がっていない・中継口を持たない古い remote-server）だけ、⌘0 はトースト
+   （`captain.remote_unsupported`）で理由を知らせ、wake も届けない（`ensure_captain_thread` が `None`）。
+8. **remote の統合先は MCP を通り道で手元へ中継する**（*2026-12-03*・REMOTE-CHANNEL §2.1）。エージェントへ渡すのは接続先の
+   `necoder-remote-server relay --socket <中継口> --token <t>`（`McpSource::Relay`＝remote のセッションにも渡る MCP）。
+   手元で起きるのは `necoder mcp --captain --remote-repository=<統合先の repository id> <接続先の root>`（`Profile::RemoteCaptain`）。
+   - 席の決まりは手元と同じ: サーバの名前は `necoder`（道具は `mcp__necoder__fleet_*`）・`restrict_mcp_to`（Claude Code は
+     strictMcpConfig + settingSources 空 + claude.ai のコネクタを止める・Codex は `CODEX_CONFIG`）・権限モードの固定・
+     necoder が許可の問いに答える（編集・shell・他の道具は拒否）・見張り
+   - 台帳は手元にあるので fleet 道具は同じ。台帳を引く repository id は手元の git で決められない（root は接続先のパス）ので、
+     GUI が決めた `TaskSpace::repository_id`（`ssh://<host>:<接続先の .git>`）を引数で渡す。`fleet_list_tasks` はその id で絞り、
+     `fleet_propose_tasks` は案の `repository_id` に使い、GUI に頼む時も `repository` を添えて統合先を id で探す（手元の同じ
+     パスと取り違えない）
+   - **手元のファイルと git を前提にする道具は出さない**: `list_files` `read_file` `search` `git_status`（接続先のファイルは
+     手元から読めない。読むのはエージェント自身の組み込みの Read / Grep）と `fleet_review_task`（手元の git で merge を試す）。
+     名前で呼ばれたら理由付きで断る
+   - 中継の token は同じコマンドなら使い回す（席の定義が変わらない＝付け直しでセッションを立ち上げ直さない）。起動時の
+     `resume_captains` も remote の統合先を除かない（中継できなければ 7 のとおり何もしない）
+   - 確かめたこと（2026-12-03・実 SSH・Claude Code）: 最初のターンで ToolSearch → `fleet_list_tasks` → `fleet_propose_tasks`、
+     案は手元の台帳に届いた。Bash・Edit は拒否、接続先の `.mcp.json` のサーバは起動されなかった（REMOTE-CHANNEL R11）
+   - 残り: GUI の ⌘0 から remote の統合先で任命して話す実機確認・Codex の remote の席（`CODEX_CONFIG` は接続先のエージェントの
+     env に載るはずだが未確認）・`fleet_review_task` を remote でも（GUI に頼んで接続先の git で merge を試す）・
+     切れている間に呼んだ道具がエージェント側の MCP の時間切れに当たる時の扱い
 
 ### 5.9 前置き（役割・現況・直近の采配）
 

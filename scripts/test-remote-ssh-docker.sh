@@ -92,7 +92,9 @@ fi
 
 # 同じ workspace version の途中で wire protocol / remote CLI が変わることもある。target 名だけで
 # 拾った古い artifact を使うと、client が配備後の version 検査で落ちるので source より古ければ再生成。
-if [ -f "$server_binary" ] && { [ "$repo_root/crates/host/src/host.rs" -nt "$server_binary" ] || [ "$repo_root/crates/host/Cargo.toml" -nt "$server_binary" ]; }; then
+# host.rs だけでなく crates/host/src の全部を見る（中継 relay.rs・server_stream.rs も server の中身。
+# 中継を知らない古い server だと remote_ssh_relays_stdio_to_a_local_command が落ちる・REMOTE-CHANNEL §2.1）。
+if [ -f "$server_binary" ] && [ -n "$(find "$repo_root/crates/host/src" "$repo_root/crates/host/Cargo.toml" -newer "$server_binary" -print 2>/dev/null | head -n 1)" ]; then
     echo "==> Cached $target artifact is older than host sources; rebuilding"
     server_binary=''
 fi

@@ -62,6 +62,17 @@ fn out_of_band_ssh(uri: &str, remote_command: &str) {
     println!("out-of-band ssh [{remote_command}] -> {status}");
 }
 
+/// この接続の remote-server（proxy・daemon・中継）だけに当たる `pkill -f` の型。session id の先頭 40 桁は
+/// proxy の引数にも daemon / 中継のソケットのパスにも入る。先頭の 1 文字を `[x]` にして、pkill を動かす
+/// 接続先の `sh -c '…'` 自身の引数には当たらないようにする（自分の親を殺さない）。
+fn session_kill_pattern(remote: &RemoteHost) -> String {
+    let session = remote
+        .debug_session_id()
+        .expect("SSH の接続には session id がある");
+    let prefix = &session[..40];
+    format!("[{}]{}", &prefix[..1], &prefix[1..])
+}
+
 /// 接続断からの回復にわずかな時間がかかることがあるので、read を短くリトライする。
 fn read_with_retry(remote: &RemoteHost, path: &std::path::Path) -> host::FileContent {
     let mut last_error = None;
@@ -418,15 +429,23 @@ fn remote_ssh_reconnects_after_server_kill() {
     let remote = connect(&uri);
     let lib = remote.root().join("src/lib.rs");
     let before = remote.read_file(&lib).expect("最初の read");
+    let generation = remote.debug_reconnect_generation();
 
-    // remote の server プロセス（daemon + proxy）を別チャネルで kill
-    out_of_band_ssh(&uri, "pkill -f necoder-remote-server || true");
-    println!("remote server を kill した");
+    // この試験の接続の server プロセス（daemon + proxy）だけを別チャネルで kill する。
+    // `pkill -f necoder-remote-server` だと、同じ接続先に繋いでいる別の necoder（手元と同じ機械を接続先に
+    // した時は人間の GUI の ssh まで＝bootstrap の文字列を含む）を巻き込む（2026-12-03 に実際に起きた）。
+    let pattern = session_kill_pattern(&remote);
+    out_of_band_ssh(&uri, &format!("pkill -f '{pattern}' || true"));
+    println!("remote server を kill した（{pattern}）");
     std::thread::sleep(Duration::from_millis(500));
 
     // 再接続で新しい daemon が立ち上がり project を開き直す（scoped_request が OpenProject 再送）
     let after = read_with_retry(&remote, &lib);
     assert_eq!(after.bytes, before.bytes, "server 再起動後も内容を読める");
+    assert!(
+        remote.debug_reconnect_generation() > generation,
+        "型がこの接続の server に当たって、繋ぎ直した（当たらずに素通りしていない）"
+    );
 }
 
 #[test]
@@ -661,4 +680,69 @@ fn proc_jiffies_script() -> String {
        total=$((total + ${1:-0} + ${2:-0})); \
      done; echo $total"
         .to_string()
+}
+
+/// REMOTE-CHANNEL §2.1 / R11: 接続先のプロセスの stdio が、通り道の中継で手元のコマンド（ここでは `cat`）に繋がる。
+/// remote の Captain の MCP と同じ道（接続先で `necoder-remote-server relay` を daemon の子として起こす）。
+/// ssh を落として繋ぎ直しても、切れている間に書いた分が欠けずに往復する。
+#[cfg(unix)]
+#[test]
+fn remote_ssh_relays_stdio_to_a_local_command() {
+    use std::io::{BufRead as _, Write as _};
+
+    let Some(uri) = test_uri() else {
+        return;
+    };
+    let remote = connect(&uri);
+    let relay = remote
+        .relay_to_local("cat", &[])
+        .expect("配備した remote-server の daemon は中継口を持つ");
+    println!("relay: {} {:?}", relay.program, relay.args);
+    let spec = CommandSpec::new(&relay.program, remote.root()).args(relay.args.clone());
+    let mut process = remote
+        .spawn_process(&spec)
+        .expect("接続先で relay を起こせる");
+    let mut stdin = process.take_stdin().expect("stdin");
+    let mut stdout = std::io::BufReader::new(process.take_stdout().expect("stdout"));
+    let mut line = String::new();
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1}\n")
+        .expect("書ける");
+    stdin.flush().expect("flush");
+    stdout.read_line(&mut line).expect("読める");
+    assert_eq!(
+        line.trim_end(),
+        "{\"jsonrpc\":\"2.0\",\"id\":1}",
+        "手元の cat が返す"
+    );
+
+    let generation = remote.debug_reconnect_generation();
+    remote.debug_drop_connection();
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2}\n")
+        .expect("切れていても書ける");
+    stdin.flush().expect("flush");
+    // 何か 1 つ request を通して繋ぎ直させる（heartbeat を待たない）。
+    read_with_retry(&remote, &remote.root().join("README.md"));
+    assert!(
+        remote.debug_reconnect_generation() > generation,
+        "繋ぎ直した"
+    );
+    line.clear();
+    stdout.read_line(&mut line).expect("繋ぎ直した後も読める");
+    assert_eq!(
+        line.trim_end(),
+        "{\"jsonrpc\":\"2.0\",\"id\":2}",
+        "切れている間の分も届く"
+    );
+
+    drop(stdin);
+    let started = Instant::now();
+    while process.is_alive() && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !process.is_alive(),
+        "stdin を閉じれば手元の cat も接続先の relay も終わる"
+    );
 }

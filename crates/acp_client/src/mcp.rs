@@ -29,6 +29,10 @@ pub enum McpSource {
     ClaudeCode,
     /// `~/.cursor/mcp.json` の `mcpServers`。
     Cursor,
+    /// necoder が Remote SSH の通り道で手元へ中継するサーバ（remote の Captain の席・REMOTE-CHANNEL §2.1）。
+    /// コマンドは**接続先にある** `necoder-remote-server relay …` なので、remote のセッションにも渡せる。
+    /// 設定画面には出ない（席が組み立てて渡すだけ）。
+    Relay,
 }
 
 impl McpSource {
@@ -39,12 +43,19 @@ impl McpSource {
             McpSource::Codex => "codex",
             McpSource::ClaudeCode => "claude",
             McpSource::Cursor => "cursor",
+            McpSource::Relay => "relay",
         }
     }
 
     /// necoder 自身の設定に書かれたものか（＝既定で有効にしてよいか）。
     pub fn is_own(self) -> bool {
-        matches!(self, McpSource::Necoder)
+        matches!(self, McpSource::Necoder | McpSource::Relay)
+    }
+
+    /// コマンドがエージェントと同じ host にあるか。手元の設定・発見したものは手元のコマンドなので、
+    /// remote のセッションには渡せない（[`to_acp_servers`]）。
+    pub fn runs_on_agent_host(self) -> bool {
+        matches!(self, McpSource::Relay)
     }
 }
 
@@ -238,6 +249,7 @@ pub fn resolve(
 ///
 /// `remote` はセッションのホストがリモートか。リモートでは stdio を落とす — コマンドは接続元
 /// （このマシン）のパスで、リモートのエージェントが起動しても別物か存在しないかのどちらかになる。
+/// 例外は通り道の中継（[`McpSource::Relay`]）で、コマンドは接続先にある。
 pub fn to_acp_servers(
     servers: &[McpServerConfig],
     capabilities: &v1::McpCapabilities,
@@ -266,7 +278,7 @@ fn to_acp_server(
     };
     match &server.transport {
         McpTransport::Stdio { command, args, env } => {
-            if remote {
+            if remote && !server.source.runs_on_agent_host() {
                 return Err(McpSkipReason::RemoteStdio);
             }
             let env = expand_pairs(env)?
@@ -834,6 +846,19 @@ startup_timeout_sec = 120
         let (passed, skipped) = to_acp_servers(&servers, &capabilities(true, true), true);
         assert!(passed.is_empty());
         assert_eq!(skipped[0].1, McpSkipReason::RemoteStdio);
+    }
+
+    /// 通り道の中継（remote の Captain の席）はコマンドが接続先にあるので、remote のセッションにも渡す。
+    #[test]
+    fn remote_sessions_keep_the_relayed_server() {
+        let mut relayed = server(
+            "necoder",
+            stdio("/home/me/.local/share/necoder/remote/servers/x/necoder-remote-server"),
+        );
+        relayed.source = McpSource::Relay;
+        let (passed, skipped) = to_acp_servers(&[relayed], &capabilities(false, false), true);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(passed.len(), 1);
     }
 
     #[test]

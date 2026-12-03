@@ -15,7 +15,15 @@
 //! ```
 //! 引数: エージェントの表示名・練習用 repo・prompt のファイル。necoder の本体は `NECODER_BIN`（既定は
 //! `target/debug/necoder`）。課金されるので CI では回さない。練習用 repo と隔離した台帳だけを触る。
+//!
+//! **remote の統合先**（FLEET-V2 §5.8 の 8・REMOTE-CHANNEL §2.1）: `PROBE_REMOTE=ssh://<host>/<repo>` を付けると
+//! Remote SSH の通り道で繋ぎ、エージェントは接続先で（daemon の子として）起き、席の MCP は接続先の
+//! `necoder-remote-server relay …` → 通り道 → 手元の `necoder mcp --captain --remote-repository=<id> <root>` になる
+//! （GUI の席と同じ `Host::relay_to_local`）。このとき「練習用 repo」の引数は使わない。`PROBE_REMOTE_SERVER` で
+//! 接続先の remote-server を指す（既定 `necoder-remote-server`）。`PROBE_REPOSITORY` で台帳の repository id
+//! （既定 `<host id>:<接続先の git の共通ディレクトリ>` = GUI と同じ形）。
 use acp_client::{AgentEvent, SessionCommand, SessionPreferences, ToolCallKind};
+use host::Host as _;
 use futures::StreamExt as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -62,7 +70,16 @@ fn main() {
     let necoder = std::env::var("NECODER_BIN").unwrap_or_else(|_| "target/debug/necoder".to_string());
     let necoder = std::fs::canonicalize(&necoder).expect("necoder の本体が無い");
 
-    let host = host::LocalHost::shared();
+    let remote = std::env::var("PROBE_REMOTE").ok().map(|uri| {
+        let project = host::SshProject::parse(&uri).expect("SSH URI");
+        let server =
+            std::env::var("PROBE_REMOTE_SERVER").unwrap_or_else(|_| "necoder-remote-server".to_string());
+        host::RemoteHost::connect_ssh(&project, &server).expect("Remote SSH で繋がる")
+    });
+    let (host, repo): (Arc<dyn host::Host>, PathBuf) = match &remote {
+        Some(remote) => (remote.clone(), remote.root().to_path_buf()),
+        None => (host::LocalHost::shared(), repo),
+    };
     let kind = acp_client::AgentKind::by_label(&label).expect("未知のエージェント");
     let command = kind
         .resolve_command_on(host.as_ref(), repo.clone(), None, acp_client::registry::load_cached().as_ref())
@@ -87,11 +104,8 @@ fn main() {
         mode,
         ..SessionPreferences::default()
     };
-    // 本番の席と同じ関数で、necoder の MCP だけを持たせる（他の MCP の持ち込みを止める）。
-    acp_client::preset::restrict_mcp_to(
-        &mut preferences,
-        kind.id,
-        vec![acp_client::mcp::McpServerConfig {
+    let server = match &remote {
+        None => acp_client::mcp::McpServerConfig {
             name: "necoder".to_string(),
             source: acp_client::mcp::McpSource::Necoder,
             enabled: true,
@@ -100,7 +114,45 @@ fn main() {
                 args: vec!["mcp".to_string(), "--captain".to_string(), repo.display().to_string()],
                 env,
             },
-        }],
+        },
+        Some(remote) => {
+            let repository = std::env::var("PROBE_REPOSITORY").unwrap_or_else(|_| {
+                let spec = host::CommandSpec::new("git", &repo)
+                    .args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+                let output = remote.run_command(&spec).expect("接続先の git");
+                format!("{}:{}", remote.id(), String::from_utf8_lossy(&output.stdout).trim())
+            });
+            println!("repository={repository}");
+            // 手元のコマンド。隔離した台帳とソケットは env で渡す（中継は program と args だけを運ぶ）。
+            let mut args: Vec<String> = env.iter().map(|(name, value)| format!("{name}={value}")).collect();
+            args.extend([
+                necoder.display().to_string(),
+                "mcp".to_string(),
+                "--captain".to_string(),
+                format!("--remote-repository={repository}"),
+                repo.display().to_string(),
+            ]);
+            let relay = host
+                .relay_to_local("/usr/bin/env", &args)
+                .expect("中継口を持つ remote-server に繋がっている");
+            println!("relay: {} {:?}", relay.program, relay.args);
+            acp_client::mcp::McpServerConfig {
+                name: "necoder".to_string(),
+                source: acp_client::mcp::McpSource::Relay,
+                enabled: true,
+                transport: acp_client::mcp::McpTransport::Stdio {
+                    command: relay.program,
+                    args: relay.args,
+                    env: BTreeMap::new(),
+                },
+            }
+        }
+    };
+    // 本番の席と同じ関数で、necoder の MCP だけを持たせる（他の MCP の持ち込みを止める）。
+    acp_client::preset::restrict_mcp_to(
+        &mut preferences,
+        kind.id,
+        vec![server],
         &acp_client::mcp::codex_configured_server_names(),
     );
     println!("mcpServers={} preset.env={:?}", preferences.mcp_servers.len(), preferences.preset.env.keys().collect::<Vec<_>>());

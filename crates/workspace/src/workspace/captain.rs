@@ -234,24 +234,43 @@ impl Workspace {
         self.integration_slot_for(repository)
     }
 
-    /// Captain の席の決まり（§5.8）。remote の統合先は `None`（MCP の子プロセスはエージェントと同じ
-    /// host で動くので、手元の necoder を渡せない）。席の無い Captain は作らない（[`Self::ensure_captain_thread`]）。
-    fn captain_seat_policy(&self, integration: usize) -> Option<agent_panel::SeatPolicy> {
+    /// Captain の席の決まり（§5.8）。道具は `necoder mcp --captain <統合先>` だけ。
+    ///
+    /// remote の統合先（§5.8 の 8）: MCP の子プロセスはエージェントと同じ host（接続先）で起きるので、手元の
+    /// `necoder mcp --captain --remote-repository=<id> <接続先の root>` を Remote SSH の通り道で中継する
+    /// （REMOTE-CHANNEL §2.1）。エージェントへ渡すのは接続先の `necoder-remote-server relay …`。中継できない
+    /// （まだ繋がっていない・中継口を持たない古い remote-server）なら `None` で、席の無い Captain は作らない
+    /// （[`Self::ensure_captain_thread`]）。通信はしない（UI スレッドから呼ぶ）。
+    pub(crate) fn captain_seat_policy(&self, integration: usize) -> Option<agent_panel::SeatPolicy> {
         let slot = self.project_sessions.projects.get(integration)?;
-        if slot.worktree.host().is_remote() {
-            return None;
-        }
-        let exe = std::env::current_exe().ok()?;
+        let exe = std::env::current_exe().ok()?.display().to_string();
         let root = slot.worktree.root().display().to_string();
+        let host = slot.worktree.host();
+        let (source, command, args) = if host.is_remote() {
+            let local_args = vec![
+                "mcp".to_string(),
+                "--captain".to_string(),
+                format!("--remote-repository={}", slot.repository_key()),
+                root,
+            ];
+            let relay = host.relay_to_local(&exe, &local_args)?;
+            (acp_client::mcp::McpSource::Relay, relay.program, relay.args)
+        } else {
+            (
+                acp_client::mcp::McpSource::Necoder,
+                exe,
+                vec!["mcp".to_string(), "--captain".to_string(), root],
+            )
+        };
         Some(agent_panel::SeatPolicy {
             id: CAPTAIN_SEAT,
             mcp_servers: vec![acp_client::mcp::McpServerConfig {
                 name: "necoder".to_string(),
-                source: acp_client::mcp::McpSource::Necoder,
+                source,
                 enabled: true,
                 transport: acp_client::mcp::McpTransport::Stdio {
-                    command: exe.display().to_string(),
-                    args: vec!["mcp".to_string(), "--captain".to_string(), root],
+                    command,
+                    args,
                     env: std::collections::BTreeMap::new(),
                 },
             }],
@@ -263,7 +282,7 @@ impl Workspace {
 
     /// Captain の席のスレッドを用意する（席 → 名前の順で探し、無ければ作る）。席の決まりと前置きを付ける。
     /// Captain のエージェントを替えていたら、前の Captain は名前を変えて普通のスレッドに退かせ、新しい席を作る
-    /// （前の会話は残る・§5.7 の交代）。未任命・統合先の panel が無い・席を付けられない（remote の統合先）なら `None`。
+    /// （前の会話は残る・§5.7 の交代）。未任命・統合先の panel が無い・席を付けられない（中継できない remote の統合先）なら `None`。
     ///
     /// 席の無い Captain は作らない: fleet 道具（necoder の MCP）が無いので「fleet 道具が見つからない」と答えるしかなく、
     /// 権限モードの固定も効かない（2026-12-03・remote の統合先で任命した Captain がそう答えた）。
@@ -479,7 +498,7 @@ impl Workspace {
             .project_sessions
             .projects
             .iter()
-            .filter(|slot| slot.task_space.is_integration() && !slot.worktree.host().is_remote())
+            .filter(|slot| slot.task_space.is_integration())
             .map(|slot| slot.repository_key().to_string())
             .collect();
         for repository in repositories {

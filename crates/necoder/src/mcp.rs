@@ -15,43 +15,86 @@ use std::path::{Path, PathBuf};
 /// どの道具を出すか。`Captain` は Captain の席（FLEET-V2 §5.8）に necoder が自動で渡す版で、
 /// 書く道具・Task を直接切る道具・phase を書き換える道具・待つ道具・integrate を出さない。
 /// 逆に Captain の席だけの道具（承認待ちへの推薦 `fleet_recommend`・§5.5）は `Full` に出さない。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Profile {
     Full,
     Captain,
+    /// remote の統合先の Captain（`--captain --remote-repository=<id> <remote の root>`・FLEET-V2 §5.8 の 8）。
+    /// 手元で動き、Remote SSH の通り道の中継（REMOTE-CHANNEL §2.1）で remote のエージェントと話す。
+    /// 台帳は手元にあるので fleet 道具は同じ。`root` は接続先のパスで手元からは読めないため、ファイルを読む道具と
+    /// `fleet_review_task`（手元の git で merge を試す）は出さない（読むのはエージェント自身の組み込みの道具）。
+    RemoteCaptain {
+        /// 統合先の台帳上の repository id（接続先の git から GUI が決めた値・`TaskSpace::repository_id`）。
+        repository: String,
+    },
     /// Chat の Codex 用。読み取りだけ（書き込みは ACP の apply_patch）。
     ChatRead,
 }
 
+/// remote の統合先の Captain に出さない道具（手元のファイルシステムと git を前提にする）。
+const LOCAL_ONLY_CAPTAIN_TOOLS: &[&str] = &[
+    "list_files",
+    "read_file",
+    "search",
+    "git_status",
+    "fleet_review_task",
+];
+
 impl Profile {
-    fn offers(self, tool: &str) -> bool {
+    fn offers(&self, tool: &str) -> bool {
         match self {
             Profile::Full => !workspace::CAPTAIN_ONLY_MCP_TOOLS.contains(&tool),
             Profile::Captain => workspace::CAPTAIN_MCP_TOOLS.contains(&tool),
+            Profile::RemoteCaptain { .. } => {
+                workspace::CAPTAIN_MCP_TOOLS.contains(&tool)
+                    && !LOCAL_ONLY_CAPTAIN_TOOLS.contains(&tool)
+            }
             Profile::ChatRead => matches!(tool, "read_file" | "list_files" | "search"),
         }
     }
 
     /// 一覧に出していない道具を名前で呼ばれた時の断り文。
-    fn refusal(self, tool: &str) -> String {
+    fn refusal(&self, tool: &str) -> String {
         match self {
             Profile::Full => format!("この道具は Captain の席だけで使える: {tool}"),
             Profile::Captain => format!("この道具は Captain の席では使えない: {tool}"),
+            Profile::RemoteCaptain { .. } if LOCAL_ONLY_CAPTAIN_TOOLS.contains(&tool) => format!(
+                "この道具は remote の統合先の Captain では使えない（ファイルは接続先にある。読むのは組み込みの道具で）: {tool}"
+            ),
+            Profile::RemoteCaptain { .. } => {
+                format!("この道具は Captain の席では使えない: {tool}")
+            }
             Profile::ChatRead => format!("この道具は Chat の読み取りサーバでは使えない: {tool}"),
+        }
+    }
+
+    /// 台帳を引く repository id を外から渡されているか（remote の統合先）。
+    fn repository(&self) -> Option<&str> {
+        match self {
+            Profile::RemoteCaptain { repository } => Some(repository),
+            _ => None,
         }
     }
 }
 
-/// `necoder mcp [--captain] [root]` を処理したら true（GUI を開かず終了）。
+/// `necoder mcp [--captain [--remote-repository=<id>]] [root]` を処理したら true（GUI を開かず終了）。
 pub fn run() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) != Some("mcp") {
         return false;
     }
+    let remote_repository = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--remote-repository="))
+        .filter(|repository| !repository.is_empty())
+        .map(str::to_string);
     let profile = if args.iter().any(|arg| arg == "--chat-read") {
         Profile::ChatRead
     } else if args.iter().any(|arg| arg == "--captain") {
-        Profile::Captain
+        match remote_repository {
+            Some(repository) => Profile::RemoteCaptain { repository },
+            None => Profile::Captain,
+        }
     } else {
         Profile::Full
     };
@@ -62,13 +105,18 @@ pub fn run() -> bool {
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    let root = paths::canonicalize(&root).unwrap_or(root);
-    serve(&root, profile);
+    // remote の root は接続先のパス。手元で解決すると、たまたま同じパスが手元にあった時に別物になる。
+    let root = if profile.repository().is_some() {
+        root
+    } else {
+        paths::canonicalize(&root).unwrap_or(root)
+    };
+    serve(&root, &profile);
     true
 }
 
 /// stdio の JSON-RPC ループ（改行区切り）。EOF/エラーで終了。
-fn serve(root: &Path, profile: Profile) {
+fn serve(root: &Path, profile: &Profile) {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut line = String::new();
@@ -96,7 +144,7 @@ fn serve(root: &Path, profile: Profile) {
 }
 
 /// 1 リクエストを処理して応答 Value を返す（通知は None）。
-fn handle(request: &Value, root: &Path, profile: Profile) -> Option<Value> {
+fn handle(request: &Value, root: &Path, profile: &Profile) -> Option<Value> {
     let id = request.get("id").cloned();
     let method = request.get("method").and_then(Value::as_str)?;
     match method {
@@ -123,7 +171,7 @@ fn handle(request: &Value, root: &Path, profile: Profile) -> Option<Value> {
 }
 
 /// `tools/list` に出す道具。Captain 版は席の道具だけに絞る（FLEET-V2 §5.8）。
-fn tool_schemas_for(profile: Profile) -> Value {
+fn tool_schemas_for(profile: &Profile) -> Value {
     let full = tool_schemas();
     let captain_only = captain_only_tool_schemas();
     Value::Array(
@@ -310,7 +358,7 @@ fn captain_only_tool_schemas() -> Value {
     ])
 }
 
-fn handle_tool_call(id: Option<Value>, request: &Value, root: &Path, profile: Profile) -> Value {
+fn handle_tool_call(id: Option<Value>, request: &Value, root: &Path, profile: &Profile) -> Value {
     let params = request.get("params");
     let name = params
         .and_then(|params| params.get("name"))
@@ -324,7 +372,7 @@ fn handle_tool_call(id: Option<Value>, request: &Value, root: &Path, profile: Pr
     let outcome = if !profile.offers(name) {
         Err(profile.refusal(name))
     } else {
-        call_tool(name, &arguments, root)
+        call_tool(name, &arguments, root, profile.repository())
     };
     match outcome {
         Ok(text) => json!({ "jsonrpc": "2.0", "id": id, "result": {
@@ -336,7 +384,13 @@ fn handle_tool_call(id: Option<Value>, request: &Value, root: &Path, profile: Pr
     }
 }
 
-fn call_tool(name: &str, arguments: &Value, root: &Path) -> Result<String, String> {
+/// `repository` は台帳を引く repository id を外から渡された時（remote の統合先の Captain）。
+fn call_tool(
+    name: &str,
+    arguments: &Value,
+    root: &Path,
+    repository: Option<&str>,
+) -> Result<String, String> {
     let arguments = arguments.clone();
     match name {
         "list_files" => tool_list_files(&arguments, root),
@@ -345,7 +399,7 @@ fn call_tool(name: &str, arguments: &Value, root: &Path) -> Result<String, Strin
         "search" => tool_search(&arguments, root),
         "git_status" => tool_git_status(root),
         "fleet_create_task" => tool_fleet_create(&arguments, root),
-        "fleet_list_tasks" => tool_fleet_list(root),
+        "fleet_list_tasks" => tool_fleet_list(root, repository),
         "fleet_update_task" => tool_fleet_update(&arguments),
         "fleet_wait_task" => tool_fleet_wait(&arguments),
         "fleet_review_task" => tool_fleet_review(&arguments, root),
@@ -355,7 +409,7 @@ fn call_tool(name: &str, arguments: &Value, root: &Path) -> Result<String, Strin
         "fleet_digest" => tool_fleet_digest(&arguments),
         "fleet_set_depends" => tool_fleet_set_depends(&arguments),
         "fleet_events" => tool_fleet_events(&arguments),
-        "fleet_propose_tasks" => tool_fleet_propose(&arguments, root),
+        "fleet_propose_tasks" => tool_fleet_propose(&arguments, root, repository),
         "fleet_recommend" => tool_fleet_recommend(&arguments),
         other => Err(format!("未知のツール: {other}")),
     }
@@ -515,8 +569,12 @@ fn tool_fleet_create(arguments: &Value, root: &Path) -> Result<String, String> {
 }
 
 /// 分解案を出す（worktree は作らない・FLEET-V2 §5.5）。返り値は承認待ちの案の id。
-fn tool_fleet_propose(arguments: &Value, root: &Path) -> Result<String, String> {
-    super::fleet::propose_tasks(root, arguments)
+fn tool_fleet_propose(
+    arguments: &Value,
+    root: &Path,
+    repository: Option<&str>,
+) -> Result<String, String> {
+    super::fleet::propose_tasks(root, repository, arguments)
         .map_err(|error| format!("{error:#}"))
         .and_then(|result| serde_json::to_string_pretty(&result).map_err(|error| error.to_string()))
 }
@@ -528,8 +586,11 @@ fn tool_fleet_recommend(arguments: &Value) -> Result<String, String> {
         .and_then(|result| serde_json::to_string_pretty(&result).map_err(|error| error.to_string()))
 }
 
-fn tool_fleet_list(root: &Path) -> Result<String, String> {
-    super::fleet::list_tasks(root)
+fn tool_fleet_list(root: &Path, repository: Option<&str>) -> Result<String, String> {
+    match repository {
+        Some(repository) => super::fleet::list_tasks_in(repository),
+        None => super::fleet::list_tasks(root),
+    }
         .map(|tasks| tasks.iter().map(task_json).collect::<Vec<_>>().join("\n"))
         .map_err(|error| format!("{error:#}"))
 }
@@ -680,14 +741,14 @@ mod tests {
         let init = handle(
             &json!({ "jsonrpc":"2.0","id":1,"method":"initialize" }),
             &root,
-            Profile::Full,
+            &Profile::Full,
         )
         .unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "necoder");
         let list = handle(
             &json!({ "jsonrpc":"2.0","id":2,"method":"tools/list" }),
             &root,
-            Profile::Full,
+            &Profile::Full,
         )
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
@@ -696,7 +757,7 @@ mod tests {
         assert!(handle(
             &json!({ "jsonrpc":"2.0","method":"notifications/initialized" }),
             &root,
-            Profile::Full
+            &Profile::Full
         )
         .is_none());
         let _ = std::fs::remove_dir_all(&root);
@@ -710,7 +771,7 @@ mod tests {
             &json!({ "jsonrpc":"2.0","id":1,"method":"tools/call",
                 "params": { "name": "write_file", "arguments": { "path": "a.rs", "content": "fn main() { let todo = 1; }\n" } } }),
             &root,
-            Profile::Full,
+            &Profile::Full,
         )
         .unwrap();
         assert_eq!(write["result"]["isError"], Value::Null); // 成功（isError 無し）
@@ -719,7 +780,7 @@ mod tests {
             &json!({ "jsonrpc":"2.0","id":2,"method":"tools/call",
                 "params": { "name": "read_file", "arguments": { "path": "a.rs" } } }),
             &root,
-            Profile::Full,
+            &Profile::Full,
         )
         .unwrap();
         let text = read["result"]["content"][0]["text"].as_str().unwrap();
@@ -729,7 +790,7 @@ mod tests {
             &json!({ "jsonrpc":"2.0","id":3,"method":"tools/call",
                 "params": { "name": "search", "arguments": { "query": "todo" } } }),
             &root,
-            Profile::Full,
+            &Profile::Full,
         )
         .unwrap();
         let found = search["result"]["content"][0]["text"].as_str().unwrap();
@@ -738,14 +799,14 @@ mod tests {
         let unknown = handle(
             &json!({ "jsonrpc":"2.0","id":9,"method":"nope" }),
             &root,
-            Profile::Full,
+            &Profile::Full,
         )
         .unwrap();
         assert_eq!(unknown["error"]["code"], -32601);
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn tool_names(profile: Profile, root: &Path) -> Vec<String> {
+    fn tool_names(profile: &Profile, root: &Path) -> Vec<String> {
         let list = handle(
             &json!({ "jsonrpc":"2.0","id":1,"method":"tools/list" }),
             root,
@@ -764,8 +825,8 @@ mod tests {
     #[test]
     fn the_captain_profile_offers_only_the_seat_tools() {
         let root = scratch("captain");
-        let captain = tool_names(Profile::Captain, &root);
-        let full = tool_names(Profile::Full, &root);
+        let captain = tool_names(&Profile::Captain, &root);
+        let full = tool_names(&Profile::Full, &root);
         for forbidden in [
             "write_file",
             "fleet_create_task",
@@ -802,7 +863,7 @@ mod tests {
             &json!({ "jsonrpc":"2.0","id":2,"method":"tools/call",
                 "params": { "name": "write_file", "arguments": { "path": "a.rs", "content": "x" } } }),
             &root,
-            Profile::Captain,
+            &Profile::Captain,
         )
         .unwrap();
         assert_eq!(refused["result"]["isError"], true);
@@ -810,7 +871,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn call(root: &Path, profile: Profile, name: &str, arguments: Value) -> (bool, String) {
+    /// remote の統合先の Captain（FLEET-V2 §5.8 の 8）: 席の fleet 道具は同じで、手元のファイルと git を前提に
+    /// する道具（読む道具・`fleet_review_task`）は出さず、名前で呼ばれても断る。書く道具は手元の Captain と同じく断る。
+    #[test]
+    fn the_remote_captain_profile_drops_the_local_file_tools() {
+        let root = scratch("remote-captain");
+        let remote = Profile::RemoteCaptain {
+            repository: "ssh://me@box:/srv/repo/.git".to_string(),
+        };
+        let offered = tool_names(&remote, &root);
+        let captain = tool_names(&Profile::Captain, &root);
+        for tool in &offered {
+            assert!(captain.contains(tool), "席の道具の外は出さない: {tool}");
+        }
+        for fleet in ["fleet_list_tasks", "fleet_propose_tasks", "fleet_digest", "fleet_recommend"] {
+            assert!(offered.iter().any(|name| name == fleet), "{fleet} は出す");
+        }
+        for local in LOCAL_ONLY_CAPTAIN_TOOLS {
+            assert!(!offered.iter().any(|name| name == local), "{local} は出さない");
+            let (refused, message) = call(&root, &remote, local, json!({ "path": "a.rs" }));
+            assert!(refused && message.contains("remote"), "{local}: {message}");
+        }
+        let (refused, _) = call(
+            &root,
+            &remote,
+            "write_file",
+            json!({ "path": "a.rs", "content": "x" }),
+        );
+        assert!(refused);
+        assert!(!root.join("a.rs").exists(), "断った道具は何も書かない");
+        assert_eq!(remote.repository(), Some("ssh://me@box:/srv/repo/.git"));
+        assert_eq!(Profile::Captain.repository(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn call(root: &Path, profile: &Profile, name: &str, arguments: Value) -> (bool, String) {
         let response = handle(
             &json!({ "jsonrpc":"2.0","id":4,"method":"tools/call",
                 "params": { "name": name, "arguments": arguments } }),
@@ -833,8 +928,8 @@ mod tests {
     #[test]
     fn the_recommend_tool_is_the_captains_alone_and_checks_its_arguments_first() {
         let root = scratch("recommend");
-        let captain = tool_names(Profile::Captain, &root);
-        let full = tool_names(Profile::Full, &root);
+        let captain = tool_names(&Profile::Captain, &root);
+        let full = tool_names(&Profile::Full, &root);
         assert!(captain.iter().any(|name| name == "fleet_recommend"));
         assert!(!full.iter().any(|name| name == "fleet_recommend"));
         let documented = tool_schemas();
@@ -853,7 +948,7 @@ mod tests {
         let good = json!({
             "task_id": "space-rope", "permission_id": "1727-3", "verdict": "allow", "reason": "読むだけ",
         });
-        let (refused, message) = call(&root, Profile::Full, "fleet_recommend", good);
+        let (refused, message) = call(&root, &Profile::Full, "fleet_recommend", good);
         assert!(refused, "Full 版は名前で呼んでも断る");
         assert!(message.contains("Captain の席だけ"), "{message}");
 
@@ -876,13 +971,13 @@ mod tests {
                 "reason",
             ),
         ] {
-            let (refused, message) = call(&root, Profile::Captain, "fleet_recommend", arguments);
+            let (refused, message) = call(&root, &Profile::Captain, "fleet_recommend", arguments);
             assert!(refused, "{missing}: {message}");
             assert!(message.starts_with(missing), "{missing}: {message}");
         }
         let (refused, message) = call(
             &root,
-            Profile::Captain,
+            &Profile::Captain,
             "fleet_recommend",
             json!({ "task_id": "t", "permission_id": "p", "verdict": "yes", "reason": "r" }),
         );
@@ -892,7 +987,7 @@ mod tests {
         );
         let (refused, message) = call(
             &root,
-            Profile::Captain,
+            &Profile::Captain,
             "fleet_recommend",
             json!({ "task_id": "t", "permission_id": "p", "verdict": "deny", "reason": "1 行目\n2 行目" }),
         );
@@ -911,7 +1006,7 @@ mod tests {
             &json!({ "jsonrpc":"2.0","id":3,"method":"tools/call",
                 "params": { "name": "fleet_propose_tasks", "arguments": { "tasks": [ { "title": "x", "goal": "y" } ] } } }),
             &root,
-            Profile::Captain,
+            &Profile::Captain,
         )
         .unwrap();
         assert_eq!(refused["result"]["isError"], true);
@@ -926,11 +1021,11 @@ mod chat_read_tests {
     use super::*;
     #[test]
     fn chat_read_cannot_call_write_or_fleet_tools_even_by_name() {
-        let tools = tool_schemas_for(Profile::ChatRead);
+        let tools = tool_schemas_for(&Profile::ChatRead);
         let names: Vec<_> = tools.as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["list_files", "read_file", "search"]);
         for name in ["write_file", "fleet_create_task", "git_status"] {
-            let response = handle(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name,"arguments":{}}}), Path::new("/"), Profile::ChatRead).unwrap();
+            let response = handle(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name,"arguments":{}}}), Path::new("/"), &Profile::ChatRead).unwrap();
             assert_eq!(response["result"]["isError"], true);
         }
     }

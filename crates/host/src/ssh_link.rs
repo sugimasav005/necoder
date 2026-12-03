@@ -359,6 +359,11 @@ impl SshConnector {
         })
     }
 
+    /// この接続の session id（接続先の proxy / daemon / 中継の名前に入る）。
+    pub(crate) fn session(&self) -> &str {
+        &self.session
+    }
+
     pub(crate) fn home(&self) -> Option<PathBuf> {
         self.home.lock().ok().and_then(|home| home.clone())
     }

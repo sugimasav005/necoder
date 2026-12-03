@@ -29,7 +29,8 @@ ARCHITECTURE §Remote・WINDOWS-PORT §D6 はここを指す。
                                                     ├ プロセス（LSP / ACP / 人のコマンド）の stdio
                                                     ├ PTY（端末）
                                                     ├ TCP（ポート転送）
-                                                    └ `ne` の受け口（Unix socket）
+                                                    ├ `ne` の受け口（Unix socket）
+                                                    └ stdio の中継口（Unix socket・§2.1）
 ```
 
 - **ssh は 1 接続につき 1 プロセスだけ**。認証は接続のたびに 1 回（再接続も 1 回）。`-o ControlMaster=no -o ControlPath=none`
@@ -87,7 +88,42 @@ daemon はそこから送り直す。入力は逆向きに同じ（client が控
 **daemon の寿命**: client が 1 つも繋がっていない状態が 10 分続いたら、持っているプロセスと PTY を止めて終わる
 （ControlPersist=600 と同じ長さ）。新しい接続が来たら古い接続は切る（1 session = 1 client・最新が勝つ）。
 
-## 3. bootstrap（ssh 1 本の中で配備まで）
+### 2.1 stdio の中継（接続先のプロセス → 手元のコマンド・*2026-12-03*）
+
+remote のエージェントに **手元で動く MCP サーバ**を渡すための道（最初の利用者は remote の統合先の Captain・FLEET-V2 §5.8 の 8）。
+MCP の stdio サーバはエージェントと同じ host で起きるので、手元の `necoder mcp --captain` は渡せない。そこで接続先には
+「stdio を通り道へ流すだけ」の `necoder-remote-server relay` を渡し、手元で本物を起こす。
+
+```
+接続先: エージェント ─stdio─ necoder-remote-server relay --socket <中継口> --token <t>
+                                   │ 1 行 {"token":t} → 1 行 {"ok":true} → 以後は生のバイト
+                                   ▼
+        daemon の中継口（<session>.relay・0600 の Unix socket・session の置き場は 0700）
+                                   │ Event RelayOpen { relay, token }
+                                   ▼
+手元:   client（token → 登録したコマンド）── 起こす ──▶ necoder mcp --captain --remote-repository=<id> <root>
+                                   │ Request OpenRelay { relay, stream_id } → Opened（断るなら RefuseRelay { reason }）
+                                   ▼
+        ストリーム（kind = プロセスと同じ扱い）: 出力 channel = 接続先 → 手元の stdin、入力 channel = 手元の stdout → 接続先
+```
+
+- **手元が先に登録する**（`Host::relay_to_local(program, args)` → `StdioRelay { program, args }`）。token は 256 bit の乱数で、
+  手元は token に登録したコマンドしか起こさない＝接続先が何を名乗っても手元で任意のコマンドは動かない。
+  同じコマンドは同じ token を使い回す（席を付け直すたびに増えない・エージェントへ渡す定義が変わらない＝席の付け直しで
+  セッションを立ち上げ直さない）。**通信はしない**（UI スレッドから呼べる）
+- **中継口の場所は Hello で知る**: `Response::Hello` に `relay: Option<{ program, socket }>` を足した（`#[serde(default)]`）。
+  daemon だけが持つ（`serve --stdio` は `None`）。client は接続のたびに覚え直す（`verify_hello` / `connect_client`）。
+  `program` は daemon 自身の実体（配備先の絶対パス）
+- **流量と再接続はプロセスと同じ**（§2 の窓・Ack・控え）。ssh が切れても daemon は中継の接続を持ったまま控えに積み、
+  繋ぎ直した client が Attach して続きを受け取る（欠けを許さない）。手元のコマンドもその間生きている
+- 終わり方: 接続先のエージェントが MCP を閉じる → relay の stdin が EOF → 中継口の書き側を閉じる → 出力 channel の Eof →
+  手元のコマンドの stdin を閉じる（`necoder mcp` は EOF で抜ける・5 秒で終わらなければ止める）→ 入力 channel の Eof →
+  中継口の書き側を閉じる → relay が終わる。手元が先に終わっても同じ順で逆向きに閉じる
+- **protocol は v4 のまま**: 足したのは Request 2 つ・Event 1 つ・Hello の任意 field だけで、中継を使うまでどれも流れない。
+  古い daemon は Hello に `relay` を返さない → client は中継しない（席を付けない）。版の照合（§3）は文字列の一致なので、
+  同じ版のまま中継を知らない古い daemon が残っていた時もここで安全に倒れる（§4 の罠）
+
+
 
 ssh のリモートコマンドは `/bin/sh -c '<スクリプト>'`。利用者のログインシェルが fish / csh でも通るよう、
 スクリプトには `'` `\\` `!` と改行を入れない（§4 の罠）。スクリプトは標準出力に `NECODER-` で始まる行を出し、
@@ -131,6 +167,22 @@ mac の `.app/Contents/Resources/remote/<triple>/` → **Windows / Linux の `<e
 - **alacritty の EventLoop が見るキーは OS で違う**: unix は読み書き 0 / 子の終わり 1、Windows は 2 / 1。違うキーで知らせると
   EventLoop は黙って捨て、終わる時の「残りを読み切る」でしか読まない（画面が空のまま・打鍵も届かない）。`remote_pty.rs` の
   `READ_WRITE_KEY` と、それを捕まえる試験 `the_event_loop_relays_both_ways_while_the_terminal_lives`
+- **中継（§2.1）: 接続が切れたとき** — 中継のストリームはプロセスと同じく daemon が控えを持って待つので、ssh が切れても
+  MCP の会話は欠けずに続く（`a_relay_reaches_the_local_command_and_survives_a_dropped_connection`）。ただし切れている間に
+  エージェントが MCP の道具を呼ぶと、答えは繋ぎ直すまで返らない（エージェント側の MCP の時間切れに当たりうる）
+- **中継: daemon が生き残った / 作り直されたとき** — daemon が死んで作り直されると、中継の接続（Unix socket）は消えている。
+  繋ぎ直した client の Attach が `stream はもう無い` で失敗 → 手元のストリームを見失い、手元のコマンドを止める。接続先の relay も
+  socket が切れて終わり、エージェントからは MCP サーバが落ちたと見える（次のセッションで付け直す）。GUI を開き直した後は、
+  前の GUI が渡した定義（古い token）で繋いできても手元は知らないので `RefuseRelay`（「necoder を開き直した後の古い設定」）。
+  GUI ごと落ちた時は daemon 側の relay は client が来るまで待ち続け、daemon の寿命（10 分）で片付く
+- **中継: protocol / 版がずれたとき** — 版の照合は文字列の一致なので、`NECODER_BUILD_TAG` を変えずに作った手元のビルドは、
+  中継を知らない古い daemon / 配備済みサーバをそのまま使うことがある。その daemon は Hello に `relay` を返さないので、
+  client は中継できない＝Captain の席を付けず、⌘0 は `captain.remote_unsupported` で「remote-server を新しく」と知らせる
+  （席の無い Captain は作らない・FLEET-V2 §5.8 の 7）。新しい daemon に古い client が繋いだ時は、client が `relay` を読まない
+  だけで何も変わらない
+- **中継: 手元が起こすコマンドの env** — 中継が運ぶのは program と args だけ。手元のコマンドは GUI の環境を継ぐ
+  （`NECODER_HOME` / `NECODER_GUI_SOCK` も GUI と同じ＝同じ台帳と同じ GUI に届く）。試験で台帳を隔離する時は
+  `/usr/bin/env NAME=… <necoder> …` の形で登録する（`probe_captain_seat` の remote モード）
 - **remote の worktree の git を UI スレッドで聞かない**: 復元の `hydrate_restored_projects` は `TaskSpace::for_worktree`
   （git に 4 回聞く）を UI スレッドで呼んでいた。Windows で Remote SSH が初めて動いて debug ビルドの検査に当たった。
   git の事実は背景で `WorktreeGitFacts::read` してから `TaskSpace::from_git_facts` する
@@ -163,6 +215,15 @@ mac の `.app/Contents/Resources/remote/<triple>/` → **Windows / Linux の `<e
 - [x] **R7 配布** — 2026-10-21。`bundle-windows.ps1` が `<exe のフォルダ>/remote/<triple>/` に Linux 用 remote-server を入れ、
       `release.yml` の windows ジョブは remote-servers ジョブの成果物を落としてから呼ぶ（無ければ落とす）
 - [x] **R8 文書と UI の言葉** — 2026-10-21。ARCHITECTURE・WINDOWS-PORT §D6・UI-SPEC・ORCA-PARITY・CHANGELOG・UI 文言
+- [x] **R11 stdio の中継（§2.1）** — 2026-12-03。中継口・`relay` サブコマンド・`OpenRelay` / `RefuseRelay` / `RelayOpen`
+      （`crates/host/src/relay.rs`・`server_stream.rs`）。`stream_tests.rs`: 手元の cat との往復・**ssh を落として繋ぎ直しても
+      切れている間の分が届く**・知らない token は断る・中継口の無い server では中継しない。
+      **実 SSH（Linux・ユーザー権限の sshd を 127.0.0.1:22422 に立てて）で、remote の統合先の Claude Code の Captain が
+      最初のターンで ToolSearch → `fleet_list_tasks` → `fleet_propose_tasks` を呼び、案が手元の（隔離した）台帳に
+      repository id = `ssh://…:<接続先の .git>` で届いた**（`probe_captain_seat` の remote モード）。実 SSH の live 試験
+      `remote_ssh_relays_stdio_to_a_local_command`（配備した daemon の中継口 → 手元の cat・ssh を落としても続く）も緑。同じ道で Bash・Edit は拒否、
+      接続先の `.mcp.json` のサーバは起動されなかった（strict）。Docker（`scripts/test-remote-ssh-docker.sh`）は
+      この機械では docker の権限が無く未実施。GUI の ⌘0 から remote の統合先で任命して話すのは未確認（ユーザー）
 - [ ] **R9 mac の確認（実機・ユーザー）**: mac から Linux へ繋いで、ファイル・端末・LSP・ACP・ポート転送・`ne`・スリープ復帰。
       **mac の client のコードは Windows / Linux と同じ道を通る**（分岐は手元の socket の対と askpass の見張りだけ）が、
       mac の実機では試していない

@@ -444,7 +444,7 @@ captain:
   appoint_title: "Captain を任命する"
   appoint_body: "目標を渡すと Task に分けて起動し、結果を監視して報告します。自分ではコードを書きません。"
   appoint_no_agent: "利用可能なエージェントがありません。設定 → AI エージェント でログインしてください。"
-  remote_unsupported: "Captain は remote のプロジェクトではまだ使えません（fleet 道具の MCP を remote で動かせないため）。手元のプロジェクトで使ってください"
+  remote_unsupported: "この接続先では Captain の道具（fleet 道具の MCP）を手元へ中継できません。接続が戻るのを待つか、接続先の remote-server を新しくしてください（Remote SSH を繋ぎ直すと入れ替わります）"
   log_empty: "まだ采配はありません"
   role: |
     あなたは necoder 編隊の Captain（采配役）です。

@@ -542,3 +542,123 @@ fn the_newest_connection_wins() {
         "古い接続の相手は EOF を受ける"
     );
 }
+
+/// 中継口（§2.1）を持つ daemon と同じ状態にした connector。中継口の場所は Hello で client へ届く。
+#[cfg(unix)]
+fn relay_daemon() -> Arc<DaemonConnector> {
+    let connector = DaemonConnector::new();
+    connector.state.lock().unwrap().relay = Some(RelayEndpoint {
+        program: "/srv/necoder-remote-server".to_string(),
+        socket: "/tmp/necoder-remote-test/session.relay".to_string(),
+    });
+    connector
+}
+
+/// 接続先の `relay` の代わり: 中継口へ token を名乗り、答えの 1 行を返す。
+#[cfg(unix)]
+fn knock_relay(
+    connector: &Arc<DaemonConnector>,
+    token: &str,
+) -> (std::os::unix::net::UnixStream, serde_json::Value) {
+    let (mut near, far) = std::os::unix::net::UnixStream::pair().expect("対を作れる");
+    let streams = connector.streams.clone();
+    thread::spawn(move || streams.accept_relay(far).expect("中継口が答える"));
+    writeln!(near, "{}", serde_json::json!({ "token": token })).expect("名乗れる");
+    let answer = server_stream::read_line_unbuffered(&mut near, 4096).expect("答えが来る");
+    (near, serde_json::from_str(&answer).expect("答えは JSON"))
+}
+
+/// §2.1: 接続先のプロセスが中継口に繋ぐと、手元に登録したコマンドの stdio に繋がる。ssh が切れて
+/// 繋ぎ直しても、切れている間に書いた分が欠けずに届く（プロセスと同じ扱い）。
+#[cfg(unix)]
+#[test]
+fn a_relay_reaches_the_local_command_and_survives_a_dropped_connection() {
+    let root = scratch("relay");
+    let connector = relay_daemon();
+    let remote = RemoteHost::connect_with(
+        connector.clone() as Arc<dyn Connector>,
+        "ssh://test@example".to_string(),
+        &root,
+    )
+    .expect("繋がる");
+    let relay = remote
+        .relay_to_local("cat", &[])
+        .expect("中継口を知っている daemon なら中継できる");
+    assert_eq!(relay.program, "/srv/necoder-remote-server");
+    assert_eq!(
+        relay.args[..3],
+        [
+            "relay",
+            "--socket",
+            "/tmp/necoder-remote-test/session.relay"
+        ]
+    );
+    assert_eq!(relay.args[3], "--token");
+    assert_eq!(
+        remote.relay_to_local("cat", &[]),
+        Some(relay.clone()),
+        "同じコマンドは同じ token（席を付け直しても MCP の定義が変わらない）"
+    );
+    let (mut near, answer) = knock_relay(&connector, &relay.args[4]);
+    assert_eq!(answer["ok"], true, "{answer}");
+    let mut reader = std::io::BufReader::new(near.try_clone().expect("複製"));
+    near.write_all(b"{\"id\":1}\n").expect("書ける");
+    assert_eq!(read_line(&mut reader), "{\"id\":1}", "手元の cat が返す");
+
+    connector.drop_connection();
+    near.write_all(b"{\"id\":2}\n").expect("切れていても書ける");
+    assert!(
+        remote.client.heartbeat_once(Duration::from_millis(500)),
+        "繋ぎ直せる"
+    );
+    assert_eq!(
+        read_line(&mut reader),
+        "{\"id\":2}",
+        "切れている間の分も届く"
+    );
+
+    // 接続先が閉じたら手元のコマンドも終わり、接続先へ EOF が返る。
+    near.shutdown(std::net::Shutdown::Write)
+        .expect("閉じられる");
+    let mut rest = String::new();
+    reader.read_to_string(&mut rest).expect("EOF まで読める");
+    assert_eq!(rest, "");
+    drop(remote);
+    let _removed = std::fs::remove_dir_all(root);
+}
+
+/// §2.1: 手元が登録していない token（GUI を開き直す前の古い定義・別人の推測）は断る。手元は何も起こさない。
+#[cfg(unix)]
+#[test]
+fn a_relay_with_an_unknown_token_is_refused() {
+    let root = scratch("relay-refused");
+    let connector = relay_daemon();
+    let remote = RemoteHost::connect_with(
+        connector.clone() as Arc<dyn Connector>,
+        "ssh://test@example".to_string(),
+        &root,
+    )
+    .expect("繋がる");
+    let (_near, answer) = knock_relay(&connector, "0123456789abcdef");
+    assert_eq!(answer["ok"], false);
+    assert!(
+        answer["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("知らない")),
+        "{answer}"
+    );
+    drop(remote);
+    let _removed = std::fs::remove_dir_all(root);
+}
+
+/// §2.1: 中継口を持たない daemon（`serve --stdio`・中継を知らない古い daemon）では中継できない
+/// （Captain の席は付けず、⌘0 は理由を知らせる）。
+#[test]
+fn a_server_without_a_relay_socket_offers_no_relay() {
+    let root = scratch("relay-none");
+    let (remote, server) = serve_once(&root);
+    assert_eq!(remote.relay_to_local("cat", &[]), None);
+    assert_eq!(LocalHost.relay_to_local("cat", &[]), None);
+    finish(remote, server);
+    let _removed = std::fs::remove_dir_all(root);
+}

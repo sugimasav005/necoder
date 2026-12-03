@@ -768,13 +768,28 @@ impl Workspace {
                     .and_then(serde_json::Value::as_str)
                     .map(PathBuf::from)
                     .unwrap_or_default();
-                let root = paths::canonicalize(&root).unwrap_or(root);
-                let Some(integration) = self.project_sessions.projects.iter().position(|slot| {
-                    slot.task_space.is_integration()
-                        && paths::canonicalize(slot.worktree.root())
-                            .unwrap_or_else(|_| slot.worktree.root().to_path_buf())
-                            == root
-                }) else {
+                // remote の統合先の Captain（FLEET-V2 §5.8 の 8）は repository id を添えてくる。root は接続先の
+                // パスなので手元で解決せず、統合先は repository id で探す（手元の同じパスと取り違えない）。
+                let repository = params
+                    .get("repository")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|repository| !repository.is_empty())
+                    .map(str::to_string);
+                let root = match repository {
+                    Some(_) => root,
+                    None => paths::canonicalize(&root).unwrap_or(root),
+                };
+                let integration = match &repository {
+                    // Captain の住まいと同じ選び方（メインの作業ツリー・`captain_integration_index`）。
+                    Some(repository) => self.captain_integration_index(repository),
+                    None => self.project_sessions.projects.iter().position(|slot| {
+                        slot.task_space.is_integration()
+                            && paths::canonicalize(slot.worktree.root())
+                                .unwrap_or_else(|_| slot.worktree.root().to_path_buf())
+                                == root
+                    }),
+                };
+                let Some(integration) = integration else {
                     let _ = respond.send(err(i18n::t!("captain.proposal_err_no_integration")));
                     return;
                 };

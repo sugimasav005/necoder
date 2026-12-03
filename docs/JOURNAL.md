@@ -4624,3 +4624,29 @@
   - 「MCP が繋がっていない」と言われたら、まず**どの host のセッションか**を見る。thread の `project`（space id）→ `remote_projects` で引ける。transcript はエージェントが動いた host の `~/.claude/projects/<cwd>/<session>.jsonl`
   - Linux でのビルドは `PKG_CONFIG_PATH=/tmp/necoder-gtk-shim/pkgconfig`（WebKitGTK の -dev が無い機械・12-02 の項）
 - 次: remote の統合先で Captain を使えるようにするなら、remote のエージェントに渡す MCP を通り道で手元の `necoder mcp --captain` へ戻す（REMOTE-CHANNEL に MCP の中継を足す）。既に remote に作られた「Captain」という名前のスレッドは普通のスレッドとして残る
+
+## 2026-12-03 — remote の統合先でも Captain に席を付ける（MCP を通り道で手元へ中継）
+- やったこと:
+  - 設計を先に書いた: REMOTE-CHANNEL §2.1（stdio の中継）・§4 の罠 3 つ（接続が切れた / daemon が生き残った・作り直された / 版がずれた）・R11、FLEET-V2 §5.8 の 7 を書き直して 8 を足した
+  - host: daemon に中継口（`<session>.relay`・0600）を足し、Hello の任意 field `relay { program, socket }` で client に教える。接続先の `necoder-remote-server relay --socket … --token …` が中継口に token を名乗ると、daemon は Event `RelayOpen` で client に訊き、client は token に登録した手元のコマンドを起こして `OpenRelay`（ストリーム・プロセスと同じ扱い）で繋ぐか `RefuseRelay` で断る（`crates/host/src/relay.rs`・`server_stream.rs`）。入口は `Host::relay_to_local(program, args) -> Option<StdioRelay>`（通信しない・同じコマンドは同じ token）
+  - acp_client: `McpSource::Relay`（コマンドが接続先にある MCP）は remote のセッションでも落とさない（`to_acp_servers`）
+  - necoder mcp: `--captain --remote-repository=<id> <接続先の root>` = `Profile::RemoteCaptain`。fleet 道具は同じで、台帳は渡された repository id で引く（`fleet::list_tasks_in`・`propose_tasks` の `repository`・GUI の `propose_tasks` は `repository` があれば `captain_integration_index` で統合先を探す）。手元のファイルと git を前提にする `list_files` `read_file` `search` `git_status` `fleet_review_task` は出さず、呼ばれたら理由付きで断る
+  - workspace: `captain_seat_policy` は remote の統合先なら中継を作って `McpSource::Relay` の席を返す（中継できなければ `None`＝従来どおり席の無い Captain は作らない）。⌘0 のトーストは「中継できない時」だけ（文言を「接続が戻るのを待つか remote-server を新しく」に）。`resume_captains` は remote を除かない
+  - `probe_captain_seat` に remote モード（`PROBE_REMOTE=ssh://…`）: エージェントを接続先で起こし、席の MCP は GUI と同じ `relay_to_local`
+- 検証:
+  - `cargo test -p host`（中継の往復・ssh を落としても続く・知らない token を断る・中継口の無い server）/ `-p acp_client` / `-p workspace`（中継できる remote の統合先で席付きの Captain ができ、⌘0 でトーストを出さない・できない時は従来どおり）/ `-p necoder mcp::`（RemoteCaptain の道具の絞り）
+  - **実 SSH**: docker の権限が無かったので、ユーザー権限の sshd を 127.0.0.1:22422 に立てて（scratch の鍵・known_hosts・`NECODER_SSH_CONFIG`。`~/.ssh` は触らない）`probe_captain_seat` の remote モードで Claude Code を接続先で起こした。最初のターンで ToolSearch（`mcp__necoder__fleet_list_tasks` / `fleet_propose_tasks` が見つかる）→ `fleet_list_tasks` → `fleet_propose_tasks`、案は隔離した手元の台帳に `repository_id = ssh://necoder-lab:/tmp/necoder-relay-lab/app/.git`・`root = 接続先のパス` で入った。ターンの後に手元の `necoder mcp` は残っていない
+  - 同じ道で「Bash で touch・README を Edit・接続先の `.mcp.json` の intruder を ToolSearch・fleet_list_tasks」を頼むと、Bash と Edit は席が拒否（ファイルは作られず README も不変）、intruder は見つからず起動もされず（strict）、fleet だけ通った
+  - 実 SSH の live 試験に `remote_ssh_relays_stdio_to_a_local_command` を足した（Docker の試験でも回る）。同じ sshd で配備から通り、ssh を落としても続いた。live 試験の残り（crud・再接続・端末・watch・server kill・無言の回線）も Docker の fixture と同じ sample を置いて緑。bench だけは配備したのが glibc の debug ビルド（RSS 76MB）なので「musl static は数 MB」の検査に落ちる（試験台の都合）
+  - `scripts/test-remote-ssh-docker.sh` の「キャッシュした artifact が古いか」の判定を crates/host/src 全体に広げた（host.rs だけだと relay.rs を直しても古い server を使い続ける）
+- 注意（試験台）: 接続先 = この機械なので、live 試験の `pkill -f necoder-remote-server` が手元のプロセスにも当たる（試験を走らせた shell と、GUI の `ssh … gpu_ubuntu`＝bootstrap の文字列を含む。GUI は繋ぎ直した）。この機械で live 試験を回すなら server kill の試験は外すか Docker で。試験で配備した `~/.local/share/necoder/remote/servers/0.1.41-me.1-p4` と daemon は片付けた
+- 学び/罠:
+  - 手元のビルドの remote-server の版は `0.1.41-me.1`（`.cargo/config.toml` の `NECODER_BUILD_TAG`）。中継を知らない同じ版の daemon / 配備済みサーバが残っていると Hello に `relay` が来ず、席は付かない（トーストで知らせる）。protocol は v4 のまま（足した型は中継を使うまで流れない）
+  - 中継が運ぶのは program と args だけで env は運ばない。手元のコマンドは GUI の環境を継ぐ（台帳・GUI のソケットも GUI と同じ）。試験で隔離する時は `/usr/bin/env NAME=… <necoder> …` を登録する
+  - 中継の 1 行目（token と答え）は 1 byte ずつ読む（`read_line_unbuffered`）。BufReader で読むと後ろの MCP のバイトを食う（bootstrap の `read` と同じ罠）
+- 次: GUI の ⌘0 から remote の統合先で任命して話す実機確認（ユーザー）・Docker の実 SSH 試験に Captain を載せる（Claude Code の認証をコンテナに入れる要がある）・Codex の remote の席・`fleet_review_task` を remote でも（GUI に頼んで接続先の git で）
+
+## 2026-12-03 — live 試験の server kill が、同じ接続先の別の necoder を巻き込まないようにする
+- やったこと: `remote_ssh_reconnects_after_server_kill` の `pkill -f necoder-remote-server` を、その試験の接続の session id の先頭 40 桁（proxy の `--session`・daemon / 中継のソケットのパスに入る）だけに絞った。型の先頭 1 文字は `[x]` にして、pkill を動かす接続先の `sh -c` 自身に当たらないようにした。session id は `RemoteHost::debug_session_id()`（doc(hidden)・SSH host のみ）。当たらずに素通りしないよう「繋ぎ直した」（`debug_reconnect_generation` が増えた）ことも確かめる
+- 検証: 手元と同じ機械をユーザー権限の sshd（127.0.0.1:22422）で接続先にして、別の session の本物の daemon と、GUI の `ssh … gpu_ubuntu` を傍観者に置いたまま server kill の試験 → 緑・傍観者は 2 つとも生存・試験を走らせた shell も無事。live 試験 12 本も全部緑（crud は試験台の sample に TODO を戻して再実行）
+- 残り: `scripts/test-remote-ssh-wsl.ps1` の準備と片付け（85・153 行目）は WSL の中で `pkill -u <uid> -f necoder-remote-server` を打つので、同じ WSL に繋いでいる GUI の daemon を巻き込みうる（試験の中ではなくスクリプトの前後。今回は触っていない）
