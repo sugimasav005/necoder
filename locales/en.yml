@@ -465,6 +465,7 @@ captain:
   line_human_send: "the human instructed directly: “%{text}”"
   line_approved: "proposal approved — necoder created the Tasks and started their agents (first instructions already sent). Created: %{approved} / left out: %{skipped}"
   line_rejected: "proposal rejected (nothing was created)"
+  line_row_failed: "could not create the Task for proposal row \"%{title}\" (no Task exists yet; this id is the proposal's, so fleet_digest cannot look it up. It is created when the human fixes the cause and presses Retry, and you will be told then): %{reason}"
   rotated: "Conversation rotated (the state and recent decisions come in the preamble)"
   retired_name: "Captain (%{agent} · before the change)"
   seat_denied: "⚑ Not allowed in the Captain seat, refused:"

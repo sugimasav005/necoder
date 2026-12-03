@@ -2068,10 +2068,47 @@ async fn fail_row(
     if let Err(save_error) = save_row(run, &record, cx).await {
         eprintln!("分解案の行の失敗を記録できない: {save_error:#}");
     }
+    report_row_failure(run, &record, job, &error, cx).await;
     workspace.update(cx, |workspace, cx| {
-        workspace.show_failed_proposal_row(id, &run.repository_key, job, record, &error, cx)
+        workspace.show_failed_proposal_row(id, &run.repository_key, job, record, &error, cx);
+        workspace.request_captain_wake(&run.repository_key, cx);
     })?;
     Ok(())
+}
+
+/// 行を作れなかったことを Captain への知らせ（台帳の [`PROPOSAL_ROW_FAILED_EVENT`]・分解案の id に付ける）に
+/// 載せる。Captain は承認の知らせ（`proposal_approved`）しか受け取らないと、Task ができたと思って分解案の id で
+/// `fleet_digest` を引き「Task が見つかりません」を繰り返していた（2026-12-03）。書けなければログだけ。
+async fn report_row_failure(
+    run: &RowRun,
+    record: &ProposalRowRecord,
+    job: &RowJob,
+    error: &anyhow::Error,
+    cx: &mut gpui::AsyncApp,
+) {
+    let Some(storage) = run.storage.clone() else {
+        return;
+    };
+    let title = job.prompt.lines().next().unwrap_or_default().trim().to_string();
+    let payload = serde_json::json!({
+        "row": record.row,
+        "title": title,
+        "step": record.step.as_str(),
+        "branch": record.branch,
+        "target": record.target.as_ref().map(|target| target.display().to_string()),
+        "reason": format!("{error:#}"),
+    })
+    .to_string();
+    let proposal_id = record.proposal_id.clone();
+    let appended = cx
+        .background_executor()
+        .spawn(async move {
+            storage.append_task_event(&proposal_id, PROPOSAL_ROW_FAILED_EVENT, &payload)
+        })
+        .await;
+    if let Err(append_error) = appended {
+        eprintln!("分解案の行の失敗を Captain への知らせに書けない: {append_error:#}");
+    }
 }
 
 fn settle_cancelled(
@@ -2119,6 +2156,8 @@ fn crash_point(
 
 /// 分解案から作った Task に付ける台帳の印（`⚑` 帰属の素材）。
 pub(crate) const CAPTAIN_TASK_EVENT: &str = "captain_task";
+/// 分解案の行の Task を作れなかった出来事（台帳・分解案の id に付ける・Captain への知らせに載る）。
+pub(crate) const PROPOSAL_ROW_FAILED_EVENT: &str = "proposal_row_failed";
 
 #[cfg(test)]
 mod tests {
@@ -2701,6 +2740,146 @@ mod tests {
             .load_open_proposal_rows()
             .expect("読める")
             .is_empty());
+        std::fs::remove_dir_all(&scratch.base).ok();
+    }
+
+    /// Remote SSH のプロジェクトでも、承認した行の worktree は手元と同じ `<project>-worktrees/<名前>` に切られ、
+    /// Task が台帳に載り、担当へ最初の指示（委任文）が届く。SSH の host は project root の外を断るので、以前は
+    /// 作った worktree を開く所で「path is outside remote project」になり、3 行とも作れなかった（2026-12-03）。
+    #[gpui::test]
+    fn approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let Some(scratch) = scratch("remote") else {
+            return;
+        };
+        cx.update(|cx| settings::init(Some(scratch.settings.clone()), None, cx));
+        let remote = host::RemoteHost::connect_in_process(&scratch.repo).expect("繋がる");
+        let persistence = WindowPersistence {
+            storage: Some(scratch.storage.clone()),
+            window_id: Some("remote".to_string()),
+        };
+        let sources = vec![project::ProjectSource::new(remote.clone(), scratch.repo.clone())];
+        let (workspace, cx) = cx.add_window_view(|_window, cx| {
+            Workspace::new_sources(sources, Theme::dark(), Some(persistence), cx)
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+        });
+        let proposal_id = propose(&workspace, cx, &scratch, &["Rope buffer"]);
+        approve_crashing_at(&workspace, cx, &proposal_id, None);
+        // 背景の往復（daemon は別スレッド）が終わるまで回す。
+        for _ in 0..50 {
+            let done = scratch
+                .storage
+                .load_proposal_rows(&proposal_id)
+                .expect("読める")
+                .first()
+                .is_some_and(|row| !row.status.is_open());
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            settle(cx);
+        }
+        let rows = scratch
+            .storage
+            .load_proposal_rows(&proposal_id)
+            .expect("読める");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].status,
+            ProposalRowStatus::Succeeded,
+            "作れた: {:?}",
+            rows[0].reason
+        );
+        let worktree = scratch.base.join("repo-worktrees").join("rope-buffer");
+        assert_eq!(rows[0].target.as_deref(), Some(worktree.as_path()));
+        assert!(worktree.join("calc.py").is_file(), "隣の置き場に worktree がある");
+        assert_eq!(task_branches(&scratch.repo), vec!["task/rope-buffer".to_string()]);
+        let task_id = rows[0].task_id.clone().expect("Task の id");
+        assert_eq!(ledger_counts(&scratch.storage, &task_id), (1, 1));
+        let task_root = workspace.update(cx, |workspace, _| {
+            let index = workspace.slot_for_task_id(&task_id).expect("レールに載る");
+            let slot = &workspace.project_sessions.projects[index];
+            (slot.worktree.root().to_path_buf(), slot.worktree.is_remote())
+        });
+        assert_eq!(task_root, (worktree.clone(), true), "SSH の host のまま開く");
+        assert_eq!(
+            delegations_delivered(&workspace, cx, &task_id, "Rope buffer"),
+            1,
+            "担当へ最初の指示が届く"
+        );
+        std::fs::remove_dir_all(&scratch.base).ok();
+    }
+
+    /// 行を作れなかったら、理由が Captain への知らせ（台帳の `proposal_row_failed`・分解案の id）に載り、Captain の
+    /// 1 通にも「Task はまだ無い」として出る。以前は承認の知らせしか届かず、Captain は分解案の id で fleet_digest を
+    /// 引いて「Task が見つかりません」を繰り返していた（2026-12-03）。
+    #[gpui::test]
+    fn a_row_that_could_not_be_created_is_reported_to_the_captain(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let Some(scratch) = scratch("row_failed_news") else {
+            return;
+        };
+        cx.update(|cx| settings::init(Some(scratch.settings.clone()), None, cx));
+        let (workspace, cx) = open_window(cx, &scratch, "only");
+        // ブランチの ref を lock しておく（`git worktree add -b` が断る＝worktree の段で失敗する）。
+        let refs = scratch.repo.join(".git/refs/heads/task");
+        std::fs::create_dir_all(&refs).expect("作れる");
+        std::fs::write(refs.join("write-readme.lock"), "").expect("書ける");
+        let proposal_id = propose(&workspace, cx, &scratch, &["Write README"]);
+        approve_crashing_at(&workspace, cx, &proposal_id, None);
+        let rows = scratch
+            .storage
+            .load_proposal_rows(&proposal_id)
+            .expect("読める");
+        assert_eq!(rows[0].status, ProposalRowStatus::Failed);
+        let repository = workspace.update(cx, |workspace, _| {
+            workspace.project_sessions.projects[0]
+                .repository_key()
+                .to_string()
+        });
+        let events = scratch
+            .storage
+            .load_repository_events_since(&repository, 0, 100)
+            .expect("読める");
+        let failed: Vec<_> = events
+            .iter()
+            .filter(|event| event.event.kind == PROPOSAL_ROW_FAILED_EVENT)
+            .collect();
+        assert_eq!(failed.len(), 1, "{events:?}");
+        assert_eq!(failed[0].event.task_id, proposal_id, "分解案の id に付く");
+        let payload: serde_json::Value =
+            serde_json::from_str(&failed[0].event.payload).expect("JSON");
+        assert_eq!(payload["title"], "Write README");
+        assert_eq!(payload["row"], 0);
+        assert!(
+            payload["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("lock")),
+            "理由が載る: {payload}"
+        );
+        // fleet_events（全 Task 横断の差分）にも出る。
+        assert!(scratch
+            .storage
+            .load_task_events_since(0, 200)
+            .expect("読める")
+            .iter()
+            .any(|event| event.kind == PROPOSAL_ROW_FAILED_EVENT));
+        // Captain の 1 通にも載る（題名と分解案の id）。
+        let lines = super::super::captain::captain_wake_lines(&events);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(&proposal_id) && line.contains("Write README")),
+            "{lines:?}"
+        );
         std::fs::remove_dir_all(&scratch.base).ok();
     }
 

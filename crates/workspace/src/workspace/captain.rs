@@ -57,7 +57,11 @@ pub(crate) fn is_captain_thread_name(name: &str) -> bool {
 /// `captain_proposed`）・`tier2` は渡さない（現況表と digest で足りる）。作られた Task は渡す（id が要る）。
 fn is_captain_news(event: &storage::TaskEventRecord) -> bool {
     match event.kind.as_str() {
-        "human_send" | "task_created" | "proposal_approved" | "proposal_rejected" => true,
+        "human_send"
+        | "task_created"
+        | "proposal_approved"
+        | "proposal_rejected"
+        | super::captain_proposals::PROPOSAL_ROW_FAILED_EVENT => true,
         "phase_changed" => {
             let payload: serde_json::Value =
                 serde_json::from_str(&event.payload).unwrap_or_default();
@@ -140,6 +144,17 @@ fn captain_event_line(event: &storage::RepositoryEvent) -> String {
             "skipped" => titles("skipped"),
         ),
         "proposal_rejected" => i18n::t!("captain.line_rejected"),
+        super::captain_proposals::PROPOSAL_ROW_FAILED_EVENT => {
+            // 理由は 1 行目だけ・長さも抑える（全文は fleet_events の payload にある）。
+            let reason: String = text("reason")
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(CAPTAIN_LINE_DIGEST_CHARS)
+                .collect();
+            i18n::t!("captain.line_row_failed", "title" => text("title"), "reason" => reason)
+        }
         other => other.to_string(),
     };
     let title = event

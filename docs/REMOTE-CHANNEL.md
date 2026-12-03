@@ -187,6 +187,15 @@ mac の `.app/Contents/Resources/remote/<triple>/` → **Windows / Linux の `<e
   （git に 4 回聞く）を UI スレッドで呼んでいた。Windows で Remote SSH が初めて動いて debug ビルドの検査に当たった。
   git の事実は背景で `WorktreeGitFacts::read` してから `TaskSpace::from_git_facts` する
 
+- **Task の worktree は project root の外（隣）にある**: 手元と同じく `<root>-worktrees/<名前>`（`task_worktree_dir`）に置くが、
+  daemon は開いた project の外のパスを断り、client の `relative_to` も root の中しか通さない。`RemoteHost` は
+  **root と、その置き場の直下の worktree だけ**を扱う: 置き場の中のパスは worktree ごとに開いた子の project
+  （`worktree_host`・作るだけでは通信せず、最初の request が `OpenProject`）へ送る。置き場そのもの・`..` で抜ける書き方・
+  root の隣の別フォルダは今までどおり「path is outside remote project」。子は開き直した daemon の root が頼んだ場所と違えば断る
+  （置き場のリンクで外へ出さない）。`Worktree::with_host` / `trusted` は Task worktree の root を開く時に子の host へ持ち替える
+  （`Host::worktree_scoped`・監視・端末・プロセスが統合先ではなく worktree に向く）。以前は分解案の行・＋ Task のどちらも、
+  作った worktree を `Worktree::with_host(統合先の host, target)` で開く所（`canonicalize` → `relative_to`）で落ちていた（2026-12-03）
+
 ## 5. 受入条件
 
 - [x] **R1 wire と daemon** — 2026-10-21。Stream frame・Spawn / OpenTerminal / OpenTcp / Attach・流量制御・最新の接続が勝つ daemon
