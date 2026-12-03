@@ -71,6 +71,9 @@ workspace = { workspace = true, features = ["silent"] }
 # .deb の中身（scripts/bundle-deb.sh → cargo deb -p necoder）。アイコンは make-icon-linux.py が
 # target/linux-icons へ作る中間物。.desktop の名前・Icon= は workspace::APP_ID と揃える（Dock の
 # アイコン解決がこの一致に依存）。依存ライブラリは $auto（dpkg-shlibdeps）に任せる。
+# 実体は /usr/lib/necoder/ に置き、/usr/bin/necoder はそこへの symlink。remote server を本体の隣と
+# `remote/<triple>/` に同梱するため（ssh_link.rs の find_remote_server_for は current_exe＝symlink を
+# 解決した実体のフォルダを見る）。server は bundle-deb.sh が target/linux-deb/lib/ へ並べる。
 [package.metadata.deb]
 name = "necoder"
 maintainer = "necoder project"
@@ -81,7 +84,9 @@ section = "editors"
 priority = "optional"
 depends = "$auto"
 assets = [
-    ["target/release/necoder", "usr/bin/", "755"],
+    ["target/release/necoder", "usr/lib/necoder/", "755"],
+    { dest = "usr/bin/necoder", link_name = "/usr/lib/necoder/necoder" },
+    ["../../target/linux-deb/lib/**/*", "usr/lib/necoder/", "755"],
     ["../../packaging/linux/dev.necoder.editor.desktop", "usr/share/applications/", "644"],
     ["../../target/linux-icons/hicolor/16x16/apps/dev.necoder.editor.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
     ["../../target/linux-icons/hicolor/24x24/apps/dev.necoder.editor.png", "usr/share/icons/hicolor/24x24/apps/", "644"],
