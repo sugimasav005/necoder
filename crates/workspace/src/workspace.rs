@@ -3603,6 +3603,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// SSH 先の HTML もプレビューできる（中身を手元の写しへ書いて見せる）。読み直すと写しも書き直す
+    /// （2026-12-03 報告: Remote SSH で HTML のプレビューボタンが出ない）。写しを閉じた時に消すのは
+    /// `webview_view` の `remote_file_is_previewed_from_a_local_copy` が確かめる。
+    #[gpui::test]
+    fn a_remote_html_file_is_previewed_from_a_local_copy(cx: &mut gpui::TestAppContext) {
+        ::webview_view::disable_native_webviews_for_tests();
+        let root = std::env::temp_dir().join(format!(
+            "necoder_workspace_remote_html_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("index.html"), "<p>one</p>").unwrap();
+        let settings_path = root.join("settings.json");
+        std::fs::write(&settings_path, r#"{"onboarded":true}"#).unwrap();
+        cx.update(|cx| settings::init(Some(settings_path), None, cx));
+
+        let sources = vec![ProjectSource::new(
+            Arc::new(BlockingIoAuditHost::new()),
+            root.clone(),
+        )];
+        let (workspace, cx) = cx.add_window_view(|_window, cx| {
+            Workspace::new_sources(sources, Theme::dark(), None, cx)
+        });
+        cx.run_until_parked();
+        let file = workspace.read_with(cx, |workspace, _cx| {
+            workspace
+                .active_slot()
+                .expect("remote slot がアクティブ")
+                .worktree
+                .root()
+                .join("index.html")
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.restore_open_file(&[RestoredTabs::single(file.clone())], window, cx);
+        });
+        cx.run_until_parked();
+        let editor = workspace.read_with(cx, |workspace, _cx| {
+            workspace.tabs.first().and_then(|tab| tab.editor().cloned())
+        });
+        let Some(editor) = editor else {
+            panic!("SSH 先の HTML のタブが開いていない");
+        };
+        let copy = editor.read_with(cx, |editor, cx| editor.html_preview_remote_copy(cx));
+        let Some(copy) = copy else {
+            panic!("SSH 先の HTML にプレビューが無い（ボタンが出ない）");
+        };
+        assert_ne!(copy, file, "手元の写しを見せる");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "<p>one</p>");
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            editor.update(cx, |editor, cx| editor.set_rendered_html(true, cx));
+            workspace.sync_native_view_visibility(window, cx);
+            assert!(editor.read(cx).rendered_html(), "プレビューへ切り替わる");
+            assert!(editor.read(cx).html_preview_is_active(cx));
+            assert!(!editor.read(cx).html_preview_is_sandboxed(cx));
+        });
+
+        editor.update(cx, |editor, cx| {
+            editor.replace_all_text("<p>two</p>", cx);
+            editor.reload_html_preview(cx);
+        });
+        assert_eq!(
+            std::fs::read_to_string(&copy).unwrap(),
+            "<p>two</p>",
+            "読み直しで写しも書き直す"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// **分割ペイン（⌘\\）は remote のファイルを UI スレッドで読まない**（2026-09-07）。
     #[gpui::test]
     fn splitting_a_remote_file_never_blocks_the_ui_thread(cx: &mut gpui::TestAppContext) {
