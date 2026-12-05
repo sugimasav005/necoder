@@ -47,11 +47,6 @@ url.workspace = true
 image = { workspace = true, optional = true }
 
 # 端末から CLI として使う時に親のコンソールへ繋ぐ（console.rs・GUI サブシステムのため）。
-# Linux の表示バックエンド。GPUI a36d485 以降、gpui_platform は gpui_linux を default-features = false で
-# 引くため、ここで Wayland / X11 を有効にしないと窓が出ずヘッドレスで起動する（2026-12-02 に Ubuntu 26.04 で確認）。
-[target.'cfg(target_os = "linux")'.dependencies]
-gpui_platform = { workspace = true, features = ["wayland", "x11"] }
-
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
@@ -60,6 +55,13 @@ windows-sys.workspace = true
 # `embed_resource` を名指しするので、target 限定にすると mac / Linux でビルドスクリプトが通らない。
 [build-dependencies]
 embed-resource = "3.0.11"
+
+# Linux の窓口（Wayland / X11）。gpui_platform は既定でどちらも無効で、無いと起動直後に
+# 「At least one of the "wayland" or "x11" features must be enabled」で panic する。
+# 両方入れて実行時に選ばせる（WAYLAND_DISPLAY があれば Wayland・無ければ X11）。
+# target 限定なので mac / Windows のビルドは変わらない。
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { workspace = true, features = ["font-kit", "wayland", "x11"] }
 
 # Dock / AppleScript の「終了」を ⌘Q と同じ確認へ回すフック（quit_hook.rs・O4）。
 [target.'cfg(target_os = "macos")'.dependencies]

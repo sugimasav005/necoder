@@ -68,6 +68,7 @@ agent:
   background_job_no_output: none
   jump_to_previous_user: Previous instruction
   jump_to_latest: Jump to latest
+  jump_to_prompt: Jump to this instruction
   pill_agent: Agent (which AI to talk to)
   pill_agent_locked: The agent can't be changed after the conversation starts. Create a new thread to use another AI
   pill_mode: Permission mode (edit/run approval level)
@@ -248,6 +249,8 @@ agent:
   thread_menu_rename: Rename
   thread_menu_continue: Continue in a new session
   thread_menu_continue_tip: "Continue in a new session with the gist of this conversation"
+  thread_menu_copy_session_id: Copy session ID
+  thread_menu_copy_session_id_none: No session yet (it starts with your first message)
   thread_menu_close: Close
   handoff_note: Continuing in a new session. Your next message carries excerpts of the previous conversation
   handoff_divider: New session from here
@@ -1089,6 +1092,8 @@ settings:
   pref_agent_auto_name: Auto-name threads
   pref_agent_prewarm: Connect agents up front
   pref_agent_prewarm_sub: "Connect before you send"
+  pref_agent_pinned_prompt: Pin the prompt
+  pref_agent_pinned_prompt_sub: "Keep the instruction behind the answer at the top while you scroll up"
   pref_sound_done: Completion sound
   pref_sound_waiting: Waiting-for-you sound
   pref_sound_volume: Notification sound volume (%)
@@ -1227,7 +1232,7 @@ settings:
   remote_err_no_project: No project to share. Open a project first.
   remote_err_not_initialized: Phone connection is not initialized yet. Run `ne remote init` in a terminal.
   remote_err_relay_busy: The relay is busy. Wait about a minute, then generate the QR again.
-  remote_err_device_limit: The device limit (8) is reached. Revoke a device you no longer use, then try again.
+  remote_err_device_limit: The device limit (8) is reached. Remove a device you no longer use, then try again.
   remote_err_node: Node.js 22+ was not found. Install it, then try again.
   remote_err_host_missing: Files required for mobile access are missing. Reinstall necoder.
   remote_err_host_start: The Remote host failed to start. See `~/.necoder/remote/host.log` for the reason.
@@ -1235,6 +1240,20 @@ settings:
   remote_err_timeout: Generating the QR timed out. Try again.
   remote_err_bad_payload: The QR payload was malformed. Check that necoder and the Remote host are on the same version.
   remote_expired: This QR expired. Generate a new pairing QR.
+  remote_devices_heading: Registered devices
+  remote_devices_empty: No registered devices
+  remote_devices_error: Could not load the device list
+  remote_device_phone: Phone
+  remote_device_online: Connected
+  remote_device_offline: Not connected
+  remote_device_waiting: Waiting for the QR scan
+  remote_device_paired: "Added %{when}"
+  remote_device_seen: "Last connected %{when}"
+  remote_device_projects: "%{count} projects"
+  remote_device_remove: Remove
+  remote_device_remove_confirm: Remove device
+  remote_device_cancel: Cancel
+  remote_device_remove_failed: Could not remove the device. Try again.
   cli_sub: Open necoder from the terminal with `ne <path>`.
   cli_row_label: ne command
   cli_row_sub_missing: "Installs to %{path} (`ne .` opens the current folder)"
@@ -1243,6 +1262,7 @@ settings:
   cli_install_button: Install
   cli_uninstall_button: Remove
   cli_busy: Working…
+  cli_not_on_path: "%{dir} is not on your PATH yet. Log out and back in to use `ne`"
   cli_admin_prompt: necoder installs the ne command into /usr/local/bin.
   cli_admin_prompt_remove: necoder removes the ne command from /usr/local/bin.
   dev_bundle_shared_install: necoder Dev.app leaves this alone. This location is shared with your regular necoder, so change it from there.
@@ -1586,6 +1606,8 @@ link:
 toast:
   open_details: Details ›
   open_folder: Open folder ›
+  remote_devices: Review devices ›
+  remote_device_added: "A new device (%{model}) was paired for phone access"
 review:
   tab_title: Review
   compare: Compare
@@ -1859,7 +1881,7 @@ ssh:
   hint_timed_out: "No response. Check the network, VPN and firewall, and the host name and port"
   hint_bad_permissions: "OpenSSH ignores ~/.ssh because its permissions are too open. Run chmod 700 ~/.ssh and chmod 600 ~/.ssh/config (and 600 for keys)"
   hint_negotiation: "The server offers no algorithm in common (an old sshd). Add the algorithms it offered (KexAlgorithms / HostKeyAlgorithms) to Host %{host} in ~/.ssh/config"
-  hint_deploy_version: "The server placed on the host does not match this necoder (server: %{actual}, needed: %{expected}). The server in the remote folder next to the necoder executable is from a different build. Put the matching one there and open the project again"
+  hint_deploy_version: "The server sent to the host does not match this necoder (server: %{actual}, needed: %{expected}). Delete any old server under ~/.local/share/necoder/remote/artifacts, or reinstall necoder, then open the project again"
   hint_deploy_checksum: "The server file arrived damaged on the host (SHA-256 mismatch). Open the project again. If it keeps happening, check free space on %{host} and the network"
   hint_deploy_decompress: "The host could not unpack the server file. Open the project again. If it keeps happening, check free space on %{host}"
   hint_deploy_install: "Could not place the server on %{host}. Check free space and write permission for ~/.local/share/necoder"

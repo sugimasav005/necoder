@@ -4258,6 +4258,16 @@
 - 検証: `cargo test --workspace`（使い捨ての HOME・64 本の test result がすべて ok）
 - 次: Release に setup.exe が付いたら、LP（`lp/index.html`・`lp/en/index.html`）の Windows のリンクを zip から setup.exe へ替えて deploy
 
+## 2026-10-20 — スマホ連携: 登録済みの端末の一覧と削除
+
+- 発端: 本人「QRでスマホから操作できるのって危なくない？」。調べると暗号と認証は堅いが、QR を先に読んだ人がそのまま登録でき、Mac 側に登録済みの端末を見る画面も消す画面も無かった（`ne remote status` / `revoke` だけ）。本人の判断で「確認ダイアログ」より先に**一覧と削除**を入れた（離席中に Mac の前で QR を発行されると、確認ダイアログも本人ではなく相手が押せるため）
+- ホスト（`relay/host`）: `devices-json` を追加。ホストが止まっていても保存済みの表から返す。`revoke` もホスト停止中はローカルで失効する（以前は host.sock に繋がらず失敗していた）。端末に `pairedAt` / `lastSeen`（保存は 60 秒に 1 回へ間引く）/ `model` を持たせた
+- PWA（`relay/public/app.mjs`）: confirm に端末の種類（UA から iPhone / iPad / Android / Mac / Windows / Linux）を添える。名前や識別子は送らない。ホストは既知の値以外を捨てる
+- 設定（`crates/settings/src/remote.rs`）: 「登録済みの端末」のカード。削除は 2 段。表示中の QR の端末を消したら QR も閉じる
+- 検証: `relay` の `npm test`（26 本）・`cargo test -p settings`（使い捨ての HOME）・隔離した本体（`NECODER_REMOTE_HOME` / `NECODER_HOME` / `NECODER_GUI_SOCK` を一時ディレクトリ・`NECODER_CHAT_PROBE=settings:remote`）を offscreen で撮って目視。実物の `necoder remote revoke` → 一覧から消えることも確認
+- 続き（本人「全部やってください」）: 新しい端末の登録を知らせる。ホストは初回の確認で GUI へ `remote_device_added`（トースト + `端末を確認 ›`）を送り、ほかの登録済みのスマホへ Push `device_added` を送る。Mac の前にいる相手はトーストを消せるので、効くのは手元のスマホへの Push の方
+- 罠: スクショ用の起動（`--features screenshot`）では管制 IPC が張られない。トーストは開発用の命令 `NECODER_CHAT_PROBE=remote-device-added:<種類>` で同じ受け口を通して撮る（`remote-devices` = トーストを押した先）
+- 未: 実機 iPhone での接続中表示と Push の文面は未確認
 
 ## 2026-10-21 — Remote SSH を ssh 1 本の上に作り直す（#79・Windows でも使える・切れても端末が死なない）
 - やったこと: issue #79（Windows で `ssh://…` が「SSH control directory を作れない: /tmp/…」で落ちる）の調べから、
@@ -4668,3 +4678,39 @@
 - 学び/罠: 統合先の host は「統合先の中」しか扱えない — Task worktree を指すパスを統合先の host に渡す所（`Worktree::with_host`・`metadata(target)`）は、手元では通るので試験（LocalHost）で見えない。SSH の振る舞いを確かめる試験は `connect_in_process` で実 protocol に通す。
 - 次: 実機（system_dev_manager）で失敗した 3 行の「やり直す」を押して確かめる（ユーザー）。Docker の実 SSH 試験（`scripts/test-remote-ssh-docker.sh`）にも Task の作成を載せる。
 
+## 2026-12-02 — Ubuntu で GUI 本体を起動（Linux 対応の実機パス）
+- やったこと: 実 Ubuntu 24.04（aarch64 / X11 / NVIDIA GB10）で necoder を起動し、出てきた穴を埋めた。
+  - `crates/necoder/Cargo.toml`: Linux だけ `gpui_platform` に `wayland` / `x11`。無いと `At least one of the "wayland" or "x11" features must be enabled` で起動直後に panic
+  - `workspace/client_decorations.rs`（新設）: Linux は `WindowDecorations::Client` + 透明背景。外周 6px の透明な帯で `start_window_resize`、`set_client_inset` で OS に寸法を伝える。最大化・タイル中は帯と角丸を外す。gpui の公開 API だけの独立実装
+  - `cli_shim`: Linux の `ne` は `~/.local/bin`（`/usr/local/bin` は root 専用で、mac のような昇格ダイアログも無く permission denied だった）。PATH に無ければ設定画面と `install-cli` で「ログインし直す」と案内
+  - `acp_client::connections::secrets`: Linux = Secret Service（`secret-service =5.1.0`・zbus 5 と RustCrypto を既存の木と共有）。本物の GNOME キーリングで往復を `#[ignore]` テストで確認
+  - `keep_awake`: Linux = `systemd-inhibit --what=idle … tail --pid=<necoder>`。プロセスグループごと止める。設定の行も Linux に出す
+  - `web_tabs`: WebView の無い環境は `open_web_tab` で既定のブラウザへ（起動時の復元は通らない）。`crash::open_url` はテストでは記録だけ（ブラウザを起こさない）
+  - テスト: WebView 前提の 11 本を `cfg_attr(target_os = "linux", ignore = …)`、ブラウザへ逃がす Linux 専用テストを 1 本。`cargo test --workspace` green
+- 学び/罠:
+  - **CI の check-linux が green でも起動できるとは限らない**。feature 無しの gpui_linux は型検査を通り、実行時に `unreachable!` で落ちる
+  - apt の依存（`libfontconfig1-dev` 等）は feature を入れて初めて要る。`!` 経由の `sudo` はパスワードを聞けず黙って失敗する＝別の端末で打ってもらう
+  - `cargo fmt --all` はこのリポジトリでは no-op ではない（未整形のファイルが多い）。全体にかけない
+  - テストが `open_url` 経由で開発者のブラウザに localhost を開いた事故 → `crash::open_url` を `cfg(test)` で記録だけにした
+  - 初回のエージェント接続は ACP アダプタ（`@agentclientprotocol/claude-agent-acp`）の npm 取得に約 95 秒かかる。その間、繋がっていないように見える
+- 次: 人の手番で編集 / 保存 / ターミナル / 縁ドラッグを実操作。Wayland セッションでも起動。CI の Linux を `cargo test` に上げて continue-on-error を外す判断
+
+## 2026-12-03 — Linux のプレビュー版を配布（v0.1.42）
+- やったこと:
+  - ドックの名前とアイコン: 窓に app_id `dev.necoder.editor`（Wayland は `WindowOptions::app_id`、X11 は窓ができた後の `set_app_id` = WM_CLASS）。`crates/necoder/src/desktop_entry.rs` が起動のたびに裏で `~/.local/share/applications/dev.necoder.editor.desktop` とアイコンを最新にする（`Exec=` は `current_exe`）。`necoder register-desktop` で同期でも呼べる（install.sh 用）
+  - 「PATH に入っていません」の案内（設定画面・`install-cli`）は Linux だけに。mac は Finder 起動で PATH が launchd の 4 つだけのことがあり、「ログインし直す」は当たらない
+  - 配布: `scripts/bundle-linux.sh` → `dist/necoder-linux-<arch>.tar.gz`（本体・`install.sh`・`remote/<triple>/`・`control/host.mjs`・ライセンス）。`scripts/linux/install.sh` は `~/.local/lib/necoder` へ入れ替え → `register-desktop` → `install-cli`。`--uninstall` で消す（設定と履歴は残す）。release.yml に `linux` ジョブ（ubuntu-22.04 / ubuntu-22.04-arm・glibc 2.35）
+  - 更新: `UpdateRoute::ReleasePage { asset_prefix }` にして、Linux は `necoder-linux-<arch>` の tar.gz があるリリースだけ「Release ページを開く」チップを出す
+  - `docs/INSTALL.md`（英日）を新設し、README の Install は OS ごとの短い案内とリンクに
+- 検証: release ビルドの tar.gz を一時 HOME に install.sh → `ne --version`・再インストール（install.sh 自身からも）・`--uninstall` を確認。パッケージ版を起動して WM_CLASS とウェルカム画面を目視
+- 学び/罠:
+  - X11 は `WindowOptions::app_id` を読まない（gpui_linux の x11 は `set_app_id` でだけ WM_CLASS を付ける）
+  - Linux の WebView 埋め込みは wry の `build_as_child` が X11 専用で、Wayland は GTK の部品として組む（`build_gtk`）必要があり gpui には置き場が無い。当面はブラウザへ退避。やるなら別プロセスの窓
+- 次: x86_64 実機と Wayland セッションでの確認、通知音（`pw-play` / `paplay`）、ドックのバッジ（Unity LauncherEntry）、.deb / AppImage
+
+## 2026-12-02 — 固定プロンプトを「その位置の回答を求めた指示」に追従させる
+
+- きっかけ: 本人「スレッドを遡ったとき、プロンプトが前回分しか上に固定されない。前はプロンプトごとに残っていた」。調べると 2026-08-18 の `4b7cd96` から `render_pinned_prompt` は `rposition` で最後のユーザー発話だけを見ており、デグレではなく元からの挙動だった。
+- 直し: `pinned_user_entry_index` を足し、ビューポート先頭にかかる回答を求めたユーザー発話を出す。先頭のユーザー発話が上端で欠けていればその発話を、上端ちょうどなら 1 つ前を出し、帯を消すのは会話の先頭に戻ったときだけにした（発話が先頭を通るたびに帯が消えると、帯の高さぶん transcript が上下に揺れる）。帯のクリックは最新なら末尾へ、古い指示ならその指示へスクロールする。設定 `agent_pinned_prompt`（既定 on）で帯ごと消せ、設定 › 動作とエディタにトグルを置いた。
+- 検証: `cargo test -p agent_panel`（208・新規 `pinned_prompt_follows_the_answer_at_the_viewport_top`）/ `cargo test -p settings_core`（37・新規 `pinned_prompt_defaults_on_and_can_be_turned_off`）。GUI の目視は Metal Toolchain が無く未実施。
+- 次: 実機で、長い回答を上へ遡ったときに帯がその位置の古い指示へ切り替わることと、設定 off で消えることを確認。
