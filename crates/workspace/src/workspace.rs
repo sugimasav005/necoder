@@ -48,6 +48,7 @@ pub(crate) use ui::{DraggedFile, Picker, PickerEvent, PickerItem};
 
 // ── 子モジュール（Rust の descendant 可視性で hub の private にアクセス可能）──
 mod chrome;
+mod client_decorations;
 mod commands;
 mod control_ipc;
 mod control_transport;
@@ -104,6 +105,9 @@ mod terminal_settings;
 mod terminal_tabs;
 mod usage_view;
 mod worktree_delete;
+pub use client_decorations::{
+    identify_window, window_app_id, APP_ID, WINDOW_BACKGROUND, WINDOW_DECORATIONS,
+};
 pub use control_ipc::control_socket_path;
 pub use font_settings::install_font_settings;
 pub use keep_awake::install_keep_awake;
@@ -402,10 +406,6 @@ const TITLEBAR_HEIGHT: f32 = 38.0;
 /// **窓をドラッグで動かす手段が無い**（2026-10-09 Windows 11 のユーザー報告。最大化と
 /// Win+矢印は効くのに移動だけできない、という症状）。
 pub const WINDOW_IS_MOVABLE: bool = cfg!(target_os = "windows");
-/// 窓の app_id（Linux の Wayland app_id / X11 WM_CLASS）。GNOME などの Dock は、これと同じ名前の
-/// `.desktop`（`packaging/linux/dev.necoder.editor.desktop`）を探してアイコンと名前を出す。
-/// 無いと汎用アイコンになり、ピン留めもできない。mac の bundle ID・通知の身元（`set_app_identity`）と揃える。
-pub const APP_ID: &str = "dev.necoder.editor";
 const TABSTRIP_HEIGHT: f32 = 34.0;
 const BREADCRUMB_HEIGHT: f32 = 26.0;
 const STATUSBAR_HEIGHT: f32 = 26.0;
@@ -2569,9 +2569,11 @@ impl Render for Workspace {
             });
         }
         let theme = self.theme.clone();
+        // Linux の自前の窓の縁（client_decorations.rs）。最大化・タイル中は角丸を外す。
+        let client_tiling = client_decorations::client_tiling(window);
         // 窓縁のプロジェクト色枠（方向感覚・Peacock 相当。面は塗らず縁の 2px 線のみ = UI-SPEC §1.3）。
         // リモートでは「今どのマシンか」を窓ごと一目で判る signal になる。
-        div()
+        let root = div()
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
             // GPUI 側で押された＝ネイティブ WebView の外のクリック。OS のキーボードフォーカスを
@@ -2804,7 +2806,7 @@ impl Render for Workspace {
             .border_2()
             .border_color(self.frame_accent())
             // 窓の角丸(10px・UI-SPEC §1.4)に枠を沿わせる。四角い枠だと隅が窓の丸みでクリップされ細く見える。
-            .rounded(px(10.))
+            .rounded(px(client_decorations::root_corner_radius(client_tiling)))
             .text_color(theme.fg0)
             .font_family(ui::ui_font(cx)) // UI の書体（既定 IBM Plex Sans JP・bin で bundle 済み・設定 `ui_font_family`）
             .text_size(px(12.5))
@@ -2907,7 +2909,8 @@ impl Render for Workspace {
             .children(self.render_explorer_discard_confirm(cx))
             .children(self.render_explorer_delete_confirm(cx))
             .children(self.render_project_flash(cx)) // キーボード切替の行き先名フラッシュ
-            .children(self.render_confetti(cx)) // 最前面（祝いの紙吹雪）
+            .children(self.render_confetti(cx)); // 最前面（祝いの紙吹雪）
+        client_decorations::wrap(root, window)
     }
 }
 
@@ -3967,6 +3970,10 @@ mod tests {
 
     /// PDF は OS のビューアを載せた表示専用タブとして開くこと。
     /// 以前はテキスト経路へ落ちて UTF-8 デコードに失敗し、**タブが 1 枚も開かず無反応**だった。
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "Linux は WebView を持たない（WebKitGTK を引かない判断・webview_view::is_supported）"
+    )]
     #[gpui::test]
     fn opening_a_pdf_gives_a_native_viewer_tab_not_a_text_buffer(cx: &mut gpui::TestAppContext) {
         let root = std::env::temp_dir().join(format!("necoder_pdf_tab_{}", std::process::id()));

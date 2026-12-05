@@ -44,6 +44,14 @@ pub use attention::{thread_state_layers, wants_attention, AttentionCounts, State
 
 /// 画面に出ているスレッドを「見た」とするまでの時間（素通りでは未確認を消さない）。
 const VIEW_DWELL: std::time::Duration = std::time::Duration::from_millis(700);
+/// 選択ピルのメニューの高さの上限。超えた選択肢（opencode のモデル一覧など）はスクロールで選ぶ。
+const SELECTOR_MENU_MAX_HEIGHT: f32 = 320.;
+/// 選択ピルのメニューの幅の上限。長い名前は末尾を … で畳む。
+const SELECTOR_MENU_MAX_WIDTH: f32 = 320.;
+/// composer の選択ピルに出す値の幅の上限。
+const SELECTOR_PILL_MAX_WIDTH: f32 = 200.;
+/// これより長い選択肢の名前は、畳まれても読めるようツールチップに全文を出す。
+const SELECTOR_LABEL_TOOLTIP_CHARS: usize = 36;
 
 pub use chat::{snippet_around, ChatRow};
 pub use history::fresh_agent_sessions;
@@ -268,6 +276,17 @@ fn previous_user_entry_index(entries: &[Entry], top_item: usize) -> Option<usize
         .iter()
         .take(top_item.min(entries.len()))
         .rposition(|entry| matches!(entry, Entry::User(_)))
+}
+
+/// 固定プロンプトに出すユーザー発話。ビューポート先頭にかかっている回答を求めた指示を返す。
+/// 先頭のユーザー発話が上端で欠けていればその発話を、上端ちょうどに揃っていれば 1 つ前を返す。
+/// 発話が先頭を通るたびに帯が消えると、帯の高さぶん transcript が上下に揺れるため、帯を消すのは
+/// 会話の先頭まで戻ったときだけにする。
+fn pinned_user_entry_index(entries: &[Entry], top: ListOffset) -> Option<usize> {
+    if top.offset_in_item > px(0.) && matches!(entries.get(top.item_ix), Some(Entry::User(_))) {
+        return Some(top.item_ix);
+    }
+    previous_user_entry_index(entries, top.item_ix)
 }
 
 /// transcript の選択可能リージョンの同一性（エントリ index, そのエントリ内の連番）。
@@ -2464,6 +2483,8 @@ pub struct AgentPanel {
     transcript_list: ListState,
     /// 設定から反映した（送信メッセージ, AI の返答本文）の文字サイズ。
     transcript_font_sizes: (f32, f32),
+    /// 設定 `agent_pinned_prompt` を反映した固定プロンプトの表示可否（変化時だけ再描画する）。
+    pinned_prompt_enabled: bool,
     /// 直近にレイアウトされたビューポート先頭の項目 index（[`Self::transcript_top_item`]）。
     transcript_top_item_seen: Cell<usize>,
     /// transcript 専用フォーカス。出力をドラッグした後の ⌘A / ⌘C を composer の選択状態から
@@ -2471,6 +2492,8 @@ pub struct AgentPanel {
     transcript_focus: FocusHandle,
     /// スレッドタブ列の横スクロール（タブが増えても潰さず左右へ送れる。縦ホイールも横送りにマップ）。
     tabs_scroll: ScrollHandle,
+    /// 選択ピルのメニューの選択肢の縦スクロール（開いた時に選択中の行を見せる）。
+    selector_menu_scroll: ScrollHandle,
     /// スレッドの見せ方（Bar 横タブ / List 縦リスト。登録式・スイッチャで切替）。
     tabs_view: AgentTabsView,
     /// Fleet の作業ペインに埋め込まれている（＝自前のスレッドタブ行を描かない）。
@@ -2773,6 +2796,10 @@ impl AgentPanel {
                 panel.composer.update(cx, |composer, cx| {
                     composer.set_submit_on_enter(submit_on_enter, cx)
                 });
+                cx.notify();
+            }
+            if panel.pinned_prompt_enabled != settings.agent_pinned_prompt {
+                panel.pinned_prompt_enabled = settings.agent_pinned_prompt;
                 cx.notify();
             }
             // 接続・認証の環境を替えたら、まだ使っていない先張りを今の設定で張り直す（issue #38 H3）。
@@ -3113,9 +3140,11 @@ PYEOF"#;
             renaming: None,
             transcript_list,
             transcript_font_sizes: settings::get(cx).agent_font_sizes(),
+            pinned_prompt_enabled: settings::get(cx).agent_pinned_prompt,
             transcript_top_item_seen: Cell::new(0),
             transcript_focus: cx.focus_handle(),
             tabs_scroll: ScrollHandle::new(),
+            selector_menu_scroll: ScrollHandle::new(),
             tabs_view: initial_tabs_view(&settings::get(cx).agent_tabs_view),
             embedded: false,
             prompt_context: std::collections::HashMap::new(),
@@ -5453,6 +5482,20 @@ PYEOF"#;
         self.transcript_top_item_seen.get()
     }
 
+    /// [`Self::transcript_top_item`] に、その項目の上端がどれだけ欠けているかを添えたもの。
+    /// 番兵の間は直前の項目の上端（欠けなし）として扱う。
+    fn transcript_top_offset(&self) -> ListOffset {
+        let top = self.transcript_list.logical_scroll_top();
+        if top.item_ix < self.transcript_list.item_count() {
+            self.transcript_top_item_seen.set(top.item_ix);
+            return top;
+        }
+        ListOffset {
+            item_ix: self.transcript_top_item_seen.get(),
+            offset_in_item: px(0.),
+        }
+    }
+
     /// `logical_scroll_top` が番兵値のまま（= まだレイアウトされていない）か。
     ///
     /// 項目が 0 の時は決める先頭が無いので待たない。gpui は 0 項目の一覧に `item_ix = 0` を返し続ける
@@ -6474,6 +6517,15 @@ PYEOF"#;
         if self.open_menu.is_some() && selector != Selector::Agent {
             self.refresh_login_fingerprint(cx);
         }
+        if self.open_menu.is_some() {
+            let current = self.selector_value(selector);
+            let selected = self
+                .selector_choices(selector, cx)
+                .iter()
+                .position(|option| option.value == current)
+                .unwrap_or(0);
+            self.selector_menu_scroll.scroll_to_item(selected);
+        }
         cx.notify();
     }
 
@@ -7092,7 +7144,13 @@ PYEOF"#;
             .when(selector == Selector::Agent, |element| {
                 element.child(agent_badge(&value, 12.))
             })
-            .child(value.clone())
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(px(SELECTOR_PILL_MAX_WIDTH))
+                    .truncate()
+                    .child(value.clone()),
+            )
             .when_some(connection, |element, connection| {
                 element.child(
                     div()
@@ -7145,7 +7203,8 @@ PYEOF"#;
             .bottom(px(24.)) // ピル（高さ ~20）の少し上に開く
             .when(align_right, |element| element.right(px(0.)))
             .when(!align_right, |element| element.left(px(0.)))
-            .w(px(180.))
+            .min_w(px(180.))
+            .max_w(px(SELECTOR_MENU_MAX_WIDTH))
             .bg(theme.bg2)
             .border_1()
             .border_color(theme.border)
@@ -7157,44 +7216,69 @@ PYEOF"#;
             )
             .blur_radius(px(16.))])
             .p(px(4.))
+            // 下の transcript へクリック・ホイールを通さない。
+            .occlude()
             // タブ、transcript、別のピル、パネル外を含め、どこか他を押したら閉じる。
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.open_menu = None;
                 cx.notify();
             }))
-            .children(
-                options
-                    .into_iter()
-                    .enumerate()
-                    .map(|(option_index, option)| {
-                        // 一致判定は **value_id で**。表示名で比べると綴り違いで選択中が消える。
-                        let selected = option.value == current;
-                        div()
-                            .id(("selector-option", option_index))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .px(px(9.))
-                            .py(px(5.))
-                            .rounded(px(5.))
-                            .text_size(px(12.))
-                            .text_color(if selected { theme.fg0 } else { theme.fg1 })
-                            .cursor_pointer()
-                            .when(selected, |element| element.bg(theme.bg3))
-                            .hover(|style| style.bg(theme.bg3))
-                            // エージェント選択だけブランドバッジ付き（Mode/Model/Effort は文字のみ）
-                            .when(selector == Selector::Agent, |element| {
-                                element.child(agent_badge(&option.label, 14.))
-                            })
-                            .child(option.label.clone())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _window, cx| {
-                                    cx.stop_propagation(); // ピルの toggle が再発火して開き直すのを防ぐ
-                                    this.select_option(selector, option.value.clone(), cx)
-                                }),
-                            )
-                    }),
+            .child(
+                div()
+                    .id("selector-options")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(SELECTOR_MENU_MAX_HEIGHT))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.selector_menu_scroll)
+                    .children(
+                        options
+                            .into_iter()
+                            .enumerate()
+                            .map(|(option_index, option)| {
+                                // 一致判定は **value_id で**。表示名で比べると綴り違いで選択中が消える。
+                                let selected = option.value == current;
+                                let long =
+                                    option.label.chars().count() > SELECTOR_LABEL_TOOLTIP_CHARS;
+                                div()
+                                    .id(("selector-option", option_index))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .px(px(9.))
+                                    .py(px(5.))
+                                    .rounded(px(5.))
+                                    .text_size(px(12.))
+                                    .text_color(if selected { theme.fg0 } else { theme.fg1 })
+                                    .cursor_pointer()
+                                    .when(selected, |element| element.bg(theme.bg3))
+                                    .hover(|style| style.bg(theme.bg3))
+                                    // エージェント選択だけブランドバッジ付き（Mode/Model/Effort は文字のみ）
+                                    .when(selector == Selector::Agent, |element| {
+                                        element.child(agent_badge(&option.label, 14.))
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .child(option.label.clone()),
+                                    )
+                                    .when(long, |element| {
+                                        element.tooltip(Tooltip::text(
+                                            option.label.to_string(),
+                                            theme.clone(),
+                                        ))
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _window, cx| {
+                                            cx.stop_propagation(); // ピルの toggle が再発火して開き直すのを防ぐ
+                                            this.select_option(selector, option.value.clone(), cx)
+                                        }),
+                                    )
+                            }),
+                    ),
             )
             .with_animation(
                 "selector-menu",
@@ -10318,34 +10402,35 @@ PYEOF"#;
         }
     }
 
-    /// 直近のユーザー発話（＝いまの問い）を transcript 上部に固定表示する帯。長い回答を
+    /// いま見ている位置の回答を求めたユーザー発話を transcript 上部に固定表示する帯。長い回答を
     /// スクロールしても「何を頼んだか」を見失わないための常設リマインダで、tail-follow で
     /// 空きがちな上部の余白も埋める。本文クリックで最新（回答の末尾）へスクロール、
-    /// ▸ で全文の展開/折り畳み。
+    /// ▸ で全文の展開/折り畳み。上へ遡っているときは、その位置の回答を求めた古い指示を出す
+    /// （最新の指示だけを出し続けると、遡った先の文脈を見失う）。設定 `agent_pinned_prompt` で
+    /// 帯ごと消せる。
     ///
     /// **既定は必ず 1 行**。`truncate()` は横あふれしか畳まないので、改行を含む問いはそのまま
     /// 行数ぶん帯が伸び、下の回答を画面外へ押し出していた（2026-09-11 報告）。畳みは
     /// [`flatten_digest_line`]（先頭行 + …）で行い、展開しても [`PINNED_PROMPT_MAX_HEIGHT`] で
     /// 頭打ちにする＝帯が回答を潰さないことを構造で保証する。
     fn render_pinned_prompt(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.pinned_prompt_enabled {
+            return None;
+        }
         let entries = &self.threads.get(self.active)?.entries;
         let last_user = entries
             .iter()
             .rposition(|entry| matches!(entry, Entry::User(_)))?;
-        // 直近の問いがビューポート上端より上に隠れている時だけ固定表示する。まだ見えている
-        // （＝上部に余白が無い短いスレッド）なら transcript の User エントリと重複させない。
-        let top_item = self.transcript_top_item();
-        if last_user >= top_item {
-            return None;
-        }
-        let prompt = match &entries[last_user] {
+        let pinned_user = pinned_user_entry_index(entries, self.transcript_top_offset())?;
+        let is_latest = pinned_user == last_user;
+        let prompt = match &entries[pinned_user] {
             Entry::User(text) => text.clone(),
             _ => return None,
         };
         let theme = self.theme.clone();
         let color = self.active_color();
         // 展開状態は transcript の User エントリと共有する（同じ 1 発話なので別々に持たない）。
-        let requested = self.is_input_expanded(last_user);
+        let requested = self.is_input_expanded(pinned_user);
         let (body, foldable) = pinned_prompt_body(&prompt, requested);
         let expanded = foldable && requested;
         Some(
@@ -10393,7 +10478,7 @@ PYEOF"#;
                             MouseButton::Left,
                             cx.listener(move |this, _, _window, cx| {
                                 cx.stop_propagation(); // 帯本体の「最新へ」を巻き込まない
-                                this.toggle_input(last_user, cx);
+                                this.toggle_input(pinned_user, cx);
                             }),
                         )
                 }))
@@ -10414,14 +10499,25 @@ PYEOF"#;
                         .child(body),
                 )
                 .tooltip(Tooltip::text(
-                    i18n::t!("agent.jump_to_latest"),
+                    if is_latest {
+                        i18n::t!("agent.jump_to_latest")
+                    } else {
+                        i18n::t!("agent.jump_to_prompt")
+                    },
                     theme.clone(),
                 ))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _window, cx| {
+                    cx.listener(move |this, _, _window, cx| {
                         cx.stop_propagation();
-                        this.transcript_list.scroll_to_end();
+                        if is_latest {
+                            this.transcript_list.scroll_to_end();
+                        } else {
+                            this.transcript_list.scroll_to(ListOffset {
+                                item_ix: pinned_user,
+                                offset_in_item: px(0.),
+                            });
+                        }
                         cx.notify();
                     }),
                 )
@@ -12199,21 +12295,27 @@ PYEOF"#;
             .as_ref()
             .is_some_and(|focus| focus.is_focused(window));
         let mut menu = div()
+            .debug_selector(|| "context-menu".into())
             .absolute()
             .left(px(11.))
             .bottom(px(150.))
             .w(px(320.))
             .max_h(px(300.))
+            .flex()
+            .flex_col()
             .overflow_hidden()
             .bg(theme.bg2)
             .border_1()
             .border_color(theme.border)
             .rounded(px(8.))
             .p(px(4.))
+            // 下の transcript へクリック・ホイールを通さない（候補の上でスクロールしても背面が動かない）。
+            .occlude()
             // 入力行（手書きキー流儀・fuzzy は打つたび即時）。
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(px(4.))
                     .mx(px(4.))
@@ -12242,30 +12344,41 @@ PYEOF"#;
                 .track_focus(focus)
                 .on_key_down(cx.listener(Self::on_context_key_down));
         }
-        menu.children(matches.into_iter().enumerate().map(|(file_index, path)| {
-            let already = attached.contains(&path);
-            div()
-                .id(("context-file", file_index))
-                .flex()
-                .items_center()
-                .px(px(9.))
-                .py(px(4.))
-                .rounded(px(5.))
-                .text_size(px(11.5))
-                .text_color(if already { theme.fg2 } else { theme.fg1 })
-                .cursor_pointer()
-                .hover(|style| style.bg(theme.bg3))
-                .child(path.clone())
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        // ドロップダウンの track_focus（閉じる面）へフォーカスを渡さない。
-                        cx.stop_propagation();
-                        this.add_context(path.clone(), cx);
-                        this.focus_composer(window, cx);
-                    }),
-                )
-        }))
+        // 候補が面の高さを超えたら候補の中だけでスクロールする（入力行は上に残す）。
+        let rows = div()
+            .id("context-files")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        menu.child(
+            rows.children(matches.into_iter().enumerate().map(|(file_index, path)| {
+                let already = attached.contains(&path);
+                div()
+                    .id(("context-file", file_index))
+                    .debug_selector(move || format!("context-file-{file_index}"))
+                    .flex()
+                    .items_center()
+                    .px(px(9.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .text_size(px(11.5))
+                    .text_color(if already { theme.fg2 } else { theme.fg1 })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.bg3))
+                    .child(path.clone())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            // ドロップダウンの track_focus（閉じる面）へフォーカスを渡さない。
+                            cx.stop_propagation();
+                            this.add_context(path.clone(), cx);
+                            this.focus_composer(window, cx);
+                        }),
+                    )
+            })),
+        )
     }
 
     /// ＋context 絞り込みのキー入力（Esc 閉じ / backspace / 印字。Enter は先頭候補を添付）。
@@ -14108,7 +14221,7 @@ impl Render for AgentPanel {
                 })
             })
             .child(self.render_meta(active, cx))
-            // いまの問い（直近のユーザー発話）を上部に固定（長い回答でも見失わない・上部余白も埋める）。
+            // 先頭に見えている回答を求めたユーザー発話を上部に固定（長い回答でも見失わない）。
             .children(self.render_pinned_prompt(cx))
             // エージェントの実行プラン（あれば transcript 上部に常設・M12-9）。
             .children(self.render_plan())
@@ -16256,6 +16369,31 @@ PYEOF"#;
         assert_eq!(previous_user_entry_index(&entries, usize::MAX), Some(2));
     }
 
+    /// 固定プロンプトは、ビューポート先頭にかかる回答を求めた指示を出す。帯を消すのは会話の先頭に
+    /// 戻ったときだけで、発話が先頭を通っても帯は残る（上へ遡るほど、その位置の古い指示へ切り替わる）。
+    #[test]
+    fn pinned_prompt_follows_the_answer_at_the_viewport_top() {
+        let entries = vec![
+            Entry::User("first".into()),
+            Entry::Agent("answer".into()),
+            Entry::User("second".into()),
+            Entry::Agent("long answer".into()),
+        ];
+
+        let at = |item_ix: usize, offset: f32| ListOffset {
+            item_ix,
+            offset_in_item: px(offset),
+        };
+
+        assert_eq!(pinned_user_entry_index(&entries, at(3, 40.)), Some(2));
+        assert_eq!(pinned_user_entry_index(&entries, at(2, 10.)), Some(2));
+        assert_eq!(pinned_user_entry_index(&entries, at(2, 0.)), Some(0));
+        assert_eq!(pinned_user_entry_index(&entries, at(1, 0.)), Some(0));
+        assert_eq!(pinned_user_entry_index(&entries, at(0, 10.)), Some(0));
+        assert_eq!(pinned_user_entry_index(&entries, at(0, 0.)), None);
+        assert_eq!(pinned_user_entry_index(&entries, at(4, 0.)), Some(2));
+    }
+
     /// message rail（O17）: 発話が 3 つ以上ある時だけ、発話ごとに印。位置はエントリの並びで割り、
     /// いま読んでいる指示（先頭にかかる直前の発話）だけ current。
     #[test]
@@ -17063,6 +17201,70 @@ PYEOF"#;
                 "composer へ戻る"
             );
         });
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    /// ＋context の候補の上でホイールを回すと、候補の中だけが動き背面の transcript は動かない。
+    #[gpui::test]
+    fn context_menu_scroll_does_not_reach_transcript(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "context_scroll");
+        let (panel, cx) = cx.add_window_view(|_window, cx| {
+            let mut panel = AgentPanel::new(Theme::dark(), cx);
+            panel.context_files = (0..40)
+                .map(|index| SharedString::from(format!("src/file_{index:02}.rs")))
+                .collect();
+            let active = panel.active;
+            panel.threads[active].entries = (0..200)
+                .map(|index| Entry::Agent(format!("応答 {index}").into()))
+                .collect();
+            panel
+        });
+        cx.update(|window, cx| {
+            panel.update(cx, |panel, cx| panel.toggle_context_menu(window, cx));
+        });
+        cx.run_until_parked();
+        let scroll_at =
+            |cx: &mut gpui::VisualTestContext, position: gpui::Point<Pixels>, delta_y: f32| {
+                cx.simulate_event(gpui::ScrollEvent {
+                    position,
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta_y))),
+                    ..Default::default()
+                });
+                cx.run_until_parked();
+            };
+        let transcript_top = |cx: &mut gpui::VisualTestContext| {
+            panel.read_with(cx, |panel, _cx| {
+                let top = panel.transcript_list.logical_scroll_top();
+                (top.item_ix, top.offset_in_item)
+            })
+        };
+        let menu = cx
+            .debug_bounds("context-menu")
+            .expect("＋context が描かれている");
+        let first_row = cx.debug_bounds("context-file-0").expect("先頭の候補");
+
+        // 背面に届けば transcript は動く（この位置で動くことを先に確かめる）。
+        let before = transcript_top(cx);
+        scroll_at(
+            cx,
+            gpui::point(menu.right() + px(40.), menu.top() - px(100.)),
+            300.,
+        );
+        let moved = transcript_top(cx);
+        assert_ne!(before, moved, "transcript の上ならホイールで動く");
+
+        // 候補の上で上下どちらに回しても transcript は動かない。
+        scroll_at(cx, menu.center(), -300.);
+        scroll_at(cx, menu.center(), 120.);
+        assert_eq!(transcript_top(cx), moved, "背面へホイールが抜けない");
+
+        // 候補の中身はスクロールする（下へ回すと先頭の行が上へずれる）。
+        scroll_at(cx, menu.center(), -300.);
+        let scrolled_row = cx.debug_bounds("context-file-0");
+        assert!(
+            scrolled_row.is_none_or(|row| row.top() < first_row.top()),
+            "候補の中だけがスクロールする"
+        );
         let _ = std::fs::remove_file(settings_path);
     }
 
@@ -20560,6 +20762,34 @@ PYEOF"#;
         );
         let _ = std::fs::remove_file(settings_path);
     }
+
+    /// セッション id のコピー: セッションがあれば全文を写す。セッションがまだ無いスレッドでは何も写さない。
+    #[gpui::test]
+    fn copying_the_session_id_needs_a_session(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "copy_session_id");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+        panel.update(cx, |panel, cx| {
+            let active = panel.active;
+            assert!(!panel.copy_thread_session_id(active, cx));
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("before".to_string())
+        );
+        let session_id = "0f6c2a1e-1111-4a5b-9c8d-123456789abc";
+        panel.update(cx, |panel, cx| {
+            let active = panel.active;
+            panel.threads[active].acp_session_id = Some(session_id.into());
+            assert!(panel.copy_thread_session_id(active, cx));
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(session_id.to_string())
+        );
+        let _ = std::fs::remove_file(settings_path);
+    }
+
     /// 回帰: ストリーミング中、直近の問いがまだ見えている間に transcript が上下へ揺れない
     /// （2026-09-17）。`scroll_to_end` 直後の `logical_scroll_top` は末尾の番兵値（= 項目数）で、
     /// これを読んだ固定プロンプトが「問いは上に隠れた」と誤判定して 1 フレームおきに出没し、

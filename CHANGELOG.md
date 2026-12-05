@@ -13,16 +13,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 - **Linux: open an HTML preview in your default browser**: necoder has no built-in web view on Linux, so the HTML preview used to stop at "HTML preview currently supports macOS and Windows". The panel now says that you can open the file in your browser and has an **Open in Browser** button, which hands the local `.html` file to your default browser (`xdg-open`). If it can't be opened, the panel says why (the file is missing, or the browser command failed). For a file on an SSH host it explains that the file isn't on this computer, and HTML written by an agent stays sandboxed and is not handed to the browser. macOS and Windows are unchanged.
 
+- **Copy the session ID**: right-click a thread tab and choose "Copy session ID". Paste it into `claude --resume` and similar commands to pick up the same conversation in a terminal.
+
 ### Changed
 
 - **Clicking a project on the rail switches when you release the button** (it used to switch on press), so that dragging a project that is not active does not switch to it.
 - **GPUI updated** to zed-industries/zed@a36d485 (from b2d9c2e, August 2026), and the Rust toolchain to 1.100.0 to match. On Windows, GPUI now keeps child windows such as WebView2 above its own surface (zed#66368), and its renderer changed: fewer overdraws with a depth buffer, improved path rendering, color emoji layers composited on the CPU, translucent layers blended source-over, and fixes for window placement on monitors with different DPI and for a crash when displays change. The Zed crates necoder uses are now all Apache-2.0 (`ztracing` was relicensed and `zlog` is no longer a dependency).
+- **Pinned prompt follows what you are reading**: when you scroll up through a long answer, the band at the top now shows the instruction that asked for the answer at the top of the view, not always the latest one. Click the band to jump to that instruction. Settings › Behavior & editor has "Pin the prompt" to turn the band off.
 
 ### Fixed
 
 - **Windows: HTML preview, Web tabs and PDF tabs were blank.** The page was loaded, but necoder's own drawing surface was composited on top of it. The updated GPUI (see Changed) composites its surface under child windows, so the page shows while necoder keeps drawing with DirectComposition.
 - **The window froze during local file operations in the explorer.** Move to trash, Duplicate, New file / New folder, Rename, Discard changes and copying files dropped from Finder ran while the window waited. Moving to the trash was slow: on macOS necoder waits for the `trash` command or Finder for each item, and on Windows it waits for the Recycle Bin. These operations now run in the background, so the window keeps responding. One ⌘Z still undoes the whole operation, and what is selected afterwards is the same as before.
 - **After a download, “Reveal in Finder” opened the folder one level up.** When you downloaded several items, it opened the folder above the save folder, with the save folder selected. The button is now “Open folder” and it opens the save folder itself, for one item or several.
+- **Long model lists can be scrolled**: the model, effort, mode and agent menus above the input now stop at 320px tall and scroll, so every model an agent such as opencode offers can be picked. Long names no longer spill past the menu; they end with … and show in full on hover.
 
 ### 日本語
 
@@ -34,16 +38,57 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 - **Linux で HTML プレビューを既定のブラウザで開けるようにしました**: Linux の necoder はアプリ内の WebView を持たないため、HTML のプレビューは「macOS / Windows に対応しています」と出るだけで止まっていました。今はブラウザで開けることを書き、**ブラウザで開く** ボタンで手元の `.html` を既定のブラウザ（`xdg-open`）に渡します。開けなかったときは理由（ファイルが見つからない・ブラウザを起動するコマンドが失敗した）を出します。SSH 先のファイルは手元に無いので開けないことを、エージェントが書いた HTML は閉じ込めて表示するのでブラウザへ渡さないことを書きます。macOS と Windows の挙動は変わりません。
 
+- **セッション ID をコピー**: スレッドのタブを右クリックして「セッション ID をコピー」を選ぶと、エージェントのセッション ID をコピーできます。`claude --resume` などに貼れば、同じ会話をターミナルで続けられます。
+
 ### 変更
 
 - **レールのプロジェクトのクリックは、ボタンを離した時に切り替わるようにしました**（以前は押した時）。アクティブでないプロジェクトを掴んで動かしただけで切り替わらないようにするためです。
 - **GPUI を更新しました**（zed-industries/zed@a36d485・以前は 2026 年 8 月の b2d9c2e）。合わせて Rust のツールチェインを 1.100.0 に上げました。Windows では、GPUI が WebView2 などの子窓を自分の描画面より上に出すようになり（zed#66368）、描画も変わりました（深度バッファで重ね描きを減らす・パス描画の改善・カラー絵文字のレイヤーを CPU で合成・半透明のレイヤーを source-over で重ねる・DPI の違うモニタでの窓の位置とディスプレイ変更時のクラッシュの修正）。necoder が使う Zed の crate はすべて Apache-2.0 になりました（`ztracing` のライセンスが変わり、`zlog` は依存から外れました）。
+- **固定プロンプトが読んでいる回答に追従**: 長い回答を上へスクロールすると、上部の帯が「最新の指示」ではなく「その位置の回答を求めた指示」に切り替わるようになりました。帯を押すとその指示へ移動します。設定 › 動作とエディタの「固定プロンプト」で帯を消せます。
 
 ### 修正
 
 - **Windows で HTML のプレビュー・Web タブ・PDF タブが空になっていました。** ページは読み込まれていましたが、necoder 自身の描画面がその上に重なっていました。新しい GPUI（上の「変更」）は自分の描画面を子窓の下に合成するので、DirectComposition で描いたままページが見えるようになりました。
 - **エクスプローラで手元のファイルを操作すると、画面が固まっていました。** ゴミ箱に入れる・複製・新規ファイル/フォルダ・名前の変更・変更の破棄・Finder から落としたファイルのコピーを、画面を止めたまま行っていたためです。特にゴミ箱は遅く、macOS では 1 件ごとに `trash` コマンドや Finder の終わりを、Windows ではごみ箱の処理の終わりを待っていました。これらを背景で行うようにし、操作の間も画面が動くようにしました。⌘Z の 1 回で操作全体が戻ること、操作の後に何が選ばれるかは今までと同じです。
 - **ダウンロード後の「Finder で表示」で、1 つ上のフォルダが開いていました。** 複数をダウンロードしたとき、保存先の 1 つ上のフォルダを開いて保存先を選んでいました。ボタンを「保存先のフォルダを開く」にし、1 件でも複数でも保存先のフォルダそのものを開くようにしました。
+- **長いモデル一覧をスクロールして選べる**: 入力欄の上のモデル、思考量、モード、エージェントのメニューは、高さ 320px を超えるとスクロールするようになりました。opencode のように選択肢が多いエージェントでも、すべてのモデルを選べます。長い名前はメニューからはみ出さず、末尾を … で畳み、マウスを載せると全文を出します。
+## [0.1.42] - 2026-12-03
+
+necoder now runs on Linux. Ubuntu 22.04+ and Debian 12+ (x86_64 and arm64) get a preview build with a one-line installer. You can also see and remove the phones connected to necoder, and Remote SSH folder uploads and deploy errors work better.
+
+### Added
+
+- **Linux (preview)**: `necoder-linux-x86_64.tar.gz` and `necoder-linux-arm64.tar.gz` on Releases. `install.sh` installs for your user only (no sudo) into `~/.local/lib/necoder`, adds necoder to the app list and the dock with its icon, and puts the `ne` command in `~/.local/bin`. See [docs/INSTALL.md](https://github.com/iKora128/necoder/blob/main/docs/INSTALL.md). On Linux:
+  - necoder draws its own title bar (no second system title bar) and you resize the window from its edges.
+  - API keys for connections are kept in your keyring (GNOME Keyring / KWallet), and "keep awake while agents work" uses `systemd-inhibit`.
+  - Localhost links, PDF and HTML preview open in your browser or default app, because there is no built-in web view on Linux yet.
+  - necoder tells you when a new version is out and opens the release page.
+- **Registered devices in Settings › Phone connection**: each phone shows its type, whether it is connected, when it was paired and last seen, and how many projects it shares. You can remove one (with a confirmation). When a new phone is paired, necoder shows a notice and your other phones get a push.
+
+### Fixed
+
+- **Remote SSH: uploading a folder** failed with "No such file or directory" at the first file. necoder now creates the folders first. Thanks to @sugimasav005 (#87).
+- **Remote SSH: empty folders** created, moved or deleted in the terminal did not show up in (or disappear from) the file tree. Thanks to @sugimasav005 (#88).
+- **Remote SSH: placing the server** showed only "exit code: 1" when it failed. It now says why (version, SHA-256, unpacking or placing) and what to do. Thanks to @sugimasav005 (#89).
+
+### 日本語
+
+necoder が Linux で動くようになりました。Ubuntu 22.04 以降と Debian 12 以降（x86_64 / arm64）向けに、1 行で入るプレビュー版を出しました。スマホ連携で登録したスマホの一覧と削除ができるようになり、Remote SSH のフォルダのアップロードと配備の失敗の表示も直しました。
+
+### 追加
+
+- **Linux（プレビュー版）**: Releases に `necoder-linux-x86_64.tar.gz` と `necoder-linux-arm64.tar.gz` を付けました。`install.sh` が自分のユーザーだけに入れ（sudo は不要）、置き場は `~/.local/lib/necoder` です。アプリ一覧とドックにアイコン付きで登録し、`ne` コマンドを `~/.local/bin` に置きます。手順は [docs/INSTALL.md](https://github.com/iKora128/necoder/blob/main/docs/INSTALL.md#necoder-のインストール) にあります。Linux では:
+  - necoder が自分で titlebar を描きます（OS の titlebar と 2 段になりません）。窓の縁を掴んで大きさを変えられます。
+  - 接続の API キーはキーリング（GNOME キーリング / KWallet）に入ります。「作業中はスリープさせない」は `systemd-inhibit` を使います。
+  - localhost のリンク・PDF・HTML のプレビューは、ブラウザか既定のアプリで開きます（Linux にはまだ組み込みの WebView がありません）。
+  - 新しいバージョンが出ると知らせ、リリースのページを開きます。
+- **設定 › スマホ連携 の登録済みの端末**: 端末ごとに種類・接続中かどうか・登録と最終接続の時刻・共有しているプロジェクト数を出し、確認つきで削除できます。新しい端末が登録されると necoder に知らせが出て、ほかの登録済みのスマホに Push が届きます。
+
+### 修正
+
+- **Remote SSH のフォルダのアップロード**が、1 つ目のファイルで「No such file or directory」になっていました。先にフォルダを作るようにしました。@sugimasav005 さん、ありがとうございました（#87）。
+- **Remote SSH で、ターミナルで作った・移した・消した空のフォルダ**がツリーに出ない（消えない）ことがありました。@sugimasav005 さん、ありがとうございました（#88）。
+- **Remote SSH のサーバの配備**に失敗したとき、「exit code: 1」しか出ていませんでした。理由（バージョン・SHA-256・展開・配置）と、どうすればいいかを出すようにしました。@sugimasav005 さん、ありがとうございました（#89）。
 
 ## [0.1.41] - 2026-11-26
 

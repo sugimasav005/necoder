@@ -69,6 +69,7 @@ agent:
   background_job_no_output: なし
   jump_to_previous_user: 前の指示へ
   jump_to_latest: 最新へ
+  jump_to_prompt: この指示へ
   pill_agent: エージェント（どの AI で話すか）
   pill_agent_locked: エージェントは会話開始後に変更できません。別の AI を使うには新しいスレッドを作成してください
   pill_mode: 権限モード（編集・実行の許可レベル）
@@ -249,6 +250,8 @@ agent:
   thread_menu_rename: 名前を変更
   thread_menu_continue: 新しいセッションで続ける
   thread_menu_continue_tip: "今の会話の要点を付けて、新しいセッションで続けます"
+  thread_menu_copy_session_id: セッション ID をコピー
+  thread_menu_copy_session_id_none: まだセッションがありません（最初の送信で始まります）
   thread_menu_close: 閉じる
   handoff_note: 新しいセッションで続けます。次の送信に前の会話の抜粋を付けます
   handoff_divider: ここから新しいセッション
@@ -1090,6 +1093,8 @@ settings:
   pref_agent_auto_name: スレッドの自動命名
   pref_agent_prewarm: "エージェントを事前に起動"
   pref_agent_prewarm_sub: 送信前に接続して、モデルをすぐ選べるようにします
+  pref_agent_pinned_prompt: 固定プロンプト
+  pref_agent_pinned_prompt_sub: 上へスクロールしたとき、その位置の回答を求めた指示を上端に固定します
   pref_sound_done: 完了音
   pref_sound_waiting: 入力待ちの音
   pref_sound_volume: "通知音の音量（%）"
@@ -1228,7 +1233,7 @@ settings:
   remote_err_no_project: 共有できるプロジェクトがありません。先にプロジェクトを開いてください。
   remote_err_not_initialized: スマホ連携がまだ初期化されていません。ターミナルで `ne remote init` を実行してください。
   remote_err_relay_busy: 中継サーバが混み合っています。1分ほど置いてからもう一度発行してください。
-  remote_err_device_limit: 登録済みの端末が上限（8台）です。使っていない端末を失効させてから発行してください。
+  remote_err_device_limit: 登録済みの端末が上限（8台）です。使っていない端末を削除してから発行してください。
   remote_err_node: Node.js 22以降が見つかりません。インストールしてから発行してください。
   remote_err_host_missing: スマホ連携に必要なファイルがありません。necoder を再インストールしてください。
   remote_err_host_start: Remoteホストを起動できませんでした。`~/.necoder/remote/host.log` に理由が残ります。
@@ -1236,6 +1241,20 @@ settings:
   remote_err_timeout: 発行が時間内に終わりませんでした。もう一度お試しください。
   remote_err_bad_payload: "受け取ったQRが壊れていました。necoder とRemoteホストのバージョンが一致しているか確認してください。"
   remote_expired: QRの有効期限が切れました。接続用QRを再発行してください。
+  remote_devices_heading: 登録済みの端末
+  remote_devices_empty: 登録済みの端末はありません
+  remote_devices_error: 端末の一覧を読み込めませんでした
+  remote_device_phone: スマホ
+  remote_device_online: 接続中
+  remote_device_offline: 未接続
+  remote_device_waiting: QRの読み取り待ち
+  remote_device_paired: "登録 %{when}"
+  remote_device_seen: "最終接続 %{when}"
+  remote_device_projects: "%{count} プロジェクト"
+  remote_device_remove: 削除
+  remote_device_remove_confirm: 削除する
+  remote_device_cancel: キャンセル
+  remote_device_remove_failed: 端末を削除できませんでした。もう一度お試しください。
   cli_sub: ターミナルから `ne <パス>` で necoder を開けるようにします。
   cli_row_label: ne コマンド
   cli_row_sub_missing: "%{path} にインストールします（`ne .` で今いるフォルダを開く）"
@@ -1244,6 +1263,7 @@ settings:
   cli_install_button: インストール
   cli_uninstall_button: 削除
   cli_busy: 実行中…
+  cli_not_on_path: "%{dir} がまだ PATH に入っていません。ログインし直すと `ne` が使えます"
   cli_admin_prompt: necoder の ne コマンドを /usr/local/bin にインストールします。
   cli_admin_prompt_remove: necoder の ne コマンドを /usr/local/bin から削除します。
   dev_bundle_shared_install: "necoder Dev.app からは変更できません。この場所は常用の necoder と共有しているため、常用の necoder から操作してください。"
@@ -1587,6 +1607,8 @@ link:
 toast:
   open_details: 全文 ›
   open_folder: 保存先のフォルダを開く ›
+  remote_devices: 端末を確認 ›
+  remote_device_added: "スマホ連携に新しい端末（%{model}）が登録されました"
 review:
   tab_title: 変更レビュー
   compare: 比較
@@ -1860,7 +1882,7 @@ ssh:
   hint_timed_out: "応答がありません。ネットワーク・VPN・ファイアウォールと、ホスト名・ポートを確認してください"
   hint_bad_permissions: "~/.ssh の権限が緩すぎるため OpenSSH が読み込みません。chmod 700 ~/.ssh と chmod 600 ~/.ssh/config（鍵も 600）で権限を直してください"
   hint_negotiation: "サーバと暗号方式が一致しません（古い sshd）。~/.ssh/config の Host %{host} に、サーバが提示した方式（KexAlgorithms / HostKeyAlgorithms）を追加してください"
-  hint_deploy_version: "接続先に置いたサーバの版が、この necoder と合いません（サーバ: %{actual}・必要: %{expected}）。necoder の exe と同じフォルダの remote にあるサーバが別の版のビルドです。同じ版のものに揃えてから開き直してください"
+  hint_deploy_version: "接続先のサーバのバージョンがこの necoder と一致しません（サーバ: %{actual}・必要: %{expected}）。~/.local/share/necoder/remote/artifacts に古いサーバがあれば削除し、無ければ necoder を再インストールしてから開き直してください"
   hint_deploy_checksum: "送ったサーバのファイルが接続先で壊れていました（SHA-256 が一致しません）。開き直してください。続く場合は %{host} の空き容量とネットワークを確認してください"
   hint_deploy_decompress: "送ったサーバのファイルを接続先で展開できませんでした。開き直してください。続く場合は %{host} の空き容量を確認してください"
   hint_deploy_install: "%{host} にサーバを置けませんでした。~/.local/share/necoder の空き容量と書き込み権限を確認してください"

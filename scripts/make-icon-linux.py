@@ -4,7 +4,7 @@
 原画は make-icon.py が作った角丸済みの `crates/necoder/assets/icon/necoder.png`（1024 正方）。
 各サイズへ BOX で縮小し（pixel art のドットを濁らせない・make-icon.py と同じ方針）、
 `<out_dir>/hicolor/<N>x<N>/apps/dev.necoder.editor.png` に置く。中間物なのでコミットしない
-（既定の出力先は target/ 配下）。install-linux.sh と bundle-deb.sh が使う。
+（既定の出力先は target/ 配下）。bundle-deb.sh が使う。
 
 使い方:
     python3 scripts/make-icon-linux.py [source.png] [out_dir]

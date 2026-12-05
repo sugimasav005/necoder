@@ -234,12 +234,28 @@ impl Workspace {
 
     /// Web タブを開く（同じ URL のタブがあればそこへ移る）。対話での入口なので、設定ホーム・
     /// AI 全画面・Fleet を畳んでエディタ領域を前に出す（Fleet には Web タブを見せる面が無い）。
+    ///
+    /// WebView の無い環境（Linux）では既定のブラウザへ渡す（Web タブは「表示できない」の札しか
+    /// 出せないので、localhost のリンクを押しても行き止まりにしない・2026-12-02）。起動時の復元
+    /// （[`Self::show_web_tab`]）はここを通らない＝起動のたびにブラウザが開くことはない。
     pub(crate) fn open_web_tab(
         &mut self,
         url: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !webview_view::is_supported() {
+            if let Err(error) = crate::crash::open_url(&url) {
+                eprintln!("URL を開けない: {error:#}");
+                let color = self.accent();
+                self.push_toast(
+                    i18n::t!("link.open_failed", "target" => &url).into(),
+                    color,
+                    cx,
+                );
+            }
+            return;
+        }
         self.chrome.show_settings = false;
         self.exit_agent_full_screen(cx);
         if self.chrome.fleet_mode {
@@ -1724,6 +1740,30 @@ mod tests {
         workspace.update_in(cx, |workspace, _window, _cx| stop_watchers(workspace));
     }
 
+    /// WebView の無い環境（Linux）: localhost のリンクは Web タブではなく既定のブラウザで開く
+    /// （「表示できません」の札で行き止まりにしない）。
+    #[cfg(target_os = "linux")]
+    #[ignore = "for-me: Linux も WebKitGTK で WebView を持つ（webview_view::is_supported が true）ので、この道は通らない"]
+    #[gpui::test]
+    fn without_a_webview_localhost_links_open_in_the_browser(cx: &mut gpui::TestAppContext) {
+        let fixture = Fixture::new("linux_browser", cx);
+        let project = fixture.project.clone();
+        let (workspace, cx) = cx
+            .add_window_view(|_window, cx| Workspace::new(vec![project], Theme::dark(), None, cx));
+        workspace.update_in(cx, |workspace, _window, cx| {
+            stop_watchers(workspace);
+            workspace.open_url("http://localhost:4321/docs", cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            assert!(workspace.tabs.is_empty(), "Web タブは作らない");
+            assert!(crate::crash::OPENED_URLS.with(|opened| opened
+                .borrow()
+                .contains(&"http://localhost:4321/docs".to_string())));
+            stop_watchers(workspace);
+        });
+    }
+
     /// パレットの入力欄は localhost しか通さない（任意の URL を開く欄にしない）。
     #[gpui::test]
     fn the_palette_input_only_accepts_localhost(cx: &mut gpui::TestAppContext) {
@@ -1736,10 +1776,18 @@ mod tests {
             workspace.confirm_localhost_input("example.com", window, cx);
             assert!(workspace.tabs.is_empty(), "外部のホストは開かない");
             workspace.confirm_localhost_input("5173", window, cx);
-            assert_eq!(
-                workspace.tabs.first().map(|tab| tab.path.clone()),
-                Some(PathBuf::from("http://localhost:5173/"))
-            );
+            if webview_view::is_supported() {
+                assert_eq!(
+                    workspace.tabs.first().map(|tab| tab.path.clone()),
+                    Some(PathBuf::from("http://localhost:5173/"))
+                );
+            } else {
+                // WebView の無い環境（Linux）は既定のブラウザへ渡す。
+                assert!(workspace.tabs.is_empty());
+                assert!(crate::crash::OPENED_URLS.with(|opened| opened
+                    .borrow()
+                    .contains(&"http://localhost:5173/".to_string())));
+            }
             stop_watchers(workspace);
         });
     }
