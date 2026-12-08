@@ -1452,6 +1452,38 @@ pub fn remove_worktree_on(host: &dyn Host, dir: &Path, path: &Path, force: bool)
     Ok(())
 }
 
+/// `target`（linked worktree）を持つリポジトリの本体作業ツリー（`git worktree list` の先頭側で `target` 以外）。
+/// `git worktree remove` は対象ツリーの中からは叩けないので、削除はここを cwd にする。見つからなければ `None`
+/// （`target` 自身が本体＝消せない）。
+pub fn main_worktree_of_on(host: &dyn Host, target: &Path) -> Option<PathBuf> {
+    git_worktrees_on(host, target)
+        .into_iter()
+        .map(|worktree| worktree.path)
+        .find(|path| path != target)
+}
+
+/// linked worktree `target` を本体作業ツリー `main` から消し（`--force`）、`branch` があればそれも消す（`-D`）。
+///
+/// `host` は `target` を開いた host でよい。SSH では Task の worktree は「root = その worktree」の host で開いて
+/// おり、daemon は root の外（本体作業ツリー）を cwd にしたコマンドを「path is outside remote project」で断る。
+/// そこで本体の root を project として開いた host（[`Host::host_for_project`]）に持ち替えて git を叩く。
+/// 開いた host は本体の root の中しか扱わないので、root 外拒否そのものは緩めない（手元の host は同じ物が返る）。
+pub fn remove_worktree_from_main_on(
+    host: &dyn Host,
+    main: &Path,
+    target: &Path,
+    branch: Option<&str>,
+) -> Result<()> {
+    let main_host = host
+        .host_for_project(main)
+        .with_context(|| format!("本体の作業ツリーを開けない: {}", main.display()))?;
+    remove_worktree_on(main_host.as_ref(), main, target, true)?;
+    if let Some(branch) = branch {
+        delete_branch_on(main_host.as_ref(), main, branch, true)?;
+    }
+    Ok(())
+}
+
 // ── git 基礎操作（stage / commit / push / pull / branch 作成・削除） ──
 // すべて `git` CLI ラッパ。失敗は stderr（空なら stdout）を人間向けに返す。
 
@@ -4916,6 +4948,70 @@ mod tests {
             .is_err());
         assert!(!base.join("other/new").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// SSH の Task worktree を消す（レールの「ワークツリーを外す」・片付け）。worktree を開いた host は
+    /// root = その worktree なので、本体作業ツリーを cwd にした `git worktree remove` / `git branch -D` は
+    /// daemon が「path is outside remote project」で断る（2026-12-08 の不具合の再現）。本体の root を開いた host
+    /// に持ち替える [`remove_worktree_from_main_on`] なら worktree もブランチも消え、root 外は引き続き断られる。
+    #[cfg(unix)]
+    #[test]
+    fn remote_task_worktrees_are_removed_from_the_main_worktree_host() {
+        let base = scratch("remote_remove");
+        let root = base.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let base = paths::canonicalize(&base).unwrap();
+        let root = base.join("repo");
+        let git = |args: &[&str]| {
+            child_process::command("git")
+                .current_dir(&root)
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        if !git(&["init", "-q", "-b", "main"]).status.success() {
+            return;
+        }
+        std::fs::write(root.join("a.txt"), "1\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "first"]);
+        let remote: Arc<dyn Host> = host::RemoteHost::connect_in_process(&root).unwrap();
+        let (target, branch, failure) =
+            create_task_with_on(remote.as_ref(), &root, "Remove me", &TaskStart::default())
+                .unwrap();
+        assert_eq!(failure, None);
+
+        // レールのスロットと同じ: worktree を開いた host（root = worktree）。
+        let worktree = Worktree::with_host(remote.clone(), &target).unwrap();
+        let scoped = worktree.host().clone();
+        let main = main_worktree_of_on(scoped.as_ref(), &target).expect("本体が見つかる");
+        assert_eq!(main, root);
+
+        // 不具合の再現: 対象の host のまま本体を cwd にすると root の外として断られる。
+        for result in [
+            remove_worktree_on(scoped.as_ref(), &main, &target, true),
+            delete_branch_on(scoped.as_ref(), &main, &branch, true),
+        ] {
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("path is outside remote project"), "{error}");
+        }
+        assert!(target.is_dir(), "断られたので残っている");
+
+        // root 外（本体でも置き場でもない場所）は持ち替えた後も断る。
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        let main_host = scoped.host_for_project(&main).unwrap();
+        assert!(run_git(main_host.as_ref(), &base.join("other"), ["status"]).is_err());
+        assert!(run_git(scoped.as_ref(), &base.join("other"), ["status"]).is_err());
+
+        // 修正後: 本体の root の host で worktree とブランチを消せる。
+        remove_worktree_from_main_on(scoped.as_ref(), &main, &target, Some(&branch)).unwrap();
+        assert!(!target.exists());
+        assert!(!git_branches_on(remote.as_ref(), &root).contains(&branch));
+        assert!(git_worktrees_on(remote.as_ref(), &root)
+            .iter()
+            .all(|worktree| worktree.path != target));
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// R09: Captain の分解案の行は名前と場所を先に決め（`plan_task_target_on`）、作る時は既にある物を使う。
