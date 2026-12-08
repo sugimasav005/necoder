@@ -4714,3 +4714,8 @@
 - 直し: `pinned_user_entry_index` を足し、ビューポート先頭にかかる回答を求めたユーザー発話を出す。先頭のユーザー発話が上端で欠けていればその発話を、上端ちょうどなら 1 つ前を出し、帯を消すのは会話の先頭に戻ったときだけにした（発話が先頭を通るたびに帯が消えると、帯の高さぶん transcript が上下に揺れる）。帯のクリックは最新なら末尾へ、古い指示ならその指示へスクロールする。設定 `agent_pinned_prompt`（既定 on）で帯ごと消せ、設定 › 動作とエディタにトグルを置いた。
 - 検証: `cargo test -p agent_panel`（208・新規 `pinned_prompt_follows_the_answer_at_the_viewport_top`）/ `cargo test -p settings_core`（37・新規 `pinned_prompt_defaults_on_and_can_be_turned_off`）。GUI の目視は Metal Toolchain が無く未実施。
 - 次: 実機で、長い回答を上へ遡ったときに帯がその位置の古い指示へ切り替わることと、設定 off で消えることを確認。
+
+## 2026-12-07 — エディタの ⌘F（Ctrl+F）バーに打てない（Linux + IME）
+- やったこと: ⌘F バーの検索語・置換の欄を手書きのキー処理から `EditorView::plain` の 2 つの入力欄へ置き換えた（`overlays.rs` の `open_buffer_search_impl` / `on_buffer_search_input_changed`、`chrome.rs` の `render_buffer_search_bar`、`BufferSearchState` に `query_input` / `replace_input`）。⏎ = `ComposerEvent::Submit`、⇧⏎ / ⌘⏎ / Tab / ⌘V / esc はバーの `capture_action` / `on_action`。試験 `ctrl_f_bar_accepts_typed_and_ime_text_with_the_windows_keymap`（Ctrl+F → 打鍵・IME の変換中 → 確定・⏎ / ⇧⏎ / esc）
+- 学び/罠: 原因は 1.4.2 の取り込みではなく M10 からの作り。バーは `on_key_down` で `key_char` を拾うだけで入力ハンドラを持たなかった。gpui の Wayland は text_input_v3 で IME（ibus-mozc）を通し、**1 バイトの確定だけ KeyDown に戻し、かなの変換中・確定は `handle_ime` → フォーカス要素の入力ハンドラ**へ渡す＝入力ハンドラの無いバーでは捨てられる（日本語入力 ON だと英字も変換中の文字になるので何も入らない）。素の ASCII 打鍵（IME 無し）は前から通っていた。WebKitGTK は無関係（Linux は WebView を持たない）。1 行の入力欄を手書きで作らない（R12）
+- 次: Linux 実機で Ctrl+F → mozc で打って確定 → ハイライト、を目視確認
