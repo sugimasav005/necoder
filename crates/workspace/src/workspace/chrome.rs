@@ -1470,38 +1470,45 @@ impl Workspace {
             (SharedString::from(text), theme.fg2)
         };
 
-        // 入力フィールド（クエリ / 置換）。アクティブ側はアクセント枠 + 末尾キャレットバー。
-        let field = |id: &'static str, text: &str, placeholder: String, active: bool| {
-            let display: SharedString = if text.is_empty() {
-                SharedString::from(placeholder)
-            } else {
-                SharedString::from(text.to_string())
+        // 入力フィールド（クエリ / 置換）。中身は IME の正しい `EditorView::plain`、打つ先はアクセント枠。
+        // 空の間は欄の上にプレースホルダを重ねる（空の欄のキャレット = 行頭・幅 2px の右から）。
+        let field =
+            |id: &'static str, input: &Entity<EditorView>, placeholder: String, active: bool| {
+                let empty = input.read(cx).buffer().len_bytes() == 0;
+                div()
+                    .id(id)
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .bg(theme.bg1)
+                    .border_1()
+                    .border_color(if active { accent } else { theme.border })
+                    .overflow_hidden()
+                    .cursor(CursorStyle::IBeam)
+                    .text_size(px(12.))
+                    // 入力欄はこの欄（高さ 24）いっぱい。親が高さを決めないと 0 に潰れる。
+                    .child(input.clone())
+                    .when(empty, |field| {
+                        field.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .pl(px(10.))
+                                .pr(px(8.))
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(theme.fg2)
+                                .child(SharedString::from(placeholder)),
+                        )
+                    })
             };
-            let text_color = if text.is_empty() {
-                theme.fg2
-            } else {
-                theme.fg0
-            };
-            div()
-                .id(id)
-                .flex_1()
-                .flex()
-                .items_center()
-                .h(px(24.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .bg(theme.bg1)
-                .border_1()
-                .border_color(if active { accent } else { theme.border })
-                .overflow_hidden()
-                .cursor(CursorStyle::IBeam)
-                .text_size(px(12.))
-                .text_color(text_color)
-                .child(div().overflow_hidden().whitespace_nowrap().child(display))
-                .when(active, |element| {
-                    element.child(div().flex_none().w(px(1.5)).h(px(14.)).bg(accent))
-                })
-        };
 
         // 小さな正方形ボタン（トグルチップ / マッチ移動 / 閉じる）。
         let chip = |id: &'static str, label: &'static str, active: bool, tip: SharedString| {
@@ -1582,17 +1589,14 @@ impl Workspace {
             .child(
                 field(
                     "bsearch-query",
-                    &state.query,
+                    &state.query_input,
                     i18n::t!("search.find_placeholder"),
                     !editing_replace,
                 )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _window, cx| {
-                        if let Some(state) = this.buffer_search.as_mut() {
-                            state.editing_replace = false;
-                        }
-                        cx.notify();
+                        this.set_buffer_search_editing_replace(false, cx)
                     }),
                 ),
             )
@@ -1676,17 +1680,14 @@ impl Workspace {
                 .child(
                     field(
                         "bsearch-replace",
-                        &state.replace,
+                        &state.replace_input,
                         i18n::t!("search.replace_placeholder"),
                         editing_replace,
                     )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _window, cx| {
-                            if let Some(state) = this.buffer_search.as_mut() {
-                                state.editing_replace = true;
-                            }
-                            cx.notify();
+                            this.set_buffer_search_editing_replace(true, cx)
                         }),
                     ),
                 )
@@ -1714,7 +1715,6 @@ impl Workspace {
                 )
         });
 
-        let focus = state.focus.clone();
         Some(
             div()
                 .id("buffer-search-bar")
@@ -1736,18 +1736,56 @@ impl Workspace {
                     gpui::hsla(0., 0., 0., 0.35),
                 )
                 .blur_radius(px(18.))])
-                .track_focus(&focus)
-                .on_key_down(cx.listener(Self::on_buffer_search_key_down))
-                // バー内クリックはエディタへ通さない + フォーカスを付け直す（⌘W の宛先もエディタ側へ）。
+                // 入力欄の束（gpui は keymap の束が先・入力欄の `Editor` 文脈）を入力欄より先に受ける:
+                // ⇧⏎ = 前へ・⌘⏎ = 全置換・Tab = 欄の入れ替え・⌘V = 1 行目だけ。⏎ は入力欄の
+                // `ComposerEvent::Submit`（変換確定の ⏎ では出ない）で受ける。
+                .capture_action(
+                    cx.listener(|this, _: &editor_view::InsertNewline, _window, cx| {
+                        cx.stop_propagation();
+                        if !this.buffer_search_composing(cx) {
+                            this.step_buffer_match(-1, cx);
+                        }
+                    }),
+                )
+                .capture_action(
+                    cx.listener(|this, _: &agent_panel::SubmitPrompt, _window, cx| {
+                        cx.stop_propagation();
+                        if this
+                            .buffer_search
+                            .as_ref()
+                            .is_some_and(|state| state.show_replace)
+                        {
+                            this.replace_all_buffer_matches(cx);
+                        }
+                    }),
+                )
+                .capture_action(cx.listener(|this, _: &editor_view::TabIndent, window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_buffer_search_field(window, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &editor_view::Outdent, window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_buffer_search_field(window, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &editor_view::Paste, _window, cx| {
+                    cx.stop_propagation();
+                    this.paste_into_buffer_search(cx);
+                }))
+                // esc = 開いた位置へ戻って閉じる（入力欄は複数カーソルを畳む時以外 `editor::Cancel` を
+                // 親へ流す）。変換中の esc は変換の取り消し（IME の物）。
+                .on_action(cx.listener(|this, _: &editor_view::Cancel, window, cx| {
+                    if !this.buffer_search_composing(cx) {
+                        this.close_buffer_search(true, window, cx);
+                    }
+                }))
+                // バー内クリックはエディタへ通さない + 打つ先の欄へフォーカスを付け直す
+                // （チップを押してもそのまま打ち続けられる・⌘W の宛先もエディタ側へ）。
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
                         this.agent_active = false;
-                        if let Some(state) = this.buffer_search.as_ref() {
-                            let focus = state.focus.clone();
-                            window.focus(&focus, cx);
-                        }
+                        this.focus_buffer_search_field(window, cx);
                     }),
                 )
                 .child(query_row)

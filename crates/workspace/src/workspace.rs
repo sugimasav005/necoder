@@ -663,6 +663,9 @@ struct FleetCellMenuState {
 /// （全置換は打ち切らず全件を対象にする）。
 const BUFFER_SEARCH_MAX: usize = 20_000;
 
+/// ⌘F バーの入力欄の字の大きさ（件数・プレースホルダと同じ 12px）。
+const BUFFER_SEARCH_FONT_SIZE: f32 = 12.0;
+
 /// ⌘F バッファ内検索/置換バーの状態（アクティブタブのエディタに対して働く・M10）。
 /// マッチ列はエディタ毎の状態なので、タブ/プロジェクト切替では畳む（持ち越さない）。
 pub(crate) struct BufferSearchState {
@@ -687,7 +690,14 @@ pub(crate) struct BufferSearchState {
     computed_for: Option<(u64, String, bool, bool)>,
     /// ⌘F を開いた時点の位置（Esc で戻す）。
     saved_position: PositionSnapshot,
-    focus: FocusHandle,
+    /// 検索語 / 置換の入力欄（IME の正しい `EditorView::plain`・端末の ⌘F バーや Picker と同じ作り）。
+    /// `query` / `replace` はこの写し（変換中は確定するまで前の語のまま）。以前はバー自身が
+    /// `on_key_down` で `key_char` を拾う手書き入力で、IME（Linux の ibus-mozc 等）の確定文字・
+    /// 変換中の文字は入力ハンドラが無いため捨てられ、**何も打てなかった**（2026-12-07）。
+    query_input: Entity<EditorView>,
+    replace_input: Entity<EditorView>,
+    /// 入力欄の購読（打つたびに探す・⏎・フォーカスで編集先を切替）。閉じると一緒に落ちる。
+    _subscriptions: Vec<Subscription>,
 }
 
 // ── LSP 補完ポップアップ（M7） ──
@@ -6649,5 +6659,104 @@ mod tests {
             }
         });
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Windows / Linux の keymap でエディタに Ctrl+F → 打った文字が検索窓に入り、マッチが付く。
+    /// IME（Linux の ibus-mozc 等）の確定文字も入ること: 以前の ⌘F バーは `on_key_down` の
+    /// `key_char` だけを拾う手書き入力で入力ハンドラを持たず、IME から来る文字（変換中・確定）を
+    /// gpui が渡す先が無かった＝**日本語入力が有効だと何も打てなかった**（2026-12-07）。
+    #[gpui::test]
+    fn ctrl_f_bar_accepts_typed_and_ime_text_with_the_windows_keymap(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler as _;
+        let (workspace, _terminal, cx, root) =
+            terminal_key_fixture(cx, keymap_core::KeymapPlatform::Windows);
+        let notes = root.join("notes.txt");
+        std::fs::write(&notes, "hello world\nhello again\nこんにちは\n").unwrap();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_file_sync(notes.clone(), window, cx);
+            let editor = workspace.active_editor().unwrap();
+            window.focus(&editor.read(cx).focus_handle(cx), cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-f");
+        let query_input = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .buffer_search
+                .as_ref()
+                .map(|state| state.query_input.clone())
+                .expect("Ctrl+F で検索窓が開く")
+        });
+        // IME の文字は「フォーカスのある要素の入力ハンドラ」へ届く＝検索語の入力欄にフォーカス。
+        assert!(cx.update(|window, cx| query_input.read(cx).focus_handle(cx).is_focused(window)));
+
+        cx.simulate_input("hello");
+        let read = |workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                let state = workspace.buffer_search.as_ref().unwrap();
+                (
+                    state.query.clone(),
+                    state.matches.len(),
+                    workspace.active_editor().unwrap().read(cx).buffer().text(),
+                )
+            })
+        };
+        let (query, matches, text) = read(&workspace, cx);
+        assert_eq!(
+            text, "hello world\nhello again\nこんにちは\n",
+            "エディタ本体に入らない"
+        );
+        assert_eq!(query, "hello");
+        assert_eq!(matches, 2, "打った語のマッチが付く");
+        // ⏎ = 次・⇧⏎ = 前（入力欄に改行は入らない）。
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace
+                .buffer_search
+                .as_ref()
+                .unwrap()
+                .current),
+            1
+        );
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace
+                .buffer_search
+                .as_ref()
+                .unwrap()
+                .current),
+            0
+        );
+        assert_eq!(read(&workspace, cx).0, "hello");
+
+        // IME: 全部消してから変換中（未確定）→ 確定。変換中は探し直さず、確定で探す。
+        cx.simulate_keystrokes("ctrl-a backspace");
+        assert_eq!(read(&workspace, cx).0, "");
+        query_input.update_in(cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "こんに", None, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(read(&workspace, cx).0, "", "変換中は語を変えない");
+        query_input.update_in(cx, |input, window, cx| {
+            input.replace_text_in_range(None, "こんにちは", window, cx)
+        });
+        cx.run_until_parked();
+        let (query, matches, _) = read(&workspace, cx);
+        assert_eq!(query, "こんにちは", "IME の確定文字が検索語に入る");
+        assert_eq!(matches, 1);
+
+        // esc = 閉じてエディタへ戻る。
+        cx.simulate_keystrokes("escape");
+        assert!(workspace.read_with(cx, |workspace, _| workspace.buffer_search.is_none()));
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            for session in workspace.project_sessions.sessions.iter_mut() {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+        });
+        if let Err(error) = std::fs::remove_dir_all(&root) {
+            eprintln!("一時ディレクトリを消せない（{}）: {error}", root.display());
+        }
     }
 }
