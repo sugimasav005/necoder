@@ -4726,3 +4726,11 @@
 - 対処: `project::main_worktree_of_on`（本体の作業ツリーを探す）と `project::remove_worktree_from_main_on` を足し、削除とブランチ削除は本体の root を `Host::host_for_project` で開いた host で叩くようにした（`explorer_controller.rs` の `delete_slot_worktree_impl`・`cleanup.rs` の `delete_if_nothing_to_lose` の両方）。開き直した host も本体の root の中しか扱わないので、root 外を断る仕組みは緩めていない。
 - 試験: `project` の `remote_task_worktrees_are_removed_from_the_main_worktree_host`（in-process daemon で、worktree の host から本体を cwd にすると断られることの再現 → 持ち替えれば worktree もブランチも消えること → root 外は持ち替え後も断られること）と、`workspace` の `remote_worktrees_with_nothing_to_lose_are_deleted`（片付けの経路）。
 - 学び/罠: SSH の host は「root がどこか」で扱えるパスが決まる。別の作業ツリーで git を叩く時は、手元で通っても、その作業ツリーの root の host に持ち替えてあるかを確かめること。`cargo fmt -p workspace` はこのリポジトリでは無関係なファイルまで大量に書き換えるので使わない。`workspace` の `approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it` は並列で全件流すと一度だけ test_scheduler の待ちで落ちた（単独・再実行では通る・今回の変更とは無関係）。
+
+## 2026-12-09 — Fleet から worktree を削除すると確認ダイアログが一瞬で消えてそのまま削除される件
+- 症状: Fleet サイドバー（ゴミ箱）やレールの「ワークツリーを外す」で、確認ダイアログが一瞬出てすぐ消え、確かめる前に worktree が消える。for-me の ac14db4 で気付いた。
+- 原因: 8454627（SSH の削除修正）ではない。あちらは削除の実行（`delete_slot_worktree_impl` / `delete_if_nothing_to_lose` の git を本体の host で叩く）だけを変えていて、ダイアログの経路には触れていない。真因は 2026-07-27 の `request_worktree_delete` の作り: ダイアログを「集計中」で出し、背景で数えた結果が 0/0（未コミット 0・未統合 0）かつ設定 `confirm_worktree_delete = false`（以前ダイアログの「次回から確認しない」を押すと書かれる）なら、**集計後にダイアログを閉じて黙って削除**していた。手元の設定がまさに `false` だった。加えて集計中でも「削除する」が押せ、何を失うか見せる前に消せた。
+- 対処（`worktree_delete.rs`）: 集計後の無音削除を外し、削除が走るのはダイアログの「削除する」（`confirm_worktree_delete`）だけにした。集計中（`stakes` が `None`）は押しても断り、ボタンも薄く見せる。もう効かなくなる「次回から確認しない」のチェックボックスは外した（設定キー `confirm_worktree_delete` は互換のため settings_core に残るが読まない・locale の `worktree_delete.skip_next` も未使用で残る）。SSH の削除修正（本体の host で叩く）はそのまま。Fleet サイドバー・レール・セルの ⋯・Herd はどれも `request_worktree_delete` を通るので一か所で直る。
+- 試験: `workspace` の `worktrees_are_deleted_only_after_confirming`（実 git の 0/0 な worktree・`confirm_worktree_delete: false` で、集計中の確定は断られる → 集計後もダイアログが出たまま・ディスクに残る → キャンセルで何も消えない → 確定で消える）。
+- 学び/罠: 「黙って実行」の分岐を背景タスクの戻りに置くと、ユーザーには「ダイアログが勝手に消えた」としか見えない。省略するなら出す前に決める、出したら人間が閉じるまで閉じない。今回も `cargo fmt -p workspace` を一度流してしまい無関係なファイルが書き換わった（前回の罠の通り）— 使わないこと。
+- 次: 実機で Fleet サイドバーのゴミ箱 → ダイアログが残る → キャンセル / 削除を目視確認。不要になった設定キー・locale キーの掃除は別タスク。
