@@ -3770,6 +3770,16 @@ impl SettingsView {
                 false,
                 cx,
             ))
+            // worktree 削除の確認（2026-12-09）。値は settings.json の `confirm_worktree_delete`。
+            // 削除ダイアログの「次回から確認しない」で切った値をここで戻せる。
+            .child(self.toggle_row(
+                "confirm_worktree_delete",
+                9,
+                i18n::t!("settings.pref_confirm_worktree_delete"),
+                Some(i18n::t!("settings.pref_confirm_worktree_delete_sub")),
+                settings.confirm_worktree_delete,
+                cx,
+            ))
             // エージェントの作業中はスリープさせない（O13）。値は settings.json の `keep_awake`。
             // 止める手段を持つ OS（mac の caffeinate / Windows の SetThreadExecutionState /
             // Linux の systemd-inhibit）だけに出す。
