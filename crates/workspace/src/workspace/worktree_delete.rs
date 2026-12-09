@@ -4,9 +4,11 @@
 //! **何を失うか**（未コミットの変更 / どこにも残らないコミット）で、それは git に聞けば分かる。
 //! なので確認は「実際の損失を数えて見せる」形にし、二段クリック（もう一度で削除）は廃止した。
 //!
-//! 「次回から確認しない」は **取り返しがつく削除にだけ**効く。未コミットの変更は git にも残らず
-//! reflog でも戻せないので、そこを 1 個のチェックボックスで無音化できるようにはしない
-//! （設定 `confirm_worktree_delete` の doc と DECISIONS 参照）。
+//! **確認は必ず人間が確定する**（2026-12-09）。以前は「次回から確認しない」（設定
+//! `confirm_worktree_delete = false`）で、失うものが 0 なら集計後に黙って消していたが、
+//! ダイアログが一瞬出て消え、確かめる前に削除が走ったように見えた（実際に走っていた）。
+//! 集計が 0/0 でも数え間違い（比較先の取り違え等）はあり得るので、無音削除の経路ごと外した。
+//! 設定キーは互換のため settings に残るが、ここでは読まない。
 
 use crate::workspace::*;
 
@@ -21,8 +23,6 @@ pub(crate) struct WorktreeDeleteConfirm {
     pub(crate) branch: Option<SharedString>,
     /// git に聞いた「失うもの」。`None` = 集計中。
     pub(crate) stakes: Option<WorktreeStakes>,
-    /// 「次回から確認しない」のチェック状態（確定＝削除ボタンを押した時に settings へ書く）。
-    pub(crate) skip_next: bool,
 }
 
 /// 消したら失うもの。0/0 なら **同じブランチから作り直せる**＝取り返しがつく。
@@ -35,15 +35,15 @@ pub(crate) struct WorktreeStakes {
 }
 
 impl WorktreeStakes {
-    /// 何も失わない（clean かつ未統合コミット 0）。この時だけ「次回から確認しない」が効く。
+    /// 何も失わない（clean かつ未統合コミット 0）。ダイアログで「作り直せる」と添えるだけで、確認は省かない。
     pub(crate) fn is_recoverable(self) -> bool {
         self.dirty_files == 0 && self.unmerged_commits == Some(0)
     }
 }
 
 impl Workspace {
-    /// 削除メニューの入口。**まず失うものを数え**、その結果でダイアログを出すか即実行かを決める。
-    /// `confirm_worktree_delete = false` でも、失うものがあれば必ず確認する。
+    /// 削除メニューの入口。ダイアログを出し、背景で**失うものを数えて**ダイアログに入れる。
+    /// ここからは決して削除しない — 消すのはダイアログの「削除する」（`confirm_worktree_delete`）だけ。
     pub(crate) fn request_worktree_delete(
         &mut self,
         index: usize,
@@ -80,7 +80,6 @@ impl Workspace {
             path: SharedString::from(root.display().to_string()),
             branch: branch.clone().map(SharedString::from),
             stakes: None,
-            skip_next: false,
         });
         cx.notify();
 
@@ -116,20 +115,15 @@ impl Workspace {
                 })
                 .await;
             handle
-                .update(cx, |workspace, window, cx| {
+                .update(cx, |workspace, _window, cx| {
                     let Some(confirm) = workspace.overlays.worktree_delete.as_mut() else {
                         return; // 集計中に閉じられた
                     };
                     if confirm.index != index {
                         return; // 別の対象に切り替わった
                     }
+                    // 数えた結果を見せるだけ。0/0 でも消さない（確定は人間がボタンで行う）。
                     confirm.stakes = Some(stakes);
-                    // 取り返しがつく削除で、かつ確認を切ってあるなら黙って実行する。
-                    if stakes.is_recoverable() && !settings::get(cx).confirm_worktree_delete {
-                        let also_branch = confirm.also_branch;
-                        workspace.overlays.worktree_delete = None;
-                        workspace.delete_slot_worktree_impl(index, also_branch, window, cx);
-                    }
                     cx.notify();
                 })
                 .ok();
@@ -143,27 +137,21 @@ impl Workspace {
         }
     }
 
-    /// ダイアログの「削除する」。チェックが入っていれば設定へ書いてから実行する。
-    fn confirm_worktree_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// ダイアログの「削除する」。**削除が走る唯一の入口**。
+    /// 集計中（`stakes` が `None`）は押しても何もしない — 何を失うかを見せる前に消さない。
+    pub(crate) fn confirm_worktree_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let counted = self
+            .overlays
+            .worktree_delete
+            .as_ref()
+            .is_some_and(|confirm| confirm.stakes.is_some());
+        if !counted {
+            return;
+        }
         let Some(confirm) = self.overlays.worktree_delete.take() else {
             return;
         };
-        if confirm.skip_next {
-            let result = settings::set_user_value(
-                cx,
-                "confirm_worktree_delete",
-                serde_json::Value::Bool(false),
-            );
-            self.report_settings_save(result, cx);
-        }
         self.delete_slot_worktree_impl(confirm.index, confirm.also_branch, window, cx);
-    }
-
-    fn toggle_worktree_delete_skip(&mut self, cx: &mut Context<Self>) {
-        if let Some(confirm) = self.overlays.worktree_delete.as_mut() {
-            confirm.skip_next = !confirm.skip_next;
-            cx.notify();
-        }
     }
 
     /// 中央モーダル。**失うものを数えて見せる**のが主役で、ボタンは添え物。
@@ -254,6 +242,7 @@ impl Workspace {
             }
         }
 
+        let counting = stakes.is_none();
         let button = |id: &'static str, label: SharedString, danger: bool, theme: &Theme| {
             let (border, text) = if danger {
                 (theme.err.alpha(0.7), theme.err)
@@ -273,40 +262,6 @@ impl Workspace {
                 .hover(move |style| style.bg(theme.bg3))
                 .child(label)
         };
-
-        // 「次回から確認しない」は取り返しがつく削除にだけ効く ＝ ラベルでそう言い切る。
-        let skip_row = div()
-            .id("worktree-delete-skip")
-            .flex()
-            .items_center()
-            .gap(px(7.))
-            .cursor_pointer()
-            .text_size(px(11.))
-            .text_color(theme.fg2)
-            .hover(|style| style.text_color(theme.fg1))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(13.))
-                    .rounded(px(3.))
-                    .border_1()
-                    .border_color(if confirm.skip_next {
-                        self.accent()
-                    } else {
-                        theme.border
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(9.))
-                    .text_color(self.accent())
-                    .when(confirm.skip_next, |element| element.child("✓")),
-            )
-            .child(SharedString::from(i18n::t!("worktree_delete.skip_next")))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _window, cx| this.toggle_worktree_delete_skip(cx)),
-            );
 
         let card = div()
             .w(px(420.))
@@ -373,7 +328,6 @@ impl Workspace {
             )
             .child(div().h(px(1.)).bg(theme.border))
             .child(losses)
-            .child(skip_row)
             .child(
                 div()
                     .flex()
@@ -399,6 +353,8 @@ impl Workspace {
                             true,
                             &theme,
                         )
+                        // 集計中は押せない見た目にする（押しても `confirm_worktree_delete` が断る）。
+                        .when(counting, |element| element.opacity(0.4).cursor_default())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
@@ -426,5 +382,124 @@ impl Workspace {
                 .child(card)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 確認前に消さない（2026-12-09）: `confirm_worktree_delete = false` で、失うものが 0/0 の
+    /// worktree でも、集計が終わったあとダイアログは出たまま・ディスクも残る。
+    /// キャンセルすれば何も消えず、確定したときだけ消える。
+    #[cfg(unix)]
+    #[gpui::test]
+    fn worktrees_are_deleted_only_after_confirming(cx: &mut gpui::TestAppContext) {
+        let base =
+            std::env::temp_dir().join(format!("necoder_worktree_delete_{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(base.join("repo")).expect("作れる");
+        let base = std::fs::canonicalize(&base).expect("解決できる");
+        let repo = base.join("repo");
+        let git = |args: &[&str]| {
+            child_process::command("git")
+                .current_dir(&repo)
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .output()
+                .expect("git を起動できる")
+        };
+        if !git(&["init", "-q", "-b", "main"]).status.success() {
+            return;
+        }
+        std::fs::write(repo.join("a.txt"), "1\n").expect("書ける");
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "first"]);
+        let clean = base.join("repo-worktrees/clean");
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "task/clean",
+            clean.to_str().expect("utf8"),
+        ]);
+        assert!(clean.exists());
+
+        // 不具合の条件: 以前の「次回から確認しない」で確認を切ってある。
+        let settings_path = base.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"onboarded":true,"agent_prewarm":false,"confirm_worktree_delete":false}"#,
+        )
+        .expect("設定を書ける");
+        cx.update(|cx| settings::init(Some(settings_path), None, cx));
+        let folders = vec![repo.clone(), clean.clone()];
+        let (workspace, cx) =
+            cx.add_window_view(|_, cx| Workspace::new(folders.clone(), Theme::dark(), None, cx));
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+        });
+        let index = workspace.update_in(cx, |workspace, _window, _cx| {
+            workspace
+                .project_sessions
+                .projects
+                .iter()
+                .position(|slot| slot.worktree.root() == clean.as_path())
+                .expect("worktree の slot がある")
+        });
+
+        // 集計中に「削除する」を押しても消えない（何を失うかを見せる前）。
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.request_worktree_delete(index, false, window, cx);
+            workspace.confirm_worktree_delete(window, cx);
+            assert!(
+                workspace.overlays.worktree_delete.is_some(),
+                "集計中は閉じない"
+            );
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            let confirm = workspace
+                .overlays
+                .worktree_delete
+                .as_ref()
+                .expect("集計後もダイアログは出たまま");
+            assert!(
+                confirm.stakes.is_some_and(WorktreeStakes::is_recoverable),
+                "0/0 と数えた"
+            );
+        });
+        assert!(clean.exists(), "確定するまで消えない");
+
+        // キャンセル → 何も消えない。
+        workspace.update_in(cx, |workspace, _window, cx| {
+            workspace.dismiss_worktree_delete(cx);
+        });
+        cx.run_until_parked();
+        assert!(clean.exists(), "キャンセルでは消えない");
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            assert!(workspace
+                .project_sessions
+                .projects
+                .iter()
+                .any(|slot| slot.worktree.root() == clean.as_path()));
+        });
+
+        // もう一度開いて確定したときだけ消える。
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.request_worktree_delete(index, false, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(clean.exists());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.confirm_worktree_delete(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!clean.exists(), "確定したら消える");
+        std::fs::remove_dir_all(&base).ok();
     }
 }
