@@ -9,6 +9,8 @@ editor:
   drop_remote: "リモートのプロジェクトのエディタにはドロップできません（エクスプローラのフォルダへドロップするとアップロードします）"
   toc: 目次
   toc_empty: 見出しがありません
+  code_copy_tip: このコードをコピー
+  code_copied: コピーしました
   slash_h1: 見出し 1
   slash_h2: 見出し 2
   slash_h3: 見出し 3

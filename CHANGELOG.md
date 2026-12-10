@@ -15,6 +15,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 - **Copy the session ID**: right-click a thread tab and choose "Copy session ID". Paste it into `claude --resume` and similar commands to pick up the same conversation in a terminal.
 
+- **Select and copy text in the Markdown preview**: drag over the rendered `.md` preview (⌘⇧V, or the side preview with ⌘K V) to select text, and press ⌘C (Ctrl+C on Windows and Linux) to copy it. The selection can run across headings, list items, code blocks and tables, and the copied text keeps their order: blocks are separated by a blank line, list items by a line break, and table cells by tabs and line breaks. ⌘A selects the whole preview. In the side preview, clicking the source text drops the preview selection, so ⌘C copies the source selection again.
+
+- **Copy button on code blocks in the Markdown preview**: hover a fenced code block in the preview and press ⧉ at its top right. It copies only the code (not the fence or the language name), and the button shows "✓ Copied" for a moment.
+
 ### Changed
 
 - **Clicking a project on the rail switches when you release the button** (it used to switch on press), so that dragging a project that is not active does not switch to it.
@@ -40,6 +44,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 - **Linux で HTML プレビューを既定のブラウザで開けるようにしました**: Linux の necoder はアプリ内の WebView を持たないため、HTML のプレビューは「macOS / Windows に対応しています」と出るだけで止まっていました。今はブラウザで開けることを書き、**ブラウザで開く** ボタンで手元の `.html` を既定のブラウザ（`xdg-open`）に渡します。開けなかったときは理由（ファイルが見つからない・ブラウザを起動するコマンドが失敗した）を出します。SSH 先のファイルは手元に無いので開けないことを、エージェントが書いた HTML は閉じ込めて表示するのでブラウザへ渡さないことを書きます。macOS と Windows の挙動は変わりません。
 
 - **セッション ID をコピー**: スレッドのタブを右クリックして「セッション ID をコピー」を選ぶと、エージェントのセッション ID をコピーできます。`claude --resume` などに貼れば、同じ会話をターミナルで続けられます。
+
+- **Markdown プレビューの文字を選んでコピーできるようにしました**: `.md` の整形プレビュー（⌘⇧V・⌘K V の横並び）をドラッグすると文字を選べ、⌘C（Windows と Linux は Ctrl+C）でコピーできます。見出し・箇条書き・コードブロック・表をまたいで選んでも、コピーした文字は文書の順に並びます（ブロックの間は空行、箇条書きの項目の間は改行、表のセルの間はタブ、行の間は改行）。⌘A でプレビュー全体を選びます。横並びのときは本文を押すとプレビューの選択が解け、⌘C はまた本文の選択をコピーします。
+
+- **Markdown プレビューのコードブロックにコピーボタンを付けました**: プレビューでフェンスのコードブロックにポインタを乗せると右上に ⧉ が出ます。押すとコードの中身だけ（フェンスと言語名は除く）をコピーし、ボタンが少しの間「✓ コピーしました」になります。
 
 ### 変更
 
