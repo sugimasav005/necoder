@@ -8,6 +8,8 @@ editor:
   drop_remote: "Files cannot be dropped on a remote project's editor (drop them on a folder in the explorer to upload)"
   toc: Contents
   toc_empty: No headings
+  code_copy_tip: Copy this code
+  code_copied: Copied
   slash_h1: Heading 1
   slash_h2: Heading 2
   slash_h3: Heading 3

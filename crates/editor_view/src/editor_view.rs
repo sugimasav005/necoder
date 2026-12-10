@@ -319,6 +319,10 @@ pub struct EditorView {
     /// 頭の front matter（あれば表の形で出し、`markdown_blocks` は残りだけ・O29）。
     markdown_front_matter: Option<markdown::FrontMatter>,
     markdown_blocks_version: u64,
+    /// プレビューのドラッグ選択と、コードブロックの「コピーしました」（描画のたびに選べる文字列を積み直す）。
+    markdown_selection: markdown_preview::PreviewSelection,
+    /// 「コピーしました」を消すタイマー（押し直したら作り直す）。
+    markdown_copied_task: Option<gpui::Task<()>>,
     /// CSV / TSV を表として見ている時の表（O29・版で持ち直す＝描き直しのたびに読み直さない）。
     table: Rc<table_preview::ParsedTable>,
     table_version: u64,
@@ -403,6 +407,8 @@ impl EditorView {
             markdown_blocks: Vec::new(),
             markdown_front_matter: None,
             markdown_blocks_version: u64::MAX,
+            markdown_selection: markdown_preview::PreviewSelection::default(),
+            markdown_copied_task: None,
             table: Rc::default(),
             table_version: u64::MAX,
             table_scroll: UniformListScrollHandle::new(),
@@ -712,13 +718,17 @@ impl EditorView {
             self.markdown_blocks = markdown::parse(body);
             self.markdown_front_matter = front_matter;
             self.markdown_blocks_version = version;
+            // 本文が変われば選択の位置は意味を失う（「コピーしました」もブロックの番号がずれる）。
+            self.markdown_selection.clear();
+            self.markdown_selection.copied_code = None;
         }
-        markdown_preview::render_preview(
+        let (element, regions) = markdown_preview::render_preview(
             &self.markdown_blocks,
             self.markdown_front_matter.as_ref(),
             &self.theme,
             self.font_size,
             self.fonts.code.clone(),
+            self.fonts.ui.clone(),
             &self.markdown_scroll,
             &self.markdown_scrollbar_grab,
             self.buffer.path().and_then(|path| path.parent()),
@@ -731,7 +741,113 @@ impl EditorView {
                     }
                 })
             },
-        )
+            &self.markdown_selection,
+            {
+                let editor = cx.entity().downgrade();
+                std::rc::Rc::new(move |index, text, _window, cx| {
+                    if let Some(editor) = editor.upgrade() {
+                        editor.update(cx, |editor, cx| editor.copy_code_block(index, text, cx));
+                    }
+                })
+            },
+        );
+        self.markdown_selection.regions = regions;
+        element
+    }
+
+    /// コードブロックのコピーボタン: 中身をクリップボードへ入れ、そのボタンに「コピーしました」を
+    /// 1.5 秒出す（別のブロックを押せばそちらへ移る）。
+    fn copy_code_block(&mut self, index: usize, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.markdown_selection.copied_code = Some(index);
+        self.markdown_copied_task = Some(cx.spawn(async move |editor, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1500))
+                .await;
+            // タスクはエディタが持つ＝エディタが閉じればタスクごと落ちる（更新の失敗は起きない）。
+            editor
+                .update(cx, |editor, cx| {
+                    if editor.markdown_selection.copied_code == Some(index) {
+                        editor.markdown_selection.copied_code = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+        }));
+        cx.notify();
+    }
+
+    /// プレビューでの押下: フォーカスを取り（⌘C を受けるため）、ドラッグ選択を始める。
+    fn on_preview_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        let point = self.markdown_selection.point_at(event.position);
+        self.markdown_selection.range = point.map(|point| (point, point));
+        self.markdown_selection.selecting = point.is_some();
+        cx.notify();
+    }
+
+    fn on_preview_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.markdown_selection.selecting {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            // ウィンドウの外で離された等で MouseUp を取りこぼした時の後始末。
+            self.markdown_selection.selecting = false;
+            return;
+        }
+        let Some(head) = self.markdown_selection.point_at(event.position) else {
+            return;
+        };
+        if let Some((anchor, previous)) = self.markdown_selection.range {
+            if previous != head {
+                self.markdown_selection.range = Some((anchor, head));
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_preview_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.markdown_selection.selecting = false;
+    }
+
+    /// 整形プレビューを見ているか（全面 or 横並び）。
+    fn showing_markdown_preview(&self) -> bool {
+        self.is_markdown() && (self.rendered_markdown || self.side_preview)
+    }
+
+    /// プレビューで選んでいる文字列（プレビューを見ていなければ None）。
+    pub fn preview_selected_text(&self) -> Option<String> {
+        if !self.showing_markdown_preview() {
+            return None;
+        }
+        self.markdown_selection.selected_text()
+    }
+
+    /// 全面プレビューの ⌘C: 選んでいれば写し、無ければ親へ譲る（隠れた本文の選択は写さない）。
+    fn copy_preview(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        match self.preview_selected_text() {
+            Some(text) => cx.write_to_clipboard(gpui::ClipboardItem::new_string(text)),
+            None => cx.propagate(),
+        }
+    }
+
+    /// 全面プレビューの ⌘A: プレビューの文字を全部選ぶ。
+    fn select_all_preview(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if self.markdown_selection.select_all() {
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
     }
 
     /// 整形プレビュー中か（クローム側のトグルボタンが状態表示に読む）。
@@ -753,8 +869,51 @@ impl EditorView {
         if on {
             self._blink_task = None;
             self.blink_visible = true;
+            #[cfg(debug_assertions)]
+            self.debug_preview_selection_probe(cx);
         }
         cx.notify();
+    }
+
+    /// 開発用: `NECODER_MD_SELECT_PROBE=<始めの文字列>:<offset>-<終わりの文字列>:<offset>`
+    /// （例 `0:2-6:5`）で整形プレビューに選択を注入し、最初のコードブロックに「コピーしました」を出す
+    /// （offscreen で選択の背景とボタンを撮る）。選んだ文字列は stderr に出す。
+    #[cfg(debug_assertions)]
+    fn debug_preview_selection_probe(&mut self, cx: &mut Context<Self>) {
+        let Ok(spec) = std::env::var("NECODER_MD_SELECT_PROBE") else {
+            return;
+        };
+        let parse = |part: &str| -> Option<markdown_preview::PreviewPoint> {
+            let (region, offset) = part.split_once(':')?;
+            Some(markdown_preview::PreviewPoint {
+                region: region.trim().parse().ok()?,
+                offset: offset.trim().parse().ok()?,
+            })
+        };
+        let Some((start, end)) = spec
+            .split_once('-')
+            .and_then(|(start, end)| Some((parse(start)?, parse(end)?)))
+        else {
+            eprintln!("NECODER_MD_SELECT_PROBE: 書式は <region>:<offset>-<region>:<offset>");
+            return;
+        };
+        cx.spawn(async move |editor, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(400))
+                .await;
+            editor
+                .update(cx, |editor, cx| {
+                    editor.markdown_selection.range = Some((start, end));
+                    editor.markdown_selection.copied_code = Some(0);
+                    match editor.markdown_selection.selected_text() {
+                        Some(text) => eprintln!("MD_SELECT({} bytes):\n{text}", text.len()),
+                        None => eprintln!("MD_SELECT: none"),
+                    }
+                    cx.notify();
+                })
+                .ok();
+        })
+        .detach();
     }
 
     /// HTML の OS 標準 WebView プレビューが選択中か。
@@ -1612,6 +1771,11 @@ impl EditorView {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        // 横並びのプレビューで選んでいればそちらを写す（本文を押すとプレビューの選択は解ける）。
+        if let Some(text) = self.preview_selected_text() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            return;
+        }
         let selection = self.primary();
         if selection.is_empty() {
             // 空選択のコピーは消費せず親へ譲る。GPUI の action は leaf→root で流れるので、
@@ -2062,6 +2226,8 @@ impl EditorView {
     ) {
         self.blink_visible = true; // クリックでキャレットを置いた直後は実体化
         self.cancel_hover(cx);
+        // 本文を押したら横並びのプレビューの選択は解く（⌘C が本文の選択を写すように）。
+        self.markdown_selection.clear();
         // 右端のスクロールバー: 帯を掴めばドラッグ、帯の外なら帯の中央をそこへ寄せてから掴む。
         // キャレットは動かさない（フォーカスだけ取る）。
         if self.scrollbar_press(event.position) {
@@ -2660,6 +2826,13 @@ impl Render for EditorView {
                 .font_family(self.fonts.ui.clone())
                 .on_action(cx.listener(Self::toggle_rendered_markdown))
                 .on_action(cx.listener(Self::toggle_side_preview))
+                .on_action(cx.listener(Self::copy_preview))
+                .on_action(cx.listener(Self::select_all_preview))
+                .cursor(CursorStyle::IBeam)
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_preview_mouse_down))
+                .on_mouse_move(cx.listener(Self::on_preview_mouse_move))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_preview_mouse_up))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_preview_mouse_up))
                 .child(preview)
                 .into_any_element();
         }
@@ -2751,6 +2924,11 @@ impl Render for EditorView {
                         .bg(self.theme.bg1)
                         .text_color(self.theme.fg0)
                         .font_family(self.fonts.ui.clone())
+                        .cursor(CursorStyle::IBeam)
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::on_preview_mouse_down))
+                        .on_mouse_move(cx.listener(Self::on_preview_mouse_move))
+                        .on_mouse_up(MouseButton::Left, cx.listener(Self::on_preview_mouse_up))
+                        .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_preview_mouse_up))
                         .child(preview),
                 )
                 .into_any_element(),
@@ -4074,6 +4252,101 @@ mod tests {
     }
 
     #[gpui::test]
+    fn markdown_preview_drag_selects_and_copies(cx: &mut gpui::TestAppContext) {
+        let dir =
+            std::env::temp_dir().join(format!("necoder_preview_select_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("作れる");
+        let path = dir.join("select.md");
+        std::fs::write(
+            &path,
+            "# Title\n\n- one\n- two\n\n```rust\nfn main() {}\n```\n\nafter\n",
+        )
+        .expect("書ける");
+        let (editor, cx) = cx.add_window_view(move |_, cx| {
+            EditorView::new(
+                Buffer::from_file(&path).expect("読める"),
+                Theme::dark(),
+                gpui::red(),
+                cx,
+            )
+        });
+        editor.update_in(cx, |editor, _window, cx| {
+            editor.set_rendered_markdown(true, cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let (title, code) = editor.update_in(cx, |editor, _window, _cx| {
+            let selection = &editor.markdown_selection;
+            assert_eq!(
+                selection.regions.len(),
+                5,
+                "見出し・項目 2 つ・コード・段落"
+            );
+            (
+                selection.region_bounds(0).expect("見出しは描かれる"),
+                selection.region_bounds(3).expect("コードは描かれる"),
+            )
+        });
+
+        // 見出しの頭からコードの 1 行目の途中までドラッグ → 選択の背景が付き、⌘C で順に写る。
+        let from = point(title.left() + px(1.), title.center().y);
+        let to = point(code.left() + px(40.), code.top() + px(4.));
+        cx.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(to, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, gpui::Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.dispatch_action(Copy);
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("写っている");
+        let head = "Title\n\none\ntwo\n\n";
+        assert!(copied.starts_with(head), "{copied:?}");
+        let rest = &copied[head.len()..];
+        assert!(
+            !rest.is_empty() && "fn main() {}".starts_with(rest),
+            "コードは 1 行目の途中まで: {copied:?}"
+        );
+
+        // コードブロックのボタン: hover で出て、押すと中身だけ写り「コピーしました」が出て消える。
+        cx.simulate_mouse_move(code.center(), None, gpui::Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let button = point(code.right() - px(4.), code.top() + px(6.));
+        cx.simulate_mouse_down(button, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(button, MouseButton::Left, gpui::Modifiers::none());
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("fn main() {}"),
+            "フェンスと言語名は写さない"
+        );
+        editor.update_in(cx, |editor, _window, _cx| {
+            assert_eq!(editor.markdown_selection.copied_code, Some(0));
+            assert!(
+                editor.markdown_selection.normalized().is_some(),
+                "ボタンの押下で選択はやり直さない"
+            );
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        editor.update_in(cx, |editor, _window, _cx| {
+            assert_eq!(editor.markdown_selection.copied_code, None);
+        });
+
+        // ⌘A で全部、本文が変われば選択は解ける。
+        cx.dispatch_action(SelectAll);
+        cx.dispatch_action(Copy);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("Title\n\none\ntwo\n\nfn main() {}\n\nafter")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
     fn markdown_preview_scrollbar_follows_and_drags(cx: &mut gpui::TestAppContext) {
         let dir =
             std::env::temp_dir().join(format!("necoder_preview_scrollbar_{}", std::process::id()));
@@ -4373,8 +4646,8 @@ text
             Some((250.0, 250.0))
         );
         // 長大なファイルでも最小の高さを保つ
-        let (_, height) = scrollbar_thumb_geometry(500.0, 500.0, 1_000_000.0, 0.0)
-            .expect("スクロールできる内容");
+        let (_, height) =
+            scrollbar_thumb_geometry(500.0, 500.0, 1_000_000.0, 0.0).expect("スクロールできる内容");
         assert_eq!(height, SCROLLMAP_MIN_THUMB);
     }
 

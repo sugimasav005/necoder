@@ -10,11 +10,12 @@
 
 use gpui::{
     canvas, div, fill, img, point, prelude::*, px, relative, size, AnyElement, App, Bounds,
-    CursorStyle, DispatchPhase, FontStyle, FontWeight, HighlightStyle, HitboxBehavior, ImageSource,
-    InteractiveText, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
-    ScrollHandle, SharedString, StrikethroughStyle, StyledText, UnderlineStyle, Window,
+    CursorStyle, DispatchPhase, Element, ElementId, FontStyle, FontWeight, GlobalElementId,
+    HighlightStyle, HitboxBehavior, ImageSource, InspectorElementId, InteractiveText, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
+    ScrollHandle, SharedString, StrikethroughStyle, StyledText, TextLayout, UnderlineStyle, Window,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -24,17 +25,358 @@ use theme_core::Theme;
 /// エディタの親が決める — このクレートは Web タブもファイルを開くことも知らない。
 pub(crate) type LinkHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
-/// 1 回の描画でリンクを持つテキストに振る要素 id（`InteractiveText` は id で状態を持つ）。
-struct Links {
-    on_click: LinkHandler,
-    next_id: Cell<usize>,
+/// コードブロックのコピーボタンが押された時の受け口（ブロックの通し番号, 中身）。クリップボードへの
+/// 書き込みと「コピーしました」を消すタイマーは状態を持つ親（EditorView）が受け持つ。
+pub(crate) type CodeCopyHandler = Rc<dyn Fn(usize, String, &mut Window, &mut App)>;
+
+/// プレビューの選択の 1 点（`region` = 選べる文字列の文書順の通し番号, `offset` = その文字列の byte）。
+/// タプル順で比べる = 文書の上から下の順（プレビューは全ブロックを描くので登録順 = 文書順）。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) struct PreviewPoint {
+    pub(crate) region: usize,
+    pub(crate) offset: usize,
 }
 
-impl Links {
-    fn next_id(&self) -> usize {
-        let id = self.next_id.get();
-        self.next_id.set(id + 1);
+/// 選べる文字列の種類。コピーで前の文字列との間に何を挟むか（[`region_separator`]）に使う。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RegionKind {
+    /// 見出し・段落・コードブロック（前とは空行で区切る）。
+    Block,
+    /// 箇条書きの 1 項目（項目どうしは改行 1 つ）。
+    ListItem,
+    /// 表の 1 セル（行の中はタブ・行の頭は改行）。
+    Cell { row_start: bool },
+}
+
+/// `kind` の文字列を、直前の文字列（`previous`）の後ろへ繋ぐときに挟む区切り。
+pub(crate) fn region_separator(previous: Option<RegionKind>, kind: RegionKind) -> &'static str {
+    match (previous, kind) {
+        (None, _) => "",
+        (Some(RegionKind::Cell { .. }), RegionKind::Cell { row_start: false }) => "\t",
+        (Some(RegionKind::Cell { .. }), RegionKind::Cell { row_start: true }) => "\n",
+        (Some(RegionKind::ListItem), RegionKind::ListItem) => "\n",
+        _ => "\n\n",
+    }
+}
+
+/// 1 フレームで描いた選べる文字列（描画のたびに作り直す）。コピーは `text` から切る。
+pub(crate) struct PreviewRegion {
+    pub(crate) text: SharedString,
+    /// 直前の文字列との区切り（[`region_separator`]）。
+    pub(crate) separator: &'static str,
+    /// ヒットテストに使う（prepaint 後に中身が入る）。
+    layout: TextLayout,
+    /// 実際に描かれた矩形（paint で記録）。`None` = まだ描かれていない（＝ layout を読むと panic）。
+    bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+/// プレビューの選択と、コードブロックの「コピーしました」の状態（EditorView が持つ）。
+#[derive(Default)]
+pub(crate) struct PreviewSelection {
+    /// 直近の描画で積んだ選べる文字列（文書順）。
+    pub(crate) regions: Vec<PreviewRegion>,
+    /// 押した点（anchor）と今の点（head）。
+    pub(crate) range: Option<(PreviewPoint, PreviewPoint)>,
+    /// ドラッグ中か（mouse down で立ち、mouse up で下ろす）。
+    pub(crate) selecting: bool,
+    /// 「コピーしました」を出しているコードブロックの通し番号。
+    pub(crate) copied_code: Option<usize>,
+}
+
+impl PreviewSelection {
+    /// 前から後ろの順に並べた選択（空なら None）。
+    pub(crate) fn normalized(&self) -> Option<(PreviewPoint, PreviewPoint)> {
+        let (anchor, head) = self.range?;
+        let (start, end) = if anchor <= head {
+            (anchor, head)
+        } else {
+            (head, anchor)
+        };
+        (start != end).then_some((start, end))
+    }
+
+    /// 選択中の文字列（空選択は None）。
+    pub(crate) fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.normalized()?;
+        selected_text(
+            self.regions
+                .iter()
+                .map(|region| (region.text.as_ref(), region.separator)),
+            start,
+            end,
+        )
+    }
+
+    /// 全部を選ぶ（⌘A）。選べる文字列が無ければ false。
+    pub(crate) fn select_all(&mut self) -> bool {
+        let Some(last) = self.regions.len().checked_sub(1) else {
+            return false;
+        };
+        self.range = Some((
+            PreviewPoint {
+                region: 0,
+                offset: 0,
+            },
+            PreviewPoint {
+                region: last,
+                offset: self.regions[last].text.len(),
+            },
+        ));
+        self.selecting = false;
+        true
+    }
+
+    /// 選択を解く（変わったら true）。
+    pub(crate) fn clear(&mut self) -> bool {
+        self.selecting = false;
+        self.range.take().is_some()
+    }
+
+    /// 試験用: `index` 番目の文字列が描かれた矩形。
+    #[cfg(test)]
+    pub(crate) fn region_bounds(&self, index: usize) -> Option<Bounds<Pixels>> {
+        self.regions.get(index)?.bounds.get()
+    }
+
+    /// ポインタの位置 → 選択の点（[`point_at`]）。
+    pub(crate) fn point_at(&self, position: Point<Pixels>) -> Option<PreviewPoint> {
+        point_at(&self.regions, position)
+    }
+}
+
+/// 選択範囲 `start..end` の文字列を文書順に繋ぐ。`regions` = (文字列, 直前との区切り) の文書順の列。
+/// 区切りは 2 つ目以降に取り出した文字列の前にだけ挟む（範囲の頭の区切りは付けない）。
+/// 端の offset は文字列の長さと文字境界へ丸める。何も取り出せなければ None。
+pub(crate) fn selected_text<'a>(
+    regions: impl IntoIterator<Item = (&'a str, &'a str)>,
+    start: PreviewPoint,
+    end: PreviewPoint,
+) -> Option<String> {
+    let mut out = String::new();
+    let mut any = false;
+    for (index, (text, separator)) in regions.into_iter().enumerate() {
+        if index < start.region || index > end.region {
+            continue;
+        }
+        let from = if index == start.region {
+            floor_char_boundary(text, start.offset)
+        } else {
+            0
+        };
+        let to = if index == end.region {
+            floor_char_boundary(text, end.offset)
+        } else {
+            text.len()
+        };
+        if from >= to {
+            continue;
+        }
+        if any {
+            out.push_str(separator);
+        }
+        out.push_str(&text[from..to]);
+        any = true;
+    }
+    any.then_some(out)
+}
+
+/// `index` 以下で最も近い UTF-8 文字境界（長さを超えれば末尾）。
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// ポインタの位置 → 選択の点。文字列の上ならその文字、文字列の間（ブロックの隙間・箇条書きの
+/// 記号の左など）は直後の文字列の頭か直前の文字列の末尾へ寄せる。表のセルのように横に並ぶ文字列は
+/// x も見る（左にあればそのセルの頭、右にあれば次のセルへ）。描かれていない文字列は見ない。
+fn point_at(regions: &[PreviewRegion], position: Point<Pixels>) -> Option<PreviewPoint> {
+    let mut previous_end: Option<PreviewPoint> = None;
+    for (index, region) in regions.iter().enumerate() {
+        let Some(bounds) = region.bounds.get() else {
+            continue;
+        };
+        let start = PreviewPoint {
+            region: index,
+            offset: 0,
+        };
+        if bounds.contains(&position) {
+            // bounds がある = paint 済み = TextLayout も prepaint 済み。
+            let offset = match region.layout.index_for_position(position) {
+                Ok(offset) | Err(offset) => floor_char_boundary(region.text.as_ref(), offset),
+            };
+            return Some(PreviewPoint {
+                region: index,
+                offset,
+            });
+        }
+        if position.y < bounds.top() {
+            return Some(previous_end.unwrap_or(start));
+        }
+        if position.y <= bounds.bottom() && position.x < bounds.left() {
+            return Some(start);
+        }
+        previous_end = Some(PreviewPoint {
+            region: index,
+            offset: region.text.len(),
+        });
+    }
+    previous_end
+}
+
+/// 子（選べる文字列）が**実際に描かれた**矩形を記録するだけの通し要素。レイアウトは子のものを
+/// そのまま使うので、挟んでも見た目は変わらない（agent_panel の transcript と同じ考え方）。
+struct RecordedBounds {
+    child: AnyElement,
+    bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+impl Element for RecordedBounds {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        self.bounds.set(Some(bounds));
+    }
+}
+
+/// 1 回の描画で共有する道具: リンクの受け口と要素 id、選べる文字列の登録先、コードブロックの番号。
+struct Build {
+    on_link: LinkHandler,
+    next_link_id: Cell<usize>,
+    /// 今の選択（前から後ろの順）。選択の背景は描くときに文字列ごとに切って重ねる。
+    selection: Option<(PreviewPoint, PreviewPoint)>,
+    selection_color: gpui::Hsla,
+    regions: RefCell<Vec<PreviewRegion>>,
+    previous_kind: Cell<Option<RegionKind>>,
+    next_code: Cell<usize>,
+    copied_code: Option<usize>,
+    on_copy_code: CodeCopyHandler,
+    /// コピーボタンの書体（コードブロックの中でも UI の書体で出す）。
+    ui_font: SharedString,
+}
+
+impl Build {
+    fn next_link_id(&self) -> usize {
+        let id = self.next_link_id.get();
+        self.next_link_id.set(id + 1);
         id
+    }
+
+    fn next_code(&self) -> usize {
+        let index = self.next_code.get();
+        self.next_code.set(index + 1);
+        index
+    }
+
+    /// 次に積む文字列に掛かる選択の byte 範囲。
+    fn selection_in(&self, region: usize, len: usize) -> Option<Range<usize>> {
+        let (start, end) = self.selection?;
+        if region < start.region || region > end.region {
+            return None;
+        }
+        let from = if region == start.region {
+            start.offset.min(len)
+        } else {
+            0
+        };
+        let to = if region == end.region {
+            end.offset.min(len)
+        } else {
+            len
+        };
+        (from < to).then_some(from..to)
+    }
+
+    /// 装飾済みの文字列を選べる形で描く: 選択の背景を `combine_highlights` で装飾に重ね、
+    /// 文字列を登録してヒットテストに使えるようにする。リンクがあれば押せる形にする。
+    fn selectable(
+        &self,
+        text: String,
+        highlights: Vec<(Range<usize>, HighlightStyle)>,
+        targets: Vec<(Range<usize>, String)>,
+        kind: RegionKind,
+    ) -> AnyElement {
+        let region = self.regions.borrow().len();
+        let text = SharedString::from(text);
+        let selection = self.selection_in(region, text.len()).map(|range| {
+            (
+                range,
+                HighlightStyle {
+                    background_color: Some(self.selection_color),
+                    ..Default::default()
+                },
+            )
+        });
+        let styled = build_styled_text(text.clone(), highlights, selection);
+        let bounds = Rc::new(Cell::new(None));
+        self.regions.borrow_mut().push(PreviewRegion {
+            text,
+            separator: region_separator(self.previous_kind.get(), kind),
+            layout: styled.layout().clone(),
+            bounds: bounds.clone(),
+        });
+        self.previous_kind.set(Some(kind));
+        let child = if targets.is_empty() {
+            styled.into_any_element()
+        } else {
+            let ranges = targets.iter().map(|(range, _)| range.clone()).collect();
+            let destinations: Vec<String> = targets
+                .into_iter()
+                .map(|(_, destination)| destination)
+                .collect();
+            let on_click = self.on_link.clone();
+            InteractiveText::new(("markdown-link", self.next_link_id()), styled)
+                .on_click(ranges, move |index, window, cx| {
+                    if let Some(destination) = destinations.get(index) {
+                        on_click(destination.clone(), window, cx);
+                    }
+                })
+                .into_any_element()
+        };
+        RecordedBounds { child, bounds }.into_any_element()
     }
 }
 
@@ -53,6 +395,8 @@ fn heading_size(level: u8) -> f32 {
 /// 別系統のスクロール位置（EditorElement の縦スクロールとは独立）。
 /// `scrollbar_grab` は右端のスクロールバーを掴んでいる間の状態（[`render_scrollbar`]）。
 /// `base_dir` は相対パス画像の解決基準（= `.md` の親ディレクトリ。無題バッファは None）。
+/// `selection` の選択を背景で描き、描いた選べる文字列（文書順）を返す（呼び出し側が
+/// [`PreviewSelection::regions`] へ入れ、ヒットテストとコピーに使う）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_preview(
     blocks: &[markdown::Block],
@@ -60,14 +404,25 @@ pub(crate) fn render_preview(
     theme: &Theme,
     font_size: f32,
     code_font: SharedString,
+    ui_font: SharedString,
     scroll: &ScrollHandle,
     scrollbar_grab: &Rc<Cell<Option<f32>>>,
     base_dir: Option<&Path>,
     on_link: LinkHandler,
-) -> AnyElement {
-    let links = Links {
-        on_click: on_link,
-        next_id: Cell::new(0),
+    selection: &PreviewSelection,
+    on_copy_code: CodeCopyHandler,
+) -> (AnyElement, Vec<PreviewRegion>) {
+    let build = Build {
+        on_link,
+        next_link_id: Cell::new(0),
+        selection: selection.normalized(),
+        selection_color: theme_core::editor_selection(),
+        regions: RefCell::new(Vec::new()),
+        previous_kind: Cell::new(None),
+        next_code: Cell::new(0),
+        copied_code: selection.copied_code,
+        on_copy_code,
+        ui_font,
     };
     let prose = font_size + 1.0; // 本文は code より僅かに大きく（読み物として）
                                  // ブロックはスクロールする要素の**直下の子**に並べる（目次から `scroll_to_top_of_item` で飛ぶため）。
@@ -98,17 +453,18 @@ pub(crate) fn render_preview(
                 markdown::Block::Paragraph { text, .. } if is_toc_marker(text) => {
                     render_toc(&contents, theme, scroll)
                 }
-                _ => render_block(block, theme, font_size, &code_font, base_dir, &links),
+                _ => render_block(block, theme, font_size, &code_font, base_dir, &build),
             };
             column(element)
         }));
     // 本文の上に右端のスクロールバーを重ねる（本文の右 padding 32px の中に収まる＝本文を隠さない）。
-    div()
+    let element = div()
         .relative()
         .size_full()
         .child(body)
         .child(render_scrollbar(scroll, scrollbar_grab, theme))
-        .into_any_element()
+        .into_any_element();
+    (element, build.regions.into_inner())
 }
 
 /// 右端のスクロールバー（エディタの `.scrollmap` と同じ幅・左罫線・帯の色。マークは無し）。
@@ -363,7 +719,7 @@ fn render_block(
     font_size: f32,
     code_font: &SharedString,
     base_dir: Option<&Path>,
-    links: &Links,
+    build: &Build,
 ) -> AnyElement {
     match block {
         markdown::Block::Heading { level, text, spans } => div()
@@ -375,15 +731,25 @@ fn render_block(
                 FontWeight::SEMIBOLD
             })
             .text_color(theme.fg0)
-            .child(linked_text(text, &spans, theme, links))
+            .child(linked_text(text, &spans, theme, build, RegionKind::Block))
             .into_any_element(),
         markdown::Block::Paragraph { text, spans } => div()
-            .child(linked_text(text, &spans, theme, links))
+            .child(linked_text(text, &spans, theme, build, RegionKind::Block))
             .into_any_element(),
         markdown::Block::Code { lang, text } => {
             let language = lang.as_deref().and_then(lang::LanguageId::from_name);
             let highlights = code_highlights(theme, language, &text);
+            let index = build.next_code();
+            let copy_button = code_copy_button(
+                index,
+                text.clone(),
+                build.copied_code == Some(index),
+                theme,
+                build,
+            );
             div()
+                .relative()
+                .group("markdown-code")
                 .flex()
                 .flex_col()
                 .my(px(2.))
@@ -397,7 +763,8 @@ fn render_block(
                 .text_size(px(font_size))
                 .line_height(px(font_size * 1.5))
                 .text_color(theme.fg0)
-                .child(styled_text(text, highlights))
+                .child(build.selectable(text, highlights, Vec::new(), RegionKind::Block))
+                .child(copy_button)
                 .into_any_element()
         }
         markdown::Block::ListItem {
@@ -417,12 +784,13 @@ fn render_block(
                 .gap(px(8.))
                 .pl(px(2.0 + depth as f32 * 20.0))
                 .child(div().flex_none().text_color(theme.fg2).child(bullet))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(linked_text(text, &spans, theme, links)),
-                )
+                .child(div().flex_1().min_w_0().child(linked_text(
+                    text,
+                    &spans,
+                    theme,
+                    build,
+                    RegionKind::ListItem,
+                )))
                 .into_any_element()
         }
         markdown::Block::Rule => div()
@@ -435,7 +803,7 @@ fn render_block(
             alignments,
             head,
             rows,
-        } => render_table(alignments, head, rows, theme, font_size, links),
+        } => render_table(alignments, head, rows, theme, font_size, build),
     }
 }
 
@@ -448,7 +816,7 @@ fn render_table(
     rows: Vec<Vec<markdown::TableCell>>,
     theme: &Theme,
     font_size: f32,
-    links: &Links,
+    build: &Build,
 ) -> AnyElement {
     let layout = markdown::table_columns(&head, &rows);
     let columns = layout.len();
@@ -482,7 +850,10 @@ fn render_table(
                     Some(markdown::TableAlign::Right) => element.text_right(),
                     _ => element,
                 };
-                element.child(linked_text(cell.text, &cell.spans, theme, links))
+                let kind = RegionKind::Cell {
+                    row_start: index == 0,
+                };
+                element.child(linked_text(cell.text, &cell.spans, theme, build, kind))
             }))
     };
     div()
@@ -628,26 +999,90 @@ fn code_highlights(
         .collect()
 }
 
-/// 装飾付きテキスト要素。重なり（`***太字斜体***` は Strong と Emphasis が同レンジ、`**`コード`**` は
-/// Strong が Code を内包）を [`gpui::combine_highlights`] で非重複・昇順の run へ畳んでから渡す。
-/// これを怠ると `with_highlights` の前提（ソート済み非重複）が崩れ layout_line が split_at で abort する。
-/// レンジ端点は [`markdown::parse`] が文字境界を保証済み（unit test）＝ snap 不要。
-fn styled_text(text: String, highlights: Vec<(Range<usize>, HighlightStyle)>) -> AnyElement {
-    build_styled_text(text, highlights).into_any_element()
+/// コードブロック右上のコピーボタン（hover で出る・agent_panel の transcript と同じ ⧉ と置き方）。
+/// 押すと中身（フェンスと言語名を除いた本文）を親へ渡し、`copied` の間は「✓ コピーしました」を
+/// hover 無しでも出し続ける。押下はドラッグ選択の起点にしない（stop_propagation）。
+fn code_copy_button(
+    index: usize,
+    text: String,
+    copied: bool,
+    theme: &Theme,
+    build: &Build,
+) -> AnyElement {
+    let on_copy = build.on_copy_code.clone();
+    let (fg0, fg2, bg1, bg3) = (theme.fg0, theme.fg2, theme.bg1, theme.bg3);
+    let label: SharedString = if copied {
+        format!("✓ {}", i18n::t!("editor.code_copied")).into()
+    } else {
+        "⧉".into()
+    };
+    div()
+        .id(("markdown-code-copy", index))
+        .absolute()
+        .top(px(5.))
+        .right(px(5.))
+        .when(!copied, |button| {
+            button
+                .invisible()
+                .group_hover("markdown-code", |style| style.visible())
+                .w(px(22.))
+                .justify_center()
+        })
+        .when(copied, |button| button.px(px(7.)))
+        .h(px(22.))
+        .flex()
+        .items_center()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(bg1)
+        .font_family(build.ui_font.clone())
+        .text_size(px(12.))
+        .line_height(px(20.))
+        .text_color(fg2)
+        .cursor_pointer()
+        .hover(move |style| style.text_color(fg0).bg(bg3))
+        .when(!copied, |button| {
+            button.tooltip(ui::Tooltip::text(
+                i18n::t!("editor.code_copy_tip"),
+                theme.clone(),
+            ))
+        })
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_copy(index, text.clone(), window, cx);
+        })
+        .child(label)
+        .into_any_element()
 }
 
-fn build_styled_text(text: String, highlights: Vec<(Range<usize>, HighlightStyle)>) -> StyledText {
-    let highlights = gpui::combine_highlights(highlights, std::iter::empty()).collect::<Vec<_>>();
-    let mut styled = StyledText::new(SharedString::from(text));
+/// 装飾付きテキスト。重なり（`***太字斜体***` は Strong と Emphasis が同レンジ、`**`コード`**` は
+/// Strong が Code を内包）と選択の背景を [`gpui::combine_highlights`] で非重複・昇順の run へ畳んでから
+/// 渡す。これを怠ると `with_highlights` の前提（ソート済み非重複）が崩れ layout_line が split_at で abort する。
+/// レンジ端点は [`markdown::parse`] が文字境界を保証済み（unit test）・選択はヒットテスト由来で
+/// 文字境界に丸め済み＝ snap 不要。
+fn build_styled_text(
+    text: SharedString,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    selection: Option<(Range<usize>, HighlightStyle)>,
+) -> StyledText {
+    let highlights = gpui::combine_highlights(highlights, selection).collect::<Vec<_>>();
+    let mut styled = StyledText::new(text);
     if !highlights.is_empty() {
         styled = styled.with_highlights(highlights);
     }
     styled
 }
 
-/// 本文のテキスト。リンク（`[text](dest)`）を含む時だけ押せる形（[`InteractiveText`]・指カーソル）にし、
-/// 押された行き先を親へ渡す。リンクが無ければ従来どおりの装飾付きテキスト。
-fn linked_text(text: String, spans: &[markdown::Span], theme: &Theme, links: &Links) -> AnyElement {
+/// 本文のテキスト（選べる）。リンク（`[text](dest)`）を含む時だけ押せる形（[`InteractiveText`]・指カーソル）
+/// にし、押された行き先を親へ渡す。
+fn linked_text(
+    text: String,
+    spans: &[markdown::Span],
+    theme: &Theme,
+    build: &Build,
+    kind: RegionKind,
+) -> AnyElement {
     let targets: Vec<(Range<usize>, String)> = spans
         .iter()
         .filter_map(|span| match &span.kind {
@@ -657,23 +1092,7 @@ fn linked_text(text: String, spans: &[markdown::Span], theme: &Theme, links: &Li
             _ => None,
         })
         .collect();
-    let styled = build_styled_text(text, md_highlights(theme, spans));
-    if targets.is_empty() {
-        return styled.into_any_element();
-    }
-    let ranges = targets.iter().map(|(range, _)| range.clone()).collect();
-    let destinations: Vec<String> = targets
-        .into_iter()
-        .map(|(_, destination)| destination)
-        .collect();
-    let on_click = links.on_click.clone();
-    InteractiveText::new(("markdown-link", links.next_id()), styled)
-        .on_click(ranges, move |index, window, cx| {
-            if let Some(destination) = destinations.get(index) {
-                on_click(destination.clone(), window, cx);
-            }
-        })
-        .into_any_element()
+    build.selectable(text, md_highlights(theme, spans), targets, kind)
 }
 
 #[cfg(test)]
@@ -702,5 +1121,95 @@ mod toc_tests {
             ],
             "h5 は載せない・子の番号は front matter の分ずれる"
         );
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn point(region: usize, offset: usize) -> PreviewPoint {
+        PreviewPoint { region, offset }
+    }
+
+    /// 見出し・箇条書き・コード・表を並べた時の (文字列, 区切り) 列（描画が積むのと同じ規則）。
+    fn sample() -> Vec<(&'static str, &'static str)> {
+        let regions = [
+            ("Title", RegionKind::Block),
+            ("one", RegionKind::ListItem),
+            ("two", RegionKind::ListItem),
+            ("fn main() {}\n    run();", RegionKind::Block),
+            ("a", RegionKind::Cell { row_start: true }),
+            ("b", RegionKind::Cell { row_start: false }),
+            ("1", RegionKind::Cell { row_start: true }),
+            ("2", RegionKind::Cell { row_start: false }),
+            ("after", RegionKind::Block),
+        ];
+        let mut previous = None;
+        regions
+            .into_iter()
+            .map(|(text, kind)| {
+                let separator = region_separator(previous, kind);
+                previous = Some(kind);
+                (text, separator)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn copies_across_blocks_in_document_order() {
+        let regions = sample();
+        assert_eq!(
+            selected_text(regions.iter().copied(), point(0, 0), point(8, 5)).as_deref(),
+            Some("Title\n\none\ntwo\n\nfn main() {}\n    run();\n\na\tb\n1\t2\n\nafter"),
+            "見出し→箇条書き（改行 1 つ）→コード（中身そのまま）→表（タブと改行）→段落"
+        );
+        // 途中から途中まで: 頭の区切りは付けず、端は offset で切る。
+        assert_eq!(
+            selected_text(regions.iter().copied(), point(0, 2), point(3, 2)).as_deref(),
+            Some("tle\n\none\ntwo\n\nfn")
+        );
+        // 1 つの文字列の中だけ。
+        assert_eq!(
+            selected_text(regions.iter().copied(), point(3, 3), point(3, 7)).as_deref(),
+            Some("main")
+        );
+        // 文字列の末尾から始まる選択は、次の文字列の頭から（区切りを先頭に付けない）。
+        assert_eq!(
+            selected_text(regions.iter().copied(), point(1, 3), point(2, 3)).as_deref(),
+            Some("two")
+        );
+        // 何も含まなければ None。
+        assert_eq!(
+            selected_text(regions.iter().copied(), point(1, 3), point(2, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn offsets_are_clamped_to_length_and_char_boundaries() {
+        let regions = [("日本語", ""), ("abc", "\n\n")];
+        // 2 は「日」の途中 → 0 へ、99 は長さへ丸める。
+        assert_eq!(
+            selected_text(regions, point(0, 2), point(1, 99)).as_deref(),
+            Some("日本語\n\nabc")
+        );
+        assert_eq!(
+            selected_text(regions, point(0, 3), point(0, 7)).as_deref(),
+            Some("本")
+        );
+    }
+
+    #[test]
+    fn selection_is_normalized_and_empty_is_none() {
+        let mut selection = PreviewSelection::default();
+        assert_eq!(selection.normalized(), None);
+        selection.range = Some((point(2, 1), point(0, 4)));
+        assert_eq!(selection.normalized(), Some((point(0, 4), point(2, 1))));
+        selection.range = Some((point(1, 1), point(1, 1)));
+        assert_eq!(selection.normalized(), None, "押しただけは選択ではない");
+        assert!(!selection.select_all(), "文字列が無ければ全選択しない");
+        assert!(selection.clear());
+        assert!(!selection.clear());
     }
 }
