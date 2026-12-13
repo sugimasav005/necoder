@@ -31,6 +31,9 @@ pub struct SeatPolicy {
     pub denied_notice: String,
     /// 決まりの漏れ（許可を求めずに編集された）を見つけた時に transcript へ出す 1 行の頭。
     pub violation_notice: String,
+    /// 読み取り専用の席（AI Review のレビュー担当・FLEET-V2 §4.5）。権限の問いで断るだけでなく、書く道具を
+    /// セッションの作り方の段階でモデルへ見せない（[`acp_client::preset::forbid_writes`]）。
+    pub read_only: bool,
 }
 
 /// 名前で予約した席（FLEET-V2 §5.8）。席（[`SeatPolicy`]）はメモリにだけあり、再起動で戻ったスレッドは
@@ -266,6 +269,86 @@ impl AgentPanel {
         self.threads.get(index).map(|thread| thread.agent.clone())
     }
 
+    /// スレッドのモデル（value_id・空 = エージェントの既定）。
+    pub fn thread_model(&self, index: usize) -> Option<SharedString> {
+        self.threads.get(index).map(|thread| thread.model.clone())
+    }
+
+    /// スレッドの名前（添字は `statuses()` と同じ並び）。
+    pub fn thread_name(&self, index: usize) -> Option<SharedString> {
+        self.threads.get(index).map(|thread| thread.name.clone())
+    }
+
+    /// スレッドの数。
+    pub fn thread_count(&self) -> usize {
+        self.threads.len()
+    }
+
+    /// スレッドの名前を付け直す（AI Review のレビュー担当の `AI Review（Codex）`・FLEET-V2 §4.5）。手で付けた名前と
+    /// 同じ扱い（自動の名付けで上書きしない）で、保存もする。
+    pub fn set_thread_name(&mut self, index: usize, name: &str, cx: &mut Context<Self>) {
+        let Some(thread) = self.threads.get_mut(index) else {
+            return;
+        };
+        if thread.name.as_ref() == name && thread.name_is_custom {
+            return;
+        }
+        thread.name = SharedString::from(name.to_string());
+        thread.name_is_custom = true;
+        self.persist_thread(index);
+        cx.notify();
+    }
+
+    /// スレッドが話すエージェントとモデルを決める（AI Review のレビュー担当・FLEET-V2 §4.5）。効くのは次に
+    /// 立てるセッションから — 呼び手は先に [`Self::rotate_thread_session`] で会話を交代しておく。
+    pub fn set_thread_agent_and_model(
+        &mut self,
+        index: usize,
+        agent: &str,
+        model: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread) = self.threads.get_mut(index) else {
+            return;
+        };
+        if thread.agent.as_ref() != agent {
+            thread.agent = SharedString::from(agent.to_string());
+            // エージェントが替われば、前のエージェントの思考量・選択肢の記憶は効かない。
+            thread.effort = SharedString::default();
+            thread.options.clear();
+        }
+        thread.model = SharedString::from(model.to_string());
+        cx.notify();
+    }
+
+    /// 最後のターンでエージェントが書いた本文（最後の人の発話より後の `Agent` を順につなぐ）。無ければ `None`。
+    pub fn last_agent_reply(&self, index: usize) -> Option<String> {
+        let thread = self.threads.get(index)?;
+        let start = thread
+            .entries
+            .iter()
+            .rposition(|entry| matches!(entry, Entry::User(_) | Entry::AutoPrompt(_)))
+            .map_or(0, |position| position + 1);
+        let reply: Vec<&str> = thread.entries[start..]
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Agent(text) => Some(text.as_ref()),
+                _ => None,
+            })
+            .collect();
+        (!reply.is_empty()).then(|| reply.join("\n\n"))
+    }
+
+    /// エージェントのモデルの選択肢 `(value_id, 表示名)`（このパネルが受け取った広告の在庫から・まだ無いスレッド
+    /// と同じ引き方）。在庫が無ければ空（necoder 独自の綴りを作らない）。
+    pub fn model_choices_for_agent(
+        &self,
+        agent: &str,
+        cx: &App,
+    ) -> Vec<(SharedString, SharedString)> {
+        self.fresh_model_choices(&SharedString::from(agent.to_string()), cx)
+    }
+
     /// 席のスレッドを普通のスレッドとして退かせる（別の名前を付け、席と前置きを外す）。
     /// Captain のエージェントを替えた時、前の Captain の会話を残したまま新しい席を作るために使う。
     pub fn retire_seat_thread(&mut self, index: usize, name: String, cx: &mut Context<Self>) {
@@ -366,6 +449,9 @@ impl AgentPanel {
             seat.mcp_servers.clone(),
             &acp_client::mcp::codex_configured_server_names_for(codex_home.as_deref()),
         );
+        if seat.read_only {
+            acp_client::preset::forbid_writes(&mut preferences, agent_id);
+        }
         preferences
     }
 
@@ -451,6 +537,7 @@ mod tests {
             allowed_tools: vec!["fleet_propose_tasks".into(), "fleet_list_tasks".into()],
             denied_notice: "断った:".into(),
             violation_notice: "漏れた:".into(),
+            read_only: false,
         }
     }
 

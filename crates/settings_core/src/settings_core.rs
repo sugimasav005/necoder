@@ -717,6 +717,64 @@ pub struct Settings {
     /// 初回オンボーディングを済ませたか（`false`＝初回で設定ホームが自動オープン・M12）。
     /// 「これで始める」で `true` に。以後は自動では開かない（レール ⚙ からいつでも開ける）。
     pub onboarded: bool,
+    /// AI Review のレビュアー（FLEET-V2 §4.5・リポジトリごと・キーは台帳の `repository_id`）。
+    /// Task カードの `AI Review │ ▾` のポップオーバーが書く。無いリポジトリは [`AiReviewSetting::reviewer`] の既定。
+    pub ai_review: BTreeMap<String, AiReviewSetting>,
+}
+
+/// 1 リポジトリ分の AI Review の設定（`ai_review.<repository_id>`）。
+///
+/// **レビュアーの一覧**で持つ — 将来の役割（セキュリティレビュー・コードレビュー・その組み合わせ）は一覧に
+/// 足すだけで、形を変えない。UI は今、先頭の 1 つだけを読み書きする。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct AiReviewSetting {
+    pub reviewers: Vec<ReviewerSetting>,
+}
+
+/// レビュアー 1 人（役割名・モデル・プロンプト）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct ReviewerSetting {
+    /// 役割名（`"code"` = コードレビュー。将来 `"security"` 等）。プロンプトの観点の切り替えに使う。
+    pub role: String,
+    /// エージェントの表示名。空 = Task の担当と同じエージェント（とモデル）。
+    pub agent: String,
+    /// モデルの **value_id**（ACP の広告の綴り）。空 = 担当と同じエージェントなら担当のモデル、違えばエージェントの既定。
+    pub model: String,
+    /// レビューのプロンプトへ足す文（空 = 足さない）。
+    pub prompt: String,
+}
+
+impl Default for ReviewerSetting {
+    fn default() -> Self {
+        Self {
+            role: AI_REVIEW_ROLE_CODE.to_string(),
+            agent: String::new(),
+            model: String::new(),
+            prompt: String::new(),
+        }
+    }
+}
+
+/// コードレビューの役割名（[`ReviewerSetting::role`] の既定）。
+pub const AI_REVIEW_ROLE_CODE: &str = "code";
+
+impl AiReviewSetting {
+    /// 先頭のレビュアー（UI が扱う 1 つ分）。一覧が空なら既定のコードレビュー。
+    pub fn reviewer(&self) -> ReviewerSetting {
+        self.reviewers.first().cloned().unwrap_or_default()
+    }
+
+    /// 先頭のレビュアーを差し替えた設定（2 人目以降はそのまま残す）。
+    pub fn with_first_reviewer(&self, reviewer: ReviewerSetting) -> Self {
+        let mut reviewers = self.reviewers.clone();
+        match reviewers.first_mut() {
+            Some(first) => *first = reviewer,
+            None => reviewers.push(reviewer),
+        }
+        Self { reviewers }
+    }
 }
 
 impl Default for Settings {
@@ -780,6 +838,7 @@ impl Default for Settings {
             connectors: BTreeMap::new(),
             fleet_hint_seen: false,
             onboarded: false,
+            ai_review: BTreeMap::new(),
         }
     }
 }
@@ -946,7 +1005,8 @@ pub const DEFAULT_SETTINGS_JSON: &str = r#"{
   "onboarded": false,
   "rail": { "explorer": true, "search": true, "git": true, "agent": true, "terminal": true, "remote": true },
   "chat": { "directory": "", "instructions": "", "idle_stop_minutes": 10, "connectors": false, "permission_mode": "" },
-  "connectors": {}
+  "connectors": {},
+  "ai_review": {}
 }"#;
 
 /// **project 層（リポジトリの `.necoder/settings.json`）から読まないキー**（issue #38 H3 の安全の土台）。
@@ -1520,6 +1580,39 @@ fn merge_value(base: &mut Value, overlay: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AI Review の設定は repo ごとのレビュアーの一覧（役割名・モデル・プロンプト）。欠けた欄は既定で埋まり、
+    /// UI は先頭だけを差し替える（2 人目以降は残す）。
+    #[test]
+    fn ai_review_settings_are_a_list_of_reviewers_per_repository() {
+        let store = SettingsStore::from_json_layers(&[
+            DEFAULT_SETTINGS_JSON,
+            r#"{ "ai_review": { "local:/repo/.git": { "reviewers": [
+                { "agent": "Codex", "model": "gpt-review" },
+                { "role": "security", "prompt": "認証まわり" }
+            ] } } }"#,
+        ])
+        .unwrap();
+        let setting = &store.settings().ai_review["local:/repo/.git"];
+        assert_eq!(setting.reviewers.len(), 2);
+        assert_eq!(setting.reviewer().role, AI_REVIEW_ROLE_CODE);
+        assert_eq!(setting.reviewer().agent, "Codex");
+        assert_eq!(setting.reviewers[1].role, "security");
+        let replaced = setting.with_first_reviewer(ReviewerSetting {
+            prompt: "性能も".into(),
+            ..ReviewerSetting::default()
+        });
+        assert_eq!(replaced.reviewers.len(), 2, "2 人目以降は残す");
+        assert_eq!(replaced.reviewers[0].prompt, "性能も");
+        assert_eq!(
+            serde_json::to_value(&replaced).unwrap()["reviewers"][1]["role"],
+            "security"
+        );
+        // 無いリポジトリは既定（コードレビュー・Task と同じモデル）。
+        let empty = AiReviewSetting::default();
+        assert_eq!(empty.reviewer(), ReviewerSetting::default());
+        assert!(empty.reviewer().agent.is_empty());
+    }
 
     #[test]
     fn connector_tools_default_to_ask_and_off_means_blocked() {

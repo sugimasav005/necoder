@@ -117,6 +117,7 @@ pub use system_notifications::install_agent_notifications;
 pub use terminal_settings::install_terminal_settings;
 // 制御 IPC の足回り（unix socket / 名前付きパイプ）。CLI 側（necoder の fleet.rs）も使う。
 pub use control_transport::{ControlListener, ControlStream};
+mod ai_review;
 mod captain;
 mod captain_proposals;
 pub use captain_proposals::{
@@ -1579,6 +1580,10 @@ struct ChromeState {
     /// 統合先の手元の変更で統合を断った Task と、その理由の 1 行（ファイルの名指し・2026-10-03）。
     /// merge_ready の間、要対応カードに warn の行で出す。もう一度「統合」を押したら外す。起動している間だけ。
     task_integration_blocked: HashMap<SpaceId, SharedString>,
+    /// AI Review の状態（Task ごと・FLEET-V2 §4.5）。指摘があればカードに「直させる」。起動している間だけ。
+    ai_reviews: HashMap<SpaceId, ai_review::AiReviewState>,
+    /// AI Review の設定のポップオーバー（カードの ▾・開いている間だけ）。
+    ai_review_popover: Option<ai_review::AiReviewPopover>,
     /// 作成中の Task（worktree・準備スクリプトを流している間の行・O20）。作れなかった物は
     /// やり直すか閉じるまで残る。起動している間だけ。
     task_creations: Vec<task_creation::TaskCreation>,
@@ -2909,6 +2914,7 @@ impl Render for Workspace {
             .children(self.render_color_picker(cx))
             .children(self.render_rail_menu(cx))
             .children(self.render_fleet_cell_menu(cx))
+            .children(self.render_ai_review_popover(cx))
             .children(self.render_worktree_delete_dialog(cx))
             .children(self.render_quit_confirm(cx))
             .children(self.render_branch_menu(cx))

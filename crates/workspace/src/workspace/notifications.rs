@@ -87,6 +87,9 @@ impl Workspace {
         }
         match event {
             agent_panel::PanelEvent::ThreadViewed { .. } => {} // 上で済ませた
+            // AI Review の依頼は necoder が送る物で人の発話ではない（台帳・Captain へ流さない・FLEET-V2 §4.5）。
+            agent_panel::PanelEvent::HumanSend { thread, .. }
+                if super::ai_review::is_reviewer_thread_name(thread.as_ref()) => {}
             agent_panel::PanelEvent::HumanSend { thread, text } => {
                 if is_captain_thread_name(thread.as_ref()) {
                     self.refresh_captain_context(session_index, &panel, thread, cx);
@@ -114,6 +117,9 @@ impl Workspace {
                 );
             }
 
+            // レビュー担当のターンは Task の phase を動かさない（review_ready のまま・FLEET-V2 §4.5）。
+            agent_panel::PanelEvent::TurnStarted { thread, .. }
+                if super::ai_review::is_reviewer_thread_name(thread.as_ref()) => {}
             agent_panel::PanelEvent::TurnStarted { .. } => {
                 self.transition_task_space(
                     session_index,
@@ -146,6 +152,19 @@ impl Workspace {
                 self.chrome.pending_agent_full_screen_toggle =
                     !self.chrome.pending_agent_full_screen_toggle;
                 cx.notify();
+            }
+            agent_panel::PanelEvent::TurnEnded {
+                thread, outcome, ..
+            } if super::ai_review::is_reviewer_thread_name(thread.as_ref()) => {
+                self.project_sessions.sessions[session_index].waiting_thread = None;
+                let completed = *outcome == agent_panel::TurnOutcome::Completed;
+                self.finish_ai_review(session_index, &panel, completed, None, cx);
+            }
+            agent_panel::PanelEvent::TurnFailed {
+                thread, message, ..
+            } if super::ai_review::is_reviewer_thread_name(thread.as_ref()) => {
+                self.project_sessions.sessions[session_index].waiting_thread = None;
+                self.finish_ai_review(session_index, &panel, false, Some(message), cx);
             }
             agent_panel::PanelEvent::TurnEnded {
                 thread,
@@ -183,10 +202,12 @@ impl Workspace {
                             Some(digest.clone().unwrap_or_else(|| summary.clone()));
                     }
                 }
+                // レビュー担当（AI Review）は Task の phase に数えない。
                 let remaining = self.project_sessions.sessions[session_index]
                     .fleet_agents
                     .iter()
                     .flat_map(|panel| panel.read(cx).statuses())
+                    .filter(|status| !super::ai_review::is_reviewer_thread_name(&status.name))
                     .map(|status| status.activity)
                     .max_by_key(|activity| activity.urgency());
                 let (phase, reason) = match remaining {
@@ -248,6 +269,7 @@ impl Workspace {
                     .fleet_agents
                     .iter()
                     .flat_map(|panel| panel.read(cx).statuses())
+                    .filter(|status| !super::ai_review::is_reviewer_thread_name(&status.name))
                     .any(|status| status.activity == agent_panel::ThreadActivity::Working);
                 self.transition_task_space(
                     session_index,

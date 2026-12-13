@@ -15122,7 +15122,7 @@ fn human_elapsed(secs: u64) -> String {
 /// 新しいスレッドのエージェント（表示名）= 既定のエージェント（[`settings::default_agent`]）。
 /// 使うエージェントが 1 つも無いときは一覧の先頭を名前だけ入れる — 起こそうとした時点で
 /// [`AgentPanel::start_session`] が「使うエージェントがありません」と断る（黙って起こさない）。
-fn default_agent_name(cx: &App) -> SharedString {
+pub fn default_agent_name(cx: &App) -> SharedString {
     match settings::default_agent(cx) {
         Some(agent) => SharedString::from(agent.label().to_string()),
         None => SharedString::from(
@@ -17590,6 +17590,7 @@ PYEOF"#;
             allowed_tools: vec!["fleet_list_tasks".into()],
             denied_notice: "断った:".into(),
             violation_notice: "漏れた:".into(),
+            read_only: false,
         }
     }
 
@@ -17786,6 +17787,66 @@ PYEOF"#;
             assert_eq!(seated.mcp_servers, vec![server("necoder")]);
         });
         let _ = std::fs::remove_file(settings_path);
+    }
+
+    /// 読み取り専用の席（AI Review のレビュー担当・FLEET-V2 §4.5）: 書く道具と shell を Claude Code に見せず、
+    /// MCP を 1 つも渡さず、権限の問いでも書き込み・編集・shell を断る（読む・探すは通す）。
+    #[gpui::test]
+    fn a_read_only_seat_refuses_writing_and_hides_the_writing_tools(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let settings_path = init_test_settings(cx, "read_only_seat");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        panel.update(cx, |panel, cx| {
+            let active = panel.active;
+            panel.set_thread_agent_and_model(active, "Claude Code", "opus", cx);
+            panel.assign_seat(
+                active,
+                SeatPolicy {
+                    id: "ai-review",
+                    mcp_servers: Vec::new(),
+                    allowed_tools: Vec::new(),
+                    denied_notice: "断った:".into(),
+                    violation_notice: "漏れた:".into(),
+                    read_only: true,
+                },
+                cx,
+            );
+            let seated =
+                panel.seat_session_preferences(active, acp_client::SessionPreferences::default(), cx);
+            assert!(seated.mcp_servers.is_empty());
+            for tool in ["Edit", "Write", "Bash"] {
+                assert!(
+                    seated.preset.disallowed_tools.iter().any(|known| known == tool),
+                    "{tool} を見せない"
+                );
+            }
+            let thread = &panel.threads[active];
+            for (kind, title) in [
+                (acp_client::ToolCallKind::Edit, "Edit src/lib.rs"),
+                (acp_client::ToolCallKind::Delete, "rm a.txt"),
+                (acp_client::ToolCallKind::Execute, "git commit"),
+            ] {
+                assert!(
+                    matches!(
+                        AgentPanel::seat_permission(thread, Some(kind), title, "id", false),
+                        Some(chat::ChatPermission::Deny { .. })
+                    ),
+                    "{title} を断る"
+                );
+            }
+            assert!(matches!(
+                AgentPanel::seat_permission(
+                    thread,
+                    Some(acp_client::ToolCallKind::Read),
+                    "Read src/lib.rs",
+                    "id",
+                    false
+                ),
+                Some(chat::ChatPermission::Allow)
+            ));
+        });
+        std::fs::remove_file(settings_path).ok();
     }
 
     /// 再起動で戻った席のスレッド（席はメモリにだけある）は、**セッションを立てる前に**予約から席を付ける

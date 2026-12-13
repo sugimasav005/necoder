@@ -1027,7 +1027,7 @@ impl Workspace {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _window, cx| {
                                         cx.stop_propagation();
-                                        this.review_task_for_merge(space.clone(), cx);
+                                        this.check_task_conflicts(space.clone(), cx);
                                     }),
                                 ),
                             )

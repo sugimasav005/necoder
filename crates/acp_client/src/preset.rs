@@ -164,6 +164,31 @@ pub fn restrict_mcp_to(
     }
 }
 
+/// Claude Code の書く道具・shell（読み取り専用の席で `disallowedTools` に入れる名前）。
+pub const CLAUDE_WRITING_TOOLS: &[&str] = &["Edit", "MultiEdit", "Write", "NotebookEdit", "Bash"];
+
+/// 読み取り専用の席（FLEET-V2 §4.5・AI Review のレビュー担当）にする。権限の問いで断る関所（agent_panel の席）の
+/// **手前に**、書く道具をそもそもモデルへ見せない関所を足す。
+///
+/// - **Claude Code**: 書く道具と shell を `disallowedTools` に入れる（[`CLAUDE_WRITING_TOOLS`]）。
+/// - **Codex**: 権限モード `read-only`（席が既に選ぶ）が書き込みの前に許可を求め、席が断る。ここでは足さない。
+/// - その他: 隠し方が分からないので、席の権限の問いだけに任せる。
+pub fn forbid_writes(preferences: &mut crate::SessionPreferences, agent_id: &str) {
+    if agent_id != "claude" {
+        return;
+    }
+    for tool in CLAUDE_WRITING_TOOLS {
+        if !preferences
+            .preset
+            .disallowed_tools
+            .iter()
+            .any(|known| known == tool)
+        {
+            preferences.preset.disallowed_tools.push(tool.to_string());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +318,30 @@ mod tests {
             "false"
         );
         assert!(!preferences.preset.env.contains_key("CODEX_CONFIG"));
+    }
+
+    /// 読み取り専用の席: Claude Code には書く道具と shell を見せない（重ねて呼んでも 1 つずつ）。
+    /// Codex は権限モードに任せる（`_meta` を足さない）。
+    #[test]
+    fn a_read_only_seat_hides_the_writing_tools_from_claude() {
+        let mut preferences = crate::SessionPreferences::default();
+        forbid_writes(&mut preferences, "claude");
+        forbid_writes(&mut preferences, "claude");
+        assert_eq!(
+            preferences.preset.disallowed_tools,
+            CLAUDE_WRITING_TOOLS
+                .iter()
+                .map(|tool| tool.to_string())
+                .collect::<Vec<_>>()
+        );
+        let meta = serde_json::Value::Object(preferences.preset.to_meta().expect("meta"));
+        assert_eq!(
+            meta["claudeCode"]["options"]["disallowedTools"][0],
+            serde_json::json!("Edit")
+        );
+
+        let mut codex = crate::SessionPreferences::default();
+        forbid_writes(&mut codex, "codex");
+        assert!(codex.preset.disallowed_tools.is_empty());
     }
 }

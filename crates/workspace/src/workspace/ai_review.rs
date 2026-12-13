@@ -1,0 +1,1409 @@
+//! AI Review（FLEET-V2 §4.5）: review_ready の Task を、統合の前に別のモデルの AI にコードレビューさせる。
+//!
+//! - 入口は Task カード見出しの split button `AI Review │ ▾`（左 = 設定のまま始める・▾ = 設定のポップオーバー）
+//! - 設定は repo ごとのレビュアーの一覧（`settings_core::AiReviewSetting`）。UI は先頭の 1 つ分だけ
+//! - レビュー担当は同じ Task の worktree（同じ AgentPanel）に足す名前付きのスレッドで、読み取り専用の席に座る
+//!   （書き込み・編集・shell は断る）。差分は統合先との merge-base から Task ブランチまで（necoder が取って渡す）
+//! - 指摘があれば「直させる」で元の担当へ送る（「競合を直させる」と同じ流れ）
+//!
+//! レビュー担当のターンは Task の phase を動かさない（`notifications.rs` が名前で見分けて素通しする）。
+use crate::workspace::*;
+
+/// レビュー担当の席の名前（[`agent_panel::SeatPolicy::id`]）。
+pub(crate) const AI_REVIEW_SEAT: &str = "ai-review";
+/// プロンプトに入れるパッチの上限（バイト）。超えたらファイルの切れ目で切り、残りは stat で見せる。
+const REVIEW_PATCH_LIMIT: usize = 120 * 1024;
+/// 指摘の有無を見分ける最後の行の頭。
+const VERDICT_PREFIX: &str = "VERDICT:";
+
+/// Task ごとの AI Review の状態（起動している間だけ）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum AiReviewState {
+    /// 差分を取っている（まだレビュー担当に送っていない）。
+    Preparing,
+    /// レビュー担当が読んでいる。
+    Running,
+    /// 指摘があった（本文）。カードに「直させる」が出る。
+    Findings(String),
+}
+
+/// 返事の最後の行の判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReviewVerdict {
+    Lgtm,
+    Changes,
+}
+
+/// ▾ で開く設定のポップオーバー（1 枚だけ）。
+pub(crate) struct AiReviewPopover {
+    space: SpaceId,
+    repository_id: String,
+    position: Point<gpui::Pixels>,
+    /// 選んでいるエージェント（空 = Task と同じ）。
+    agent: String,
+    /// 選んでいるモデルの value_id（空 = 既定 / Task と同じ）。
+    model: String,
+    prompt: Entity<EditorView>,
+}
+
+/// レビュー担当のスレッドの名前の頭（全ロケール・表示言語を替えても同じスレッドとみなす）。
+fn reviewer_thread_bases() -> Vec<String> {
+    i18n::available_locales()
+        .into_iter()
+        .filter_map(|locale| i18n::translate_in(locale, "fleet.ai_review_thread"))
+        .collect()
+}
+
+/// レビュー担当のスレッドの名前か（ロケール横断）: `AI Review` そのもの、または `AI Review（…）` / `AI Review (…)`。
+pub(crate) fn is_reviewer_thread_name(name: &str) -> bool {
+    reviewer_thread_bases().iter().any(|base| {
+        name == base
+            || name
+                .strip_prefix(base.as_str())
+                .is_some_and(|rest| rest.starts_with('（') || rest.starts_with(" ("))
+    })
+}
+
+/// レビュー担当のスレッドの名前（`AI Review（Codex）`・モデルを決めていれば `AI Review（Codex · GPT-5.5）`）。
+/// `model_label` は広告の表示名（無ければ value_id・空ならエージェントだけ）。
+pub(crate) fn reviewer_thread_name(agent: &str, model_label: &str) -> String {
+    let who = if model_label.is_empty() {
+        agent.to_string()
+    } else {
+        format!("{agent} · {model_label}")
+    };
+    i18n::t!(
+        "fleet.ai_review_thread_named",
+        "name" => i18n::t!("fleet.ai_review_thread"),
+        "who" => who
+    )
+}
+
+/// 指摘の数（返事の箇条書き・番号付きの行）。数えられなくても指摘ありなら 1。
+pub(crate) fn count_findings(reply: &str) -> usize {
+    let count = reply
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| {
+            line.starts_with("- ")
+                || line.starts_with("* ")
+                || line.starts_with("• ")
+                || line.split_once(['.', ')']).is_some_and(|(number, rest)| {
+                    !number.is_empty()
+                        && number.chars().all(|character| character.is_ascii_digit())
+                        && rest.starts_with(' ')
+                })
+        })
+        .count();
+    count.max(1)
+}
+
+/// レビュー担当が話すエージェントとモデル（純粋関数）。
+/// - エージェントが空 → Task の担当と同じエージェント + 同じモデル
+/// - モデルが空 → エージェントが担当と同じなら担当のモデル、違えばエージェントの既定（空）
+pub(crate) fn resolve_reviewer_model(
+    reviewer: &settings::ReviewerSetting,
+    owner_agent: &str,
+    owner_model: &str,
+) -> (String, String) {
+    let agent = if reviewer.agent.is_empty() {
+        owner_agent.to_string()
+    } else {
+        reviewer.agent.clone()
+    };
+    let model = if !reviewer.model.is_empty() && !reviewer.agent.is_empty() {
+        reviewer.model.clone()
+    } else if agent == owner_agent {
+        owner_model.to_string()
+    } else {
+        String::new()
+    };
+    (agent, model)
+}
+
+/// 返事に `VERDICT:` の行があるか（聞き返しの返事で指摘を差し替えるかの判断）。
+fn has_verdict_line(reply: &str) -> bool {
+    reply.lines().any(|line| line.contains(VERDICT_PREFIX))
+}
+
+/// 返事の最後の `VERDICT:` の行で指摘の有無を見分ける。無ければ指摘ありに倒す（読まずに通さない）。
+pub(crate) fn parse_review_verdict(reply: &str) -> ReviewVerdict {
+    let verdict = reply.lines().rev().find_map(|line| {
+        let line = line
+            .trim()
+            .trim_matches(|character| character == '`' || character == '*');
+        let index = line.find(VERDICT_PREFIX)?;
+        Some(
+            line[index + VERDICT_PREFIX.len()..]
+                .trim()
+                .to_ascii_uppercase(),
+        )
+    });
+    match verdict {
+        Some(word) if word.starts_with("LGTM") => ReviewVerdict::Lgtm,
+        _ => ReviewVerdict::Changes,
+    }
+}
+
+/// パッチを上限で切る（ファイルの切れ目 `diff --git` で・切れ目が無ければ文字の境目で）。切ったら `true`。
+fn truncate_patch(patch: &str, limit: usize) -> (&str, bool) {
+    if patch.len() <= limit {
+        return (patch, false);
+    }
+    let mut end = limit;
+    while !patch.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = patch[..end]
+        .rfind("\ndiff --git ")
+        .filter(|position| *position > 0)
+        .unwrap_or(end);
+    (&patch[..cut], true)
+}
+
+/// レビュー担当へ送る依頼（役割の観点・差分の範囲・返し方 + 追加の指示 + stat + パッチ）。
+/// 差分と追加の指示は翻訳の差し込みに入れない（`%{…}` を含んでいても崩れないよう後ろへ足す）。
+pub(crate) fn review_prompt(
+    reviewer: &settings::ReviewerSetting,
+    base: &str,
+    branch: &str,
+    merge_base: &str,
+    stat: &str,
+    patch: &str,
+) -> String {
+    let focus = if reviewer.role == settings::AI_REVIEW_ROLE_CODE {
+        i18n::t!("fleet.ai_review_role_code_focus")
+    } else {
+        reviewer.role.clone()
+    };
+    let short_base: String = merge_base.chars().take(10).collect();
+    let mut prompt = i18n::t!(
+        "fleet.ai_review_prompt",
+        "base" => base,
+        "branch" => branch,
+        "merge_base" => short_base,
+        "focus" => focus
+    );
+    let extra = reviewer.prompt.trim();
+    if !extra.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&i18n::t!("fleet.ai_review_extra_heading"));
+        prompt.push('\n');
+        prompt.push_str(extra);
+    }
+    let (patch, truncated) = truncate_patch(patch, REVIEW_PATCH_LIMIT);
+    prompt.push_str("\n\n````text\n");
+    prompt.push_str(stat.trim_end());
+    prompt.push_str("\n````\n\n````diff\n");
+    prompt.push_str(patch.trim_end());
+    prompt.push_str("\n````");
+    if truncated {
+        prompt.push_str("\n\n");
+        prompt.push_str(&i18n::t!(
+            "fleet.ai_review_truncated",
+            "limit" => REVIEW_PATCH_LIMIT / 1024
+        ));
+    }
+    prompt
+}
+
+/// 「直させる」で元の担当へ送る依頼（指摘の本文は翻訳の差し込みに入れず後ろへ足す）。
+pub(crate) fn review_fix_prompt(findings: &str) -> String {
+    format!(
+        "{}\n\n{}",
+        i18n::t!("fleet.ai_review_fix_prompt"),
+        findings.trim()
+    )
+}
+
+/// 読み取り専用の席の決まり（MCP は渡さない・読む / 探す / 考える / fetch だけ）。
+fn reviewer_seat() -> agent_panel::SeatPolicy {
+    agent_panel::SeatPolicy {
+        id: AI_REVIEW_SEAT,
+        mcp_servers: Vec::new(),
+        allowed_tools: Vec::new(),
+        denied_notice: i18n::t!("fleet.ai_review_denied"),
+        violation_notice: i18n::t!("fleet.ai_review_violation"),
+        read_only: true,
+    }
+}
+
+impl Workspace {
+    /// リポジトリの AI Review の設定（無ければ既定）。
+    fn ai_review_setting(repository_id: &str, cx: &App) -> settings::AiReviewSetting {
+        settings::get(cx)
+            .ai_review
+            .get(repository_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Task の担当（レビュー担当でないスレッド）: 表示中のパネルの選択中のスレッド、それがレビュー担当なら
+    /// 最初の普通のスレッド。返すのは (パネル, スレッドの添字)。
+    fn review_owner_thread(&self, index: usize, cx: &App) -> Option<(Entity<AgentPanel>, usize)> {
+        let session = self.project_sessions.sessions.get(index)?;
+        let mut panels = vec![session.agent_panel.clone()];
+        panels.extend(session.fleet_agents.iter().cloned());
+        panels.into_iter().find_map(|panel| {
+            let read = panel.read(cx);
+            let is_owner = |thread: usize| {
+                read.thread_seat(thread).is_none()
+                    && read
+                        .thread_name(thread)
+                        .is_some_and(|name| !is_reviewer_thread_name(&name))
+            };
+            let active = read.active_thread();
+            let thread = if is_owner(active) {
+                Some(active)
+            } else {
+                (0..read.thread_count()).find(|thread| is_owner(*thread))
+            }?;
+            Some((panel.clone(), thread))
+        })
+    }
+
+    /// 左ボタン: 設定のまま AI Review を始める。差分を背景で取り、レビュー担当のスレッドへ送る。
+    pub(crate) fn start_ai_review(&mut self, space: SpaceId, cx: &mut Context<Self>) {
+        let Some(index) = self.session_index_for_space(&space) else {
+            return;
+        };
+        let accent = self.accent();
+        if matches!(
+            self.chrome.ai_reviews.get(&space),
+            Some(AiReviewState::Preparing | AiReviewState::Running)
+        ) {
+            self.push_toast(i18n::t!("fleet.ai_review_busy").into(), accent, cx);
+            return;
+        }
+        let slot = &self.project_sessions.projects[index];
+        let Some(branch) = slot.branch.clone().or_else(|| slot.worktree_branch.clone()) else {
+            self.push_toast(i18n::t!("fleet.ai_review_no_branch").into(), accent, cx);
+            return;
+        };
+        let repository_id = slot.repository_key().to_string();
+        let host = slot.worktree.host().clone();
+        let root = slot.worktree.root().to_path_buf();
+        // 統合先は「衝突を確かめる」と同じ選び方（メインの作業ツリーを優先・O21）。
+        let base = self
+            .integration_slot_for(&repository_id)
+            .and_then(|integration| self.project_sessions.projects.get(integration))
+            .and_then(|integration| integration.branch.clone())
+            .unwrap_or_else(|| "main".to_string());
+        let reviewer = Self::ai_review_setting(&repository_id, cx).reviewer();
+        self.chrome
+            .ai_reviews
+            .insert(space.clone(), AiReviewState::Preparing);
+        cx.notify();
+        cx.spawn(async move |workspace, cx| {
+            let fetch_branch = branch.clone();
+            let fetch_base = base.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let merge_base = project::review::git_merge_base_on(
+                        host.as_ref(),
+                        &root,
+                        &fetch_base,
+                        &fetch_branch,
+                    )
+                    .ok_or_else(|| anyhow::anyhow!("git merge-base {fetch_base} {fetch_branch}"))?;
+                    let (stat, patch) = project::review::git_range_diff_on(
+                        host.as_ref(),
+                        &root,
+                        &merge_base,
+                        &fetch_branch,
+                    )?;
+                    anyhow::Ok((merge_base, stat, patch))
+                })
+                .await;
+            // Err = 待っている間に窓が閉じた（送る先が無い）。
+            if let Err(error) = workspace.update(cx, |workspace, cx| {
+                workspace.send_ai_review(space, &reviewer, &base, &branch, result, cx);
+            }) {
+                eprintln!("AI Review: 差分を取った後に窓が無い: {error:#}");
+            }
+        })
+        .detach();
+    }
+
+    /// 差分が取れたら、レビュー担当のスレッドを用意して依頼を送る。
+    fn send_ai_review(
+        &mut self,
+        space: SpaceId,
+        reviewer: &settings::ReviewerSetting,
+        base: &str,
+        branch: &str,
+        diff: anyhow::Result<(String, String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let accent = self.accent();
+        let (merge_base, stat, patch) = match diff {
+            Ok(diff) => diff,
+            Err(error) => {
+                self.chrome.ai_reviews.remove(&space);
+                self.push_toast(
+                    SharedString::from(
+                        i18n::t!("fleet.ai_review_diff_failed", "error" => format!("{error:#}")),
+                    ),
+                    accent,
+                    cx,
+                );
+                return;
+            }
+        };
+        if patch.trim().is_empty() {
+            self.chrome.ai_reviews.remove(&space);
+            self.push_toast(i18n::t!("fleet.ai_review_empty_diff").into(), accent, cx);
+            return;
+        }
+        let Some(index) = self.session_index_for_space(&space) else {
+            self.chrome.ai_reviews.remove(&space);
+            return;
+        };
+        let (owner_agent, owner_model) = self
+            .review_owner_thread(index, cx)
+            .map(|(panel, thread)| {
+                let read = panel.read(cx);
+                (
+                    read.thread_agent(thread)
+                        .map(|agent| agent.to_string())
+                        .unwrap_or_default(),
+                    read.thread_model(thread)
+                        .map(|model| model.to_string())
+                        .unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default();
+        let owner_agent = if owner_agent.is_empty() {
+            agent_panel::default_agent_name(cx).to_string()
+        } else {
+            owner_agent
+        };
+        let (agent, model) = resolve_reviewer_model(reviewer, &owner_agent, &owner_model);
+        let prompt = review_prompt(reviewer, base, branch, &merge_base, &stat, &patch);
+        let Some(panel) = self.project_sessions.sessions[index]
+            .fleet_agents
+            .first()
+            .cloned()
+        else {
+            self.chrome.ai_reviews.remove(&space);
+            return;
+        };
+        let sent = panel.update(cx, |panel, cx| {
+            // モデルは広告の表示名で名前に出す（在庫に無ければ value_id のまま）。
+            let model_label = panel
+                .model_choices_for_agent(&agent, cx)
+                .into_iter()
+                .find(|(value, _)| value.as_ref() == model)
+                .map_or_else(|| model.clone(), |(_, label)| label.to_string());
+            let name = reviewer_thread_name(&agent, &model_label);
+            // 2 回目からは同じスレッド（席に座っている物・再起動の後は名前で）を使い、名前を付け直す。
+            let existing = panel.seat_thread(AI_REVIEW_SEAT).or_else(|| {
+                (0..panel.thread_count()).find(|thread| {
+                    panel
+                        .thread_name(*thread)
+                        .is_some_and(|known| is_reviewer_thread_name(&known))
+                })
+            });
+            let thread = match existing {
+                Some(thread) => thread,
+                None => panel.ensure_named_thread_quietly(&name, &[], &agent, cx),
+            };
+            if panel.thread_busy(thread) {
+                return false;
+            }
+            panel.set_thread_name(thread, &name, cx);
+            // 毎回新しい会話で読む（前のレビューを引きずらない）。会話の無いスレッドでは区切りだけが残る。
+            panel.rotate_thread_session(thread, i18n::t!("fleet.ai_review_divider"), cx);
+            panel.set_thread_agent_and_model(thread, &agent, &model, cx);
+            // エージェントを替えた後に席を付け直す（権限モードは席が決める・同じ決まりだと付け直さないので外してから）。
+            panel.clear_seat(thread, cx);
+            panel.assign_seat(thread, reviewer_seat(), cx);
+            panel.send_user_prompt_to(thread, prompt, cx)
+        });
+        if !sent {
+            self.chrome.ai_reviews.remove(&space);
+            self.push_toast(i18n::t!("fleet.ai_review_busy").into(), accent, cx);
+            return;
+        }
+        self.chrome.ai_reviews.insert(space, AiReviewState::Running);
+        self.push_toast(
+            SharedString::from(i18n::t!("fleet.ai_review_started", "agent" => agent)),
+            accent,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// レビュー担当のターンが終わった / 失敗した（`notifications.rs` から）。Task の phase は動かさない。
+    /// `failure` = 失敗の文（`None` = ターンが終わった・`completed` が偽なら止められた）。
+    pub(crate) fn finish_ai_review(
+        &mut self,
+        session_index: usize,
+        panel: &Entity<AgentPanel>,
+        completed: bool,
+        failure: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self
+            .project_sessions
+            .projects
+            .get(session_index)
+            .map(|slot| slot.task_space.id.clone())
+        else {
+            return;
+        };
+        let accent = self.accent();
+        // necoder が頼んだレビューのターンか、人が指摘を開いて聞き返したターンか。聞き返しは今の指摘を消さない
+        // （`VERDICT:` の行で答え直した時だけ差し替える）。
+        let follow_up = !matches!(
+            self.chrome.ai_reviews.get(&space),
+            Some(AiReviewState::Preparing | AiReviewState::Running)
+        );
+        if follow_up && (failure.is_some() || !completed) {
+            return;
+        }
+        if let Some(message) = failure {
+            self.chrome.ai_reviews.remove(&space);
+            self.push_toast(
+                SharedString::from(i18n::t!("fleet.ai_review_failed", "error" => message)),
+                accent,
+                cx,
+            );
+            return;
+        }
+        if !completed {
+            self.chrome.ai_reviews.remove(&space);
+            self.push_toast(i18n::t!("fleet.ai_review_stopped").into(), accent, cx);
+            return;
+        }
+        let reply = {
+            let read = panel.read(cx);
+            read.seat_thread(AI_REVIEW_SEAT)
+                .and_then(|thread| read.last_agent_reply(thread))
+                .unwrap_or_default()
+        };
+        if follow_up && !has_verdict_line(&reply) {
+            return;
+        }
+        match parse_review_verdict(&reply) {
+            ReviewVerdict::Lgtm => {
+                self.chrome.ai_reviews.remove(&space);
+                self.push_toast(i18n::t!("fleet.ai_review_clean").into(), accent, cx);
+            }
+            ReviewVerdict::Changes => {
+                self.chrome
+                    .ai_reviews
+                    .insert(space, AiReviewState::Findings(reply));
+                self.push_toast(i18n::t!("fleet.ai_review_findings").into(), accent, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 「直させる」: 指摘を元の担当のスレッドへ人間の発話として送る（作業中なら終わってから流れる・
+    /// スレッドが無ければ立てる）。送ったら覚えを消す。
+    pub(crate) fn ask_task_to_address_review(&mut self, space: SpaceId, cx: &mut Context<Self>) {
+        let Some(index) = self.session_index_for_space(&space) else {
+            return;
+        };
+        let Some(AiReviewState::Findings(findings)) = self.chrome.ai_reviews.get(&space).cloned()
+        else {
+            return;
+        };
+        self.chrome.ai_reviews.remove(&space);
+        let prompt = review_fix_prompt(&findings);
+        let sent = match self.review_owner_thread(index, cx) {
+            Some((panel, thread)) => {
+                self.project_sessions.sessions[index].agent_panel = panel.clone();
+                panel.update(cx, |panel, cx| {
+                    panel.select_thread(thread, cx);
+                    panel.send_user_prompt_to(thread, prompt.clone(), cx)
+                })
+            }
+            None => false,
+        };
+        if !sent {
+            self.ipc_spawn_into(index, None, Some(prompt), cx);
+        }
+        let accent = self.accent();
+        self.push_toast(i18n::t!("fleet.ai_review_fix_sent").into(), accent, cx);
+        cx.notify();
+    }
+
+    /// 「指摘 N 件 · 開く」: レビュー担当のスレッドを前面に出す（指摘の全文はそのスレッドの会話に残っていて、そこで
+    /// 聞き返せる）。幅の足りないカードではサイドペインが会話を覆うので閉じる。
+    pub(crate) fn open_ai_review_thread(&mut self, space: SpaceId, cx: &mut Context<Self>) {
+        let Some(index) = self.session_index_for_space(&space) else {
+            return;
+        };
+        let found = self.project_sessions.sessions[index]
+            .fleet_agents
+            .iter()
+            .find_map(|panel| {
+                let read = panel.read(cx);
+                let thread = read.seat_thread(AI_REVIEW_SEAT).or_else(|| {
+                    (0..read.thread_count()).find(|thread| {
+                        read.thread_name(*thread)
+                            .is_some_and(|name| is_reviewer_thread_name(&name))
+                    })
+                })?;
+                Some((panel.clone(), thread))
+            });
+        let Some((panel, thread)) = found else {
+            return;
+        };
+        self.project_sessions.sessions[index].agent_panel = panel.clone();
+        panel.update(cx, |panel, cx| panel.focus_thread(thread, cx));
+        if !self.stage_card_is_wide() {
+            self.set_stage_side(index, None, cx);
+        }
+        cx.notify();
+    }
+
+    /// ▾: 設定のポップオーバーを開く（今の設定で埋める）。
+    pub(crate) fn open_ai_review_popover(
+        &mut self,
+        space: SpaceId,
+        position: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.session_index_for_space(&space) else {
+            return;
+        };
+        let repository_id = self.project_sessions.projects[index]
+            .repository_key()
+            .to_string();
+        let reviewer = Self::ai_review_setting(&repository_id, cx).reviewer();
+        let prompt = cx.new(|cx| EditorView::plain(self.theme.clone(), self.accent(), false, cx));
+        prompt.update(cx, |editor, cx| editor.set_plain_text(&reviewer.prompt, cx));
+        cx.subscribe(&prompt, |this, _, event, cx| {
+            if matches!(event, ComposerEvent::Submit) {
+                this.save_ai_review_popover(false, cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        window.focus(&prompt.read(cx).focus_handle(cx), cx);
+        self.chrome.ai_review_popover = Some(AiReviewPopover {
+            space,
+            repository_id,
+            position,
+            agent: reviewer.agent,
+            model: reviewer.model,
+            prompt,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_ai_review_popover(&mut self, cx: &mut Context<Self>) {
+        if self.chrome.ai_review_popover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn set_ai_review_draft(
+        &mut self,
+        agent: Option<String>,
+        model: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(popover) = self.chrome.ai_review_popover.as_mut() {
+            if let Some(agent) = agent {
+                popover.agent = agent;
+            }
+            popover.model = model;
+            cx.notify();
+        }
+    }
+
+    /// ポップオーバーの中身を repo の設定へ書く（先頭のレビュアーだけを差し替える）。`start` なら続けて始める。
+    fn save_ai_review_popover(&mut self, start: bool, cx: &mut Context<Self>) {
+        let Some(popover) = self.chrome.ai_review_popover.take() else {
+            return;
+        };
+        let current = Self::ai_review_setting(&popover.repository_id, cx);
+        let reviewer = settings::ReviewerSetting {
+            agent: popover.agent.clone(),
+            // 「Task と同じ」の間はモデルを持たない（担当のモデルに従う）。
+            model: if popover.agent.is_empty() {
+                String::new()
+            } else {
+                popover.model.clone()
+            },
+            prompt: popover.prompt.read(cx).plain_text().trim().to_string(),
+            ..current.reviewer()
+        };
+        let setting = current.with_first_reviewer(reviewer);
+        let accent = self.accent();
+        if let Err(error) = settings::set_ai_review(cx, &popover.repository_id, &setting) {
+            self.push_toast(
+                SharedString::from(
+                    i18n::t!("fleet.ai_review_save_failed", "error" => format!("{error:#}")),
+                ),
+                accent,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        if start {
+            self.start_ai_review(popover.space, cx);
+        } else {
+            self.push_toast(i18n::t!("fleet.ai_review_saved").into(), accent, cx);
+        }
+        cx.notify();
+    }
+
+    /// カード見出しの `AI Review │ ▾`（+ 指摘があれば「直させる」）。review_ready のフォーカス中のカードだけが呼ぶ。
+    pub(super) fn render_ai_review_buttons(
+        &self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let theme = &self.theme;
+        let space = self.project_sessions.projects[index].task_space.id.clone();
+        let state = self.chrome.ai_reviews.get(&space);
+        let running = matches!(
+            state,
+            Some(AiReviewState::Preparing | AiReviewState::Running)
+        );
+        let findings = match state {
+            Some(AiReviewState::Findings(reply)) => Some(count_findings(reply)),
+            _ => None,
+        };
+        let (bg2, border, fg0, fg1, fg2) =
+            (theme.bg2, theme.border, theme.fg0, theme.fg1, theme.fg2);
+        let label = if running {
+            i18n::t!("fleet.ai_review_running")
+        } else {
+            i18n::t!("fleet.ai_review")
+        };
+        let start_space = space.clone();
+        let menu_space = space.clone();
+        let open_space = space.clone();
+        let split = div()
+            .id(("ai-review-split", index))
+            .flex_none()
+            .flex()
+            .items_center()
+            .h(px(18.))
+            .border_1()
+            .border_color(border)
+            .rounded(px(4.))
+            .overflow_hidden()
+            .text_size(px(10.))
+            .child(
+                div()
+                    .id(("ai-review-start", index))
+                    .h_full()
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .text_color(if running { fg2 } else { fg1 })
+                    .child(SharedString::from(label))
+                    .when(!running, |button| {
+                        button
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(bg2).text_color(fg0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.start_ai_review(start_space.clone(), cx);
+                                }),
+                            )
+                    }),
+            )
+            .child(div().flex_none().w(px(1.)).h_full().bg(border))
+            .child(
+                div()
+                    .id(("ai-review-menu", index))
+                    .h_full()
+                    .px(px(5.))
+                    .flex()
+                    .items_center()
+                    .text_color(fg2)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(bg2).text_color(fg0))
+                    .tooltip(Tooltip::text(
+                        i18n::t!("fleet.ai_review_settings_title"),
+                        self.theme.clone(),
+                    ))
+                    .child("▾")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_ai_review_popover(
+                                menu_space.clone(),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    ),
+            );
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(split)
+            .when_some(findings, |group, count| {
+                group
+                    .child(
+                        div()
+                            .id(("ai-review-fix", index))
+                            .flex_none()
+                            .h(px(18.))
+                            .px(px(6.))
+                            .flex()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .border_1()
+                            .border_color(border)
+                            .rounded(px(4.))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg0)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(bg2))
+                            .child(SharedString::from(i18n::t!("fleet.ai_review_fix")))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.ask_task_to_address_review(space.clone(), cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("ai-review-open", index))
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(10.))
+                            .text_color(fg1)
+                            .cursor_pointer()
+                            .hover(move |style| style.text_color(fg0))
+                            .child(SharedString::from(
+                                i18n::t!("fleet.ai_review_open", "count" => count),
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_ai_review_thread(open_space.clone(), cx);
+                                }),
+                            ),
+                    )
+            })
+    }
+
+    /// ▾ の設定のポップオーバー（UI-SPEC の Task カード・FLEET-V2 §4.5）。外側を押すと保存せずに閉じる。
+    pub(crate) fn render_ai_review_popover(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let popover = self.chrome.ai_review_popover.as_ref()?;
+        let index = self.session_index_for_space(&popover.space)?;
+        let theme = &self.theme;
+        let (bg1, bg2, bg3, border, fg0, fg1, fg2) = (
+            theme.bg1,
+            theme.bg2,
+            theme.bg3,
+            theme.border,
+            theme.fg0,
+            theme.fg1,
+            theme.fg2,
+        );
+        let chip = move |id: (&'static str, usize), label: SharedString, selected: bool| {
+            div()
+                .id(id)
+                .flex_none()
+                .px(px(7.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(if selected { fg1 } else { border })
+                .text_size(px(10.5))
+                .text_color(if selected { fg0 } else { fg2 })
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .hover(move |style| style.bg(bg3))
+                .child(label)
+        };
+        let heading = move |text: String| {
+            div()
+                .pt(px(6.))
+                .text_size(px(10.))
+                .text_color(fg2)
+                .child(SharedString::from(text))
+        };
+        // エージェント: Task と同じ + 使うエージェント。
+        let same_as_task = popover.agent.is_empty();
+        let mut agents = div().flex().flex_wrap().gap(px(4.)).child(
+            chip(
+                ("ai-review-agent-same", 0),
+                i18n::t!("fleet.ai_review_same_as_task").into(),
+                same_as_task,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.set_ai_review_draft(Some(String::new()), String::new(), cx);
+                }),
+            ),
+        );
+        let mut labels = settings::selectable_agent_labels(cx);
+        if !popover.agent.is_empty() && !labels.iter().any(|label| label.as_ref() == popover.agent)
+        {
+            labels.insert(0, SharedString::from(popover.agent.clone()));
+        }
+        for (position, label) in labels.into_iter().enumerate() {
+            let selected = label.as_ref() == popover.agent;
+            let value = label.to_string();
+            agents = agents.child(
+                chip(("ai-review-agent", position), label, selected).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_ai_review_draft(Some(value.clone()), String::new(), cx);
+                    }),
+                ),
+            );
+        }
+        // モデル: Task と同じなら担当のモデル。選んだエージェントなら 既定 + 広告の在庫。
+        let models = if same_as_task {
+            div()
+                .text_size(px(10.5))
+                .text_color(fg2)
+                .child(SharedString::from(i18n::t!(
+                    "fleet.ai_review_model_same_note"
+                )))
+        } else {
+            let choices = self.project_sessions.sessions[index]
+                .fleet_agents
+                .first()
+                .map(|panel| panel.read(cx).model_choices_for_agent(&popover.agent, cx))
+                .unwrap_or_default();
+            let mut row = div().flex().flex_wrap().gap(px(4.)).child(
+                chip(
+                    ("ai-review-model-default", 0),
+                    i18n::t!("fleet.ai_review_model_default").into(),
+                    popover.model.is_empty(),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.set_ai_review_draft(None, String::new(), cx);
+                    }),
+                ),
+            );
+            let known = choices
+                .iter()
+                .any(|(value, _)| value.as_ref() == popover.model);
+            if !popover.model.is_empty() && !known {
+                // 保存した value_id が今の在庫に無い（接続前）: 消えて見えないよう、そのまま出す。
+                row = row.child(chip(
+                    ("ai-review-model-saved", 0),
+                    SharedString::from(popover.model.clone()),
+                    true,
+                ));
+            }
+            for (position, (value, label)) in choices.into_iter().enumerate() {
+                let selected = value.as_ref() == popover.model;
+                let value = value.to_string();
+                row = row.child(
+                    chip(("ai-review-model", position), label, selected).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_ai_review_draft(None, value.clone(), cx);
+                        }),
+                    ),
+                );
+            }
+            let mut column = div().flex().flex_col().gap(px(4.)).child(row);
+            if !known && popover.model.is_empty() {
+                column = column.child(div().text_size(px(10.)).text_color(fg2).child(
+                    SharedString::from(i18n::t!("fleet.ai_review_models_unknown")),
+                ));
+            }
+            column
+        };
+        let button = move |id: &'static str, label: String| {
+            div()
+                .id(id)
+                .flex_none()
+                .px(px(10.))
+                .py(px(3.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(border)
+                .text_size(px(11.))
+                .text_color(fg1)
+                .cursor_pointer()
+                .hover(move |style| style.bg(bg3).text_color(fg0))
+                .child(SharedString::from(label))
+        };
+        let left = (popover.position.x - px(290.)).max(px(8.));
+        let card = div()
+            .id("ai-review-popover")
+            .absolute()
+            .left(left)
+            .top(popover.position.y + px(10.))
+            .w(px(300.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .p(px(10.))
+            .bg(bg2)
+            .border_1()
+            .border_color(border)
+            .rounded(px(8.))
+            .shadow(vec![gpui::BoxShadow::new(
+                px(0.),
+                px(6.),
+                gpui::hsla(0., 0., 0., 0.4),
+            )
+            .blur_radius(px(16.))])
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(fg2)
+                    .child(SharedString::from(i18n::t!(
+                        "fleet.ai_review_settings_title"
+                    ))),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(fg1)
+                    .child(SharedString::from(i18n::t!("fleet.ai_review_role_code"))),
+            )
+            .child(heading(i18n::t!("fleet.ai_review_agent")))
+            .child(agents)
+            .child(heading(i18n::t!("fleet.ai_review_model")))
+            .child(models)
+            .child(heading(i18n::t!("fleet.ai_review_extra")))
+            .child(
+                div()
+                    .h(px(64.))
+                    .px(px(6.))
+                    .py(px(4.))
+                    .bg(bg1)
+                    .border_1()
+                    .border_color(border)
+                    .rounded(px(5.))
+                    .text_size(px(12.))
+                    .overflow_hidden()
+                    .child(popover.prompt.clone()),
+            )
+            .child(
+                div()
+                    .pt(px(6.))
+                    .flex()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(
+                        button("ai-review-save", i18n::t!("fleet.ai_review_save")).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.save_ai_review_popover(false, cx)),
+                        ),
+                    )
+                    .child(
+                        button(
+                            "ai-review-save-start",
+                            i18n::t!("fleet.ai_review_save_start"),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.save_ai_review_popover(true, cx)),
+                        ),
+                    ),
+            );
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_ai_review_popover(cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| this.close_ai_review_popover(cx)),
+                )
+                .child(card)
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reviewer(agent: &str, model: &str) -> settings::ReviewerSetting {
+        settings::ReviewerSetting {
+            agent: agent.to_string(),
+            model: model.to_string(),
+            ..settings::ReviewerSetting::default()
+        }
+    }
+
+    /// 未設定 = Task の担当と同じエージェント + モデル。
+    #[test]
+    fn an_unset_reviewer_uses_the_task_owners_agent_and_model() {
+        assert_eq!(
+            resolve_reviewer_model(&reviewer("", ""), "Claude Code", "opus"),
+            ("Claude Code".to_string(), "opus".to_string())
+        );
+        // エージェントが空ならモデルの記憶も使わない（担当のモデルに従う）。
+        assert_eq!(
+            resolve_reviewer_model(&reviewer("", "sonnet"), "Claude Code", "opus"),
+            ("Claude Code".to_string(), "opus".to_string())
+        );
+    }
+
+    /// エージェントを選んでモデルが空 = 担当と同じエージェントなら担当のモデル、違えば既定。
+    #[test]
+    fn a_chosen_agent_without_a_model_falls_back_sensibly() {
+        assert_eq!(
+            resolve_reviewer_model(&reviewer("Claude Code", ""), "Claude Code", "opus"),
+            ("Claude Code".to_string(), "opus".to_string())
+        );
+        assert_eq!(
+            resolve_reviewer_model(&reviewer("Codex", ""), "Claude Code", "opus"),
+            ("Codex".to_string(), String::new())
+        );
+        assert_eq!(
+            resolve_reviewer_model(&reviewer("Codex", "gpt-5.5"), "Claude Code", "opus"),
+            ("Codex".to_string(), "gpt-5.5".to_string())
+        );
+    }
+
+    #[test]
+    fn the_verdict_line_decides_whether_there_are_findings() {
+        assert_eq!(
+            parse_review_verdict("問題なし\n\nVERDICT: LGTM"),
+            ReviewVerdict::Lgtm
+        );
+        assert_eq!(
+            parse_review_verdict("- a.rs:3 境界\n**VERDICT: CHANGES**\n"),
+            ReviewVerdict::Changes
+        );
+        assert_eq!(parse_review_verdict("`VERDICT: lgtm`"), ReviewVerdict::Lgtm);
+        // 行が無ければ指摘ありに倒す（読まずに通さない）。
+        assert_eq!(parse_review_verdict("よさそうです"), ReviewVerdict::Changes);
+        assert_eq!(parse_review_verdict(""), ReviewVerdict::Changes);
+        // 最後の行が勝つ（本文中の例示に引っ張られない）。
+        assert_eq!(
+            parse_review_verdict("`VERDICT: LGTM` と書く決まり\n- 直す点\nVERDICT: CHANGES"),
+            ReviewVerdict::Changes
+        );
+    }
+
+    /// 差分はファイルの切れ目で切り、範囲（merge-base とブランチ）と返し方を伝える。追加の指示は後ろへ足す。
+    #[test]
+    fn the_review_prompt_carries_the_range_and_cuts_big_patches_at_file_boundaries() {
+        let file =
+            |name: &str| format!("diff --git a/{name} b/{name}\n+{}\n", "x".repeat(70 * 1024));
+        let patch = format!("{}{}", file("a.rs"), file("b.rs"));
+        let setting = settings::ReviewerSetting {
+            prompt: "%{base} を含む指示".to_string(),
+            ..settings::ReviewerSetting::default()
+        };
+        let prompt = review_prompt(
+            &setting,
+            "main",
+            "task/x",
+            "0123456789abcdef",
+            " 2 files changed\n",
+            &patch,
+        );
+        assert!(prompt.contains("main"));
+        assert!(prompt.contains("task/x"));
+        assert!(prompt.contains("0123456789"));
+        assert!(
+            !prompt.contains("0123456789a"),
+            "merge-base は短くして見せる"
+        );
+        assert!(prompt.contains("VERDICT: LGTM"));
+        assert!(
+            prompt.contains("%{base} を含む指示"),
+            "追加の指示は差し込みに通さない"
+        );
+        assert!(prompt.contains("diff --git a/a.rs"));
+        assert!(
+            !prompt.contains("diff --git a/b.rs"),
+            "上限を超えた 2 つ目のファイルは切る"
+        );
+        assert!(prompt.contains(" 2 files changed"));
+    }
+
+    /// レビュー担当の名前でエージェント（とモデル）が分かり、元の担当の名前とは取り違えない。
+    #[test]
+    fn the_reviewer_thread_is_named_after_its_agent_and_model() {
+        let plain = reviewer_thread_name("Codex", "");
+        let with_model = reviewer_thread_name("Codex", "GPT-5.5");
+        assert!(
+            plain.starts_with("AI Review") && plain.contains("Codex"),
+            "{plain}"
+        );
+        assert!(with_model.contains("Codex · GPT-5.5"), "{with_model}");
+        assert!(is_reviewer_thread_name(&plain));
+        assert!(is_reviewer_thread_name(&with_model));
+        assert!(
+            is_reviewer_thread_name("AI Review (Claude Code)"),
+            "英語の名前でも同じスレッド"
+        );
+        assert!(is_reviewer_thread_name("AI Review（Claude Code）"));
+        assert!(!is_reviewer_thread_name("Task"));
+        assert!(!is_reviewer_thread_name("AI Reviewer の調査"));
+    }
+
+    #[test]
+    fn findings_are_counted_from_the_bullets() {
+        assert_eq!(count_findings("- a\n- b\n  * c\nVERDICT: CHANGES"), 3);
+        assert_eq!(count_findings("1. a\n2) b\nVERDICT: CHANGES"), 2);
+        assert_eq!(
+            count_findings("箇条書きなし\nVERDICT: CHANGES"),
+            1,
+            "数えられなくても 1"
+        );
+    }
+
+    #[test]
+    fn the_fix_prompt_ends_with_the_findings() {
+        let prompt = review_fix_prompt("- a.rs:3 境界\nVERDICT: CHANGES\n");
+        assert!(prompt.ends_with("- a.rs:3 境界\nVERDICT: CHANGES"));
+    }
+
+    #[test]
+    fn the_reviewer_seat_is_read_only_without_mcp() {
+        let seat = reviewer_seat();
+        assert!(seat.read_only);
+        assert!(seat.mcp_servers.is_empty());
+        assert!(seat.allowed_tools.is_empty());
+    }
+
+    /// 実 git: 左ボタンでレビュー担当が同じ Task の worktree に 1 本増え、読み取り専用の席に座り、
+    /// 統合先との merge-base から Task ブランチまでの差分（統合先の後のコミットは含まない）を受け取る。
+    /// ▾ で保存した設定（エージェント・モデル・追加の指示）は repo ごとに残り、左ボタンにそのまま効く。
+    /// レビュー担当のターン（ここではエージェントが無いので失敗）は Task の phase を動かさない。
+    /// 指摘があれば「直させる」で元の担当へ届く。
+    #[gpui::test]
+    fn an_ai_review_reads_the_task_range_read_only_and_can_send_findings_back(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let base = std::env::temp_dir().join(format!("necoder_ai_review_{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(base.join("repo")).expect("作業フォルダを作れる");
+        let base = paths::canonicalize(&base).expect("正規化できる");
+        let repo = base.join("repo");
+        let task = base.join("repo-worktrees").join("review");
+        let git = |dir: &Path, args: &[&str]| {
+            child_process::command("git")
+                .current_dir(dir)
+                .args([
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "core.autocrlf=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git を起動できる")
+        };
+        if !git(&repo, &["init", "-q", "-b", "main"]).status.success() {
+            return;
+        }
+        std::fs::write(repo.join("a.txt"), "base\n").expect("書ける");
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let added = git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "task/review",
+                task.to_str().expect("パス"),
+            ],
+        );
+        assert!(added.status.success(), "{added:?}");
+        std::fs::write(task.join("task_change.rs"), "fn task_only() {}\n").expect("書ける");
+        git(&task, &["add", "-A"]);
+        git(&task, &["commit", "-qm", "task"]);
+        // 分岐の後に統合先だけが進んだ分は、レビューの範囲に入らない。
+        std::fs::write(repo.join("main_only.txt"), "main later\n").expect("書ける");
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "main later"]);
+        let settings_path = base.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"onboarded":true,"agent_prewarm":false}"#,
+        )
+        .expect("設定を書ける");
+        cx.update(|cx| settings::init(Some(settings_path), None, cx));
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            Workspace::new(vec![repo.clone(), task.clone()], Theme::dark(), None, cx)
+        });
+        // ▾ で設定を選んで保存する（repo ごと）。
+        let (space, repository_id) = workspace.update_in(cx, |workspace, window, cx| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            let index = workspace
+                .project_sessions
+                .projects
+                .iter()
+                .position(|slot| slot.worktree.root() == task.as_path())
+                .expect("Task がレールにある");
+            let slot = &mut workspace.project_sessions.projects[index];
+            slot.task_space.phase = TaskPhase::ReviewReady;
+            let space = slot.task_space.id.clone();
+            let repository_id = slot.repository_key().to_string();
+            workspace.open_ai_review_popover(space.clone(), point(px(400.), px(40.)), window, cx);
+            workspace.set_ai_review_draft(Some("Codex".to_string()), "gpt-review".to_string(), cx);
+            if let Some(popover) = workspace.chrome.ai_review_popover.as_ref() {
+                popover
+                    .prompt
+                    .update(cx, |editor, cx| editor.set_plain_text("性能も見て", cx));
+            }
+            workspace.save_ai_review_popover(false, cx);
+            (space, repository_id)
+        });
+        let saved = cx.update(|_, cx| settings::get(cx).ai_review.get(&repository_id).cloned());
+        let saved = saved.expect("repo ごとに保存される");
+        assert_eq!(saved.reviewers.len(), 1, "レビュアーの一覧で持つ");
+        assert_eq!(saved.reviewers[0].role, settings::AI_REVIEW_ROLE_CODE);
+        assert_eq!(saved.reviewers[0].agent, "Codex");
+        assert_eq!(saved.reviewers[0].model, "gpt-review");
+        assert_eq!(saved.reviewers[0].prompt, "性能も見て");
+
+        // 左ボタン = 保存した設定のまま始める。
+        workspace.update_in(cx, |workspace, _window, cx| {
+            workspace.start_ai_review(space.clone(), cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, _window, cx| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            let panel = workspace.project_sessions.sessions[index].fleet_agents[0].clone();
+            let read = panel.read(cx);
+            let thread = read
+                .seat_thread(AI_REVIEW_SEAT)
+                .expect("レビュー担当が 1 本増える");
+            let name = read.thread_name(thread).expect("名前");
+            assert!(is_reviewer_thread_name(&name));
+            assert!(
+                name.contains("Codex") && name.contains("gpt-review"),
+                "名前でエージェントとモデルが分かる: {name}"
+            );
+            assert!(
+                read.thread_seat(thread).expect("席").read_only,
+                "読み取り専用の席"
+            );
+            assert_eq!(read.thread_agent(thread).as_deref(), Some("Codex"));
+            assert_eq!(read.thread_model(thread).as_deref(), Some("gpt-review"));
+            let sent: String = read
+                .transcript_lines(thread, 50)
+                .into_iter()
+                .filter(|(bullet, _)| bullet.as_ref() == "▸")
+                .map(|(_, text)| text.to_string())
+                .collect();
+            assert!(
+                sent.contains("task_change.rs"),
+                "Task のコミットを見る: {sent}"
+            );
+            assert!(
+                !sent.contains("main_only.txt"),
+                "統合先の後のコミットは見ない"
+            );
+            assert!(sent.contains("性能も見て"), "追加の指示が入る");
+            assert!(sent.contains("task/review"));
+            assert_eq!(
+                workspace.project_sessions.projects[index].task_space.phase,
+                TaskPhase::ReviewReady,
+                "レビュー担当のターンは phase を動かさない"
+            );
+        });
+
+        // 「指摘 N 件 · 開く」でレビュー担当のスレッドが前面に来る（元の担当から切り替わる）。
+        workspace.update_in(cx, |workspace, _window, cx| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            let panel = workspace.project_sessions.sessions[index].fleet_agents[0].clone();
+            let owner = (0..panel.read(cx).thread_count())
+                .find(|thread| panel.read(cx).thread_seat(*thread).is_none())
+                .expect("元の担当");
+            panel.update(cx, |panel, cx| panel.focus_thread(owner, cx));
+            workspace.open_ai_review_thread(space.clone(), cx);
+            let read = panel.read(cx);
+            assert_eq!(Some(read.active_thread()), read.seat_thread(AI_REVIEW_SEAT));
+            assert_eq!(
+                workspace.project_sessions.sessions[index].agent_panel, panel,
+                "カードの会話はそのパネル"
+            );
+        });
+
+        // 指摘があれば「直させる」で元の担当へ届く（押した時だけ・送ったら覚えを消す）。
+        workspace.update_in(cx, |workspace, _window, cx| {
+            workspace.chrome.ai_reviews.insert(
+                space.clone(),
+                AiReviewState::Findings(
+                    "- task_change.rs:1 名前が曖昧\nVERDICT: CHANGES".to_string(),
+                ),
+            );
+            // 人が聞き返したターン（`VERDICT:` の行の無い返事・失敗）は指摘を消さない。
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            let panel = workspace.project_sessions.sessions[index].fleet_agents[0].clone();
+            workspace.finish_ai_review(index, &panel, true, None, cx);
+            workspace.finish_ai_review(index, &panel, false, Some("切れた"), cx);
+            assert!(
+                matches!(
+                    workspace.chrome.ai_reviews.get(&space),
+                    Some(AiReviewState::Findings(_))
+                ),
+                "聞き返しでは指摘が残る"
+            );
+            workspace.ask_task_to_address_review(space.clone(), cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, _window, cx| {
+            assert!(
+                workspace.chrome.ai_reviews.get(&space).is_none(),
+                "送ったら消す"
+            );
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            let delivered = workspace.project_sessions.sessions[index]
+                .fleet_agents
+                .iter()
+                .any(|panel| {
+                    let read = panel.read(cx);
+                    (0..read.thread_count()).any(|thread| {
+                        read.thread_seat(thread).is_none()
+                            && read
+                                .transcript_lines(thread, 50)
+                                .iter()
+                                .any(|(bullet, text)| {
+                                    bullet.as_ref() == "▸" && text.contains("名前が曖昧")
+                                })
+                    })
+                });
+            assert!(delivered, "元の担当のスレッドへ指摘が届く");
+        });
+        std::fs::remove_dir_all(&base).ok();
+    }
+}
