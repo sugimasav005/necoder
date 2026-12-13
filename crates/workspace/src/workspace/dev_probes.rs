@@ -805,6 +805,50 @@ impl Workspace {
                 let space = slot.task_space.id.clone();
                 self.integrate_task(space, cx);
             }
+            // 選択中の Task を review_ready にする（AI Review の split button と「衝突を確かめる」を撮る・FLEET-V2 §4.5）。
+            "review-ready" => {
+                let index = self.project_sessions.active;
+                let slot = &mut self.project_sessions.projects[index];
+                if !slot.task_space.is_integration() {
+                    slot.task_space.phase = TaskPhase::ReviewReady;
+                    cx.notify();
+                }
+            }
+            // 選択中の Task に AI Review の指摘を仕込む（「直させる」「指摘 N 件 · 開く」とレビュー担当のタブ名
+            // `AI Review（Codex · GPT-5.5）` の見た目・エージェントには送らない）。
+            "ai-review-findings" => {
+                let index = self.project_sessions.active;
+                let space = self.project_sessions.projects[index].task_space.id.clone();
+                if let Some(panel) = self.project_sessions.sessions[index].fleet_agents.first().cloned() {
+                    let name = super::ai_review::reviewer_thread_name("Codex", "GPT-5.5");
+                    panel.update(cx, |panel, cx| {
+                        panel.ensure_named_thread_quietly(&name, &[], "Codex", cx);
+                    });
+                }
+                self.chrome.ai_reviews.insert(
+                    space,
+                    super::ai_review::AiReviewState::Findings(
+                        "- a.rs:1 例\n- b.rs:9 例\n- c.rs:3 例\nVERDICT: CHANGES".to_string(),
+                    ),
+                );
+                cx.notify();
+            }
+            // 「指摘 N 件 · 開く」を押す（レビュー担当のスレッドを前面に）。
+            "ai-review-open" => {
+                let index = self.project_sessions.active;
+                let space = self.project_sessions.projects[index].task_space.id.clone();
+                self.open_ai_review_thread(space, cx);
+            }
+            // 選択中の Task の ▾（AI Review の設定のポップオーバー）を開く。`ai-review-menu:<x>,<y>` で置き場所。
+            "ai-review-menu" => {
+                let index = self.project_sessions.active;
+                let space = self.project_sessions.projects[index].task_space.id.clone();
+                let (x, y) = argument
+                    .split_once(',')
+                    .and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?)))
+                    .unwrap_or((900., 90.));
+                self.open_ai_review_popover(space, point(px(x), px(y)), window, cx);
+            }
             // ＋ Task の作成中の行を段ごとに仕込む（O20・worktree は作らない）。
             "creating" => self.debug_seed_task_creations(cx),
             // Captain の分解案の中断した行（前の起動で途中のまま終わった）を段ごとに仕込む（R09・DB には書かない）。

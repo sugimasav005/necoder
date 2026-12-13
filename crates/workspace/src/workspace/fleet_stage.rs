@@ -534,15 +534,15 @@ impl Workspace {
         // 統合の下見で競合した Task の「次へ」は、エージェントに直させる（O19）。
         let conflicted = phase == TaskPhase::MergeReady && self.task_conflicts(space).is_some();
         // ブリッジ（統合先）は Task の phase を持たない — 役割（統合先 · 保護）を出す。
-        let (phase_key, action_key) = if slot.task_space.is_integration() { ("fleet.integration_row", "fleet.next_review") } else { match phase {
+        let (phase_key, action_key) = if slot.task_space.is_integration() { ("fleet.integration_row", "fleet.next_check_conflicts") } else { match phase {
             TaskPhase::MergeReady if conflicted => ("fleet.phase_review", "fleet.next_resolve"),
             TaskPhase::Blocked if question_only => ("fleet.phase_blocked", "fleet.next_answer"),
             TaskPhase::Blocked => ("fleet.phase_blocked", "fleet.next_allow"),
             TaskPhase::Failed | TaskPhase::ChangesRequested => ("fleet.phase_failed", "fleet.next_fix"),
-            TaskPhase::ReviewReady => ("fleet.phase_review", "fleet.next_review"),
+            TaskPhase::ReviewReady => ("fleet.phase_review", "fleet.next_check_conflicts"),
             TaskPhase::MergeReady => ("fleet.phase_review", "control.integrate"),
             TaskPhase::Integrating | TaskPhase::Integrated => ("fleet.phase_integrated", "fleet.cleanup_tip"),
-            _ => ("fleet.phase_working", "fleet.next_review"),
+            _ => ("fleet.phase_working", "fleet.next_check_conflicts"),
         } };
         let renaming = self.chrome.task_renaming.as_ref().filter(|rename| rename.index == index && rename.site == RenameSite::Cell).map(|rename| rename.editor.clone());
         let title = if let Some(editor) = renaming { div().h(px(22.)).child(editor).into_any_element() } else {
@@ -551,11 +551,15 @@ impl Workspace {
                     if event.click_count == 2 { this.start_task_rename(index, RenameSite::Cell, window, cx); }
                 })).into_any_element()
         };
-        // 右側（次へ・サイドペインのトグル・⤢ ⋯）は 1 つの塊。狭いカード（2〜3 列）で入りきらなければ塊ごと 2 行目の右へ
-        // 折り返す。題名は読める幅を残して縮み、ブランチ名は省略で縮む。
-        let actions = div().flex_none().ml_auto().flex().items_center().gap(px(7.))
-            .when(index == self.project_sessions.active && !slot.task_space.is_integration(), |actions| actions.child(
-                div().id(("task-next", index)).cursor_pointer().text_size(px(10.)).text_color(self.theme.fg1).child(SharedString::from(i18n::t!(action_key)))
+        // 右側（AI Review・次へ・サイドペインのトグル・⤢ ⋯）は 1 つの塊。狭いカード（2〜3 列）で入りきらなければ塊ごと
+        // 2 行目の右へ折り返し、それでも入らなければ塊の中で右寄せのまま折り返す（はみ出さない）。題名は読める幅を残して
+        // 縮み、ブランチ名は省略で縮む。
+        let focused_task = index == self.project_sessions.active && !slot.task_space.is_integration();
+        // review_ready は次へ（衝突を確かめる）の左に `AI Review │ ▾`（+ 指摘があれば 直させる）を並べる（FLEET-V2 §4.5）。
+        let review_buttons = (focused_task && phase == TaskPhase::ReviewReady).then(|| self.render_ai_review_buttons(index, cx));
+        let actions = div().ml_auto().min_w_0().max_w_full().flex().flex_wrap().justify_end().items_center().gap(px(7.))
+            .when(focused_task, |actions| actions.child(div().flex_none().flex().items_center().gap(px(7.)).children(review_buttons).child(
+                div().id(("task-next", index)).cursor_pointer().whitespace_nowrap().text_size(px(10.)).text_color(self.theme.fg1).child(SharedString::from(i18n::t!(action_key)))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         let space = this.project_sessions.projects[index].task_space.id.clone();
@@ -581,9 +585,9 @@ impl Workspace {
                                     panel.update(cx, |panel, cx| panel.focus_thread(thread, cx));
                                 }
                             },
-                            _ => this.review_task_for_merge(space, cx),
+                            _ => this.check_task_conflicts(space, cx),
                         }
-                    }))))
+                    })))))
             .child(self.render_side_toggles(index, cx))
             .child(div().id(("task-expand", index)).cursor_pointer().text_color(self.theme.fg2).child("⤢")
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {

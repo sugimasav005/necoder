@@ -303,6 +303,33 @@ pub fn git_merge_base_on(host: &dyn Host, dir: &Path, left: &str, right: &str) -
     (!oid.is_empty()).then_some(oid)
 }
 
+/// コミット同士の差分（`git diff --stat` と unified diff・`from..to`）。AI Review のレビュー担当へ渡す
+/// （FLEET-V2 §4.5・統合先との merge-base から Task ブランチまで）。作業ツリーは見ない。
+pub fn git_range_diff_on(
+    host: &dyn Host,
+    dir: &Path,
+    from: &str,
+    to: &str,
+) -> anyhow::Result<(String, String)> {
+    if from.starts_with('-') || to.starts_with('-') {
+        anyhow::bail!("rev が `-` で始まる: {from} {to}");
+    }
+    let run = |args: &[&str]| -> anyhow::Result<String> {
+        let output = run_git(host, dir, args.iter().copied())?;
+        if !output.success() {
+            anyhow::bail!(
+                "git {} に失敗: {}",
+                args.first().copied().unwrap_or_default(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let stat = run(&["diff", "--no-color", "--stat=120", from, to])?;
+    let patch = run(&["diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", from, to])?;
+    Ok((stat, patch))
+}
+
 /// 任意の rev のファイル内容（`git show <rev>:<path>`・`path` はリポジトリルート相対）。
 /// そのコミットに無いファイル・失敗・取り消した（`cancel`）は `None`。textconv は通さない（生のバイト列）。
 pub fn git_show_file_on(

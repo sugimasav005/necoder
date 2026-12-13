@@ -53,6 +53,13 @@
 | ↳ **ピン**（舞台に並べる Task を選ぶ） | `pinned` | 並べる | Pin |
 | **系譜の帯**（舞台の上の 1 行の系譜・押すとその Task へ。4 表示の編隊図はブリッジのサイドペイン） | `lineage_strip` | 系譜 | Lineage |
 | **次へ**（phase に応じた唯一の主操作ボタン） | `next_action` | （phase 別の語） | （phase 別） |
+| **衝突を確かめる**（統合先との `git merge-tree` の下見だけ。人や AI のコードレビューではない。きれいなら merge_ready・競合なら changes_requested。← レビューへ / Radar 実行） | `check_task_conflicts` / `fleet.next_check_conflicts` | 衝突を確かめる | Check conflicts |
+| **AI Review**（review_ready の Task を、統合の前に別のモデルの AI にコードレビューさせる。カード見出しの split button `AI Review \| ▾`。左で設定のまま始め、▾ で設定のポップオーバー） | `start_ai_review` / `fleet.ai_review` | AI Review | AI Review |
+| ↳ **レビュアー**（役割名・エージェント・モデル・追加プロンプトの組。設定は repo ごとの一覧 `ai_review.<repository_id>.reviewers`。UI は今 1 つ分） | `settings_core::{AiReviewSetting, ReviewerSetting}` | レビュアー | Reviewer |
+| ↳ **レビュー担当**（同じ Task の worktree に足す読み取り専用のスレッド。書き込み・編集・削除・shell は断る。見るのは統合先との merge-base から Task ブランチまでの差分。スレッド名は `AI Review（<エージェント · モデル>）` で元の担当と見分ける） | `AI_REVIEW_SEAT` / `SeatPolicy::read_only` / `reviewer_thread_name` / `fleet.ai_review_thread` | AI Review（Codex） | AI Review (Codex) |
+| ↳ **指摘**（レビュー担当が返した直すべき点。最後の行の `VERDICT: CHANGES` で見分ける。`VERDICT: LGTM` なら指摘なし） | `AiReviewState::Findings` / `parse_review_verdict` | 指摘 | Findings |
+| ↳ **指摘を開く**（カードの「指摘 N 件 · 開く」。レビュー担当のスレッドを前面に出す。指摘の全文はそのスレッドの会話に残り、そこで聞き返せる） | `open_ai_review_thread` / `count_findings` / `fleet.ai_review_open` | 指摘 N 件 · 開く | N findings · Open |
+| ↳ **直させる**（指摘を元の担当のスレッドへ人間の発話として送る。「競合を直させる」と同じ流れ） | `ask_task_to_address_review` / `fleet.ai_review_fix` | 直させる | Have the agent fix it |
 | **＋ Task**（1 プロンプト = 1 worktree のダイアログ） | `new_task_dialog` | ＋ Task | + Task |
 | ↳ **並べて比べる**（fan-out。1 つの依頼を選んだエージェントごとの Task へ・舞台に並べる・O23） | `plan_fanout` / `FanoutTask` / `create_prompted_tasks` | 並べて比べる | Compare side by side |
 | **準備スクリプト**（worktree 作成直後に 1 回） | `worktree_setup`（`.necoder/worktree-setup.sh` / `task.env`） | 準備 | Setup |
@@ -213,6 +220,7 @@
 | 推論の深さ（effort） | 思考量（英語 UI は Effort） | 宛先の 4 語に揃える（2026-10-02 本人）。思考量のピルと同じ語 |
 | 設定のカード / 設定のチップ（`config_card`・⌘/） | エージェント / モデル / 思考量のピル | 2026-10-02 にピル 3 つをチップ 1 つ + カード 1 枚へまとめたが、本人「見慣れないしいいとは思えない」で 10-12 にピルへ戻した |
 | プリセット（UI の語・接続のひな形の意味） | ひな形 | issue #38 §2.2 の語だが、Chat のプリセット（`SessionPreset`）と同じ語になる（2026-10-02 本人）。code の `connections::Preset` はそのまま |
+| レビューへ / Radar 実行（統合の下見のボタン） | 衝突を確かめる（Check conflicts） | 中身は merge-tree の衝突チェックだけなのに、人や AI のコードレビューに見えた。AI のレビューは AI Review と分けた（2026-12-13） |
 | 指紋 / 鍵の指紋（SSH のホスト鍵の fingerprint） | フィンガープリント（英語 UI は Fingerprint） | 日本語でこの意味の「指紋」とは言わない（2026-11-01 本人）。初めてのホストの確認・接続失敗の案内で使う |
 
 ## 正の所在（どこを直すか）

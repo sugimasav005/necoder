@@ -916,6 +916,8 @@ impl Workspace {
                 held_proposal_rows: HashMap::new(),
                 task_conflicts: HashMap::new(),
                 task_integration_blocked: HashMap::new(),
+                ai_reviews: HashMap::new(),
+                ai_review_popover: None,
                 task_creations: Vec::new(),
                 next_task_creation_id: 0,
                 #[cfg(test)]

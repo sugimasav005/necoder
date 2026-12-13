@@ -197,6 +197,18 @@ impl AgentPanel {
         fresh
     }
 
+    /// [`Self::fresh_choices`] のモデルを `(value_id, 表示名)` で（AI Review の設定のポップオーバー）。
+    pub(crate) fn fresh_model_choices(
+        &self,
+        agent: &SharedString,
+        cx: &App,
+    ) -> Vec<(SharedString, SharedString)> {
+        self.fresh_choices(agent, Selector::Model, cx)
+            .into_iter()
+            .map(|choice| (choice.value, choice.label))
+            .collect()
+    }
+
     /// 新しいスレッドの選択肢（エージェントの広告の在庫で引く・まだ無いスレッドなので
     /// [`AgentPanel::prospective_stock_key_for_agent`]）。
     fn fresh_choices(

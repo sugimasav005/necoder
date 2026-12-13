@@ -37,7 +37,8 @@ pub use connections::{connection_harnesses, connection_name, refusal_text};
 pub use settings_core::{
     persist_agent_config_default, persist_mcp_enabled, persist_user_value, persist_user_values,
     user_settings_path, ConnectionProtocol, ConnectionSetting, Density, McpServerSetting,
-    QuickCommandSetting, Settings, SettingsStore, UnreadableSettings,
+    AiReviewSetting, QuickCommandSetting, ReviewerSetting, Settings, SettingsStore,
+    UnreadableSettings, AI_REVIEW_ROLE_CODE,
 };
 
 /// 接続の API キーの置き場（issue #38 H3）。**アプリの起動（main）だけが OS のキーチェーンを置く** —
@@ -506,6 +507,16 @@ pub fn set_agent_server_env(
 pub(crate) fn account_login_command(var: &str, directory: &Path, login: &str) -> String {
     let quoted = directory.to_string_lossy().replace('\'', "'\\''");
     format!("{var}='{quoted}' {login}")
+}
+
+/// AI Review の設定（リポジトリ 1 つ分・`ai_review.<repository_id>`）を書いて**即適用 + 永続化**する
+/// （FLEET-V2 §4.5・Task カードの ▾ のポップオーバーから）。
+pub fn set_ai_review(
+    cx: &mut App,
+    repository_id: &str,
+    setting: &AiReviewSetting,
+) -> anyhow::Result<()> {
+    set_nested_user_value(cx, "ai_review", repository_id, serde_json::to_value(setting)?)
 }
 
 /// `<section>.<key>`（`chat.directory` など 1 段の入れ子）を更新して**即適用 + 永続化**する。

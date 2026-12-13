@@ -323,8 +323,9 @@ impl Workspace {
         self.add_fleet_cell(FleetPane::Tests { space }, cx);
     }
 
-    /// Review gate: worktree を変更しない merge-tree preview で conflict を先に検出する。
-    pub(crate) fn review_task_for_merge(&mut self, space: SpaceId, cx: &mut Context<Self>) {
+    /// 「衝突を確かめる」（旧「レビューへ」・FLEET-V2 §4.3）: worktree を変更しない merge-tree の下見で、統合先との
+    /// 衝突を先に見つける。人や AI のコードレビューではない（それは AI Review・`ai_review.rs`）。
+    pub(crate) fn check_task_conflicts(&mut self, space: SpaceId, cx: &mut Context<Self>) {
         let Some(task_index) = self.session_index_for_space(&space) else {
             return;
         };
@@ -404,7 +405,7 @@ impl Workspace {
         let Some(branch) = task.branch.clone().or_else(|| task.worktree_branch.clone()) else {
             return;
         };
-        // 統合先の選び方は `review_task_for_merge` と同じ（メインの作業ツリーを優先）。
+        // 統合先の選び方は `check_task_conflicts` と同じ（メインの作業ツリーを優先）。
         let key = task.repository_key().to_string();
         let Some(integration_index) = self.integration_slot_for(&key) else {
             return;

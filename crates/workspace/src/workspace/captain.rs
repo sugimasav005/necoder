@@ -204,6 +204,7 @@ fn captain_seat_policy_for(
         allowed_tools: CAPTAIN_MCP_TOOLS.iter().map(|tool| tool.to_string()).collect(),
         denied_notice: i18n::t!("captain.seat_denied"),
         violation_notice: i18n::t!("captain.seat_violation"),
+        read_only: false,
     })
 }
 
