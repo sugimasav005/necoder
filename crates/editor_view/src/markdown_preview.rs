@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use theme_core::Theme;
 
+use crate::mermaid_diagram::{is_mermaid, Diagram, MermaidDiagrams};
+
 /// リンクが押された時の受け口（行き先は Markdown に書かれたまま）。解釈（URL・ファイル）は
 /// エディタの親が決める — このクレートは Web タブもファイルを開くことも知らない。
 pub(crate) type LinkHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
@@ -283,7 +285,7 @@ impl Element for RecordedBounds {
 }
 
 /// 1 回の描画で共有する道具: リンクの受け口と要素 id、選べる文字列の登録先、コードブロックの番号。
-struct Build {
+struct Build<'a> {
     on_link: LinkHandler,
     next_link_id: Cell<usize>,
     /// 今の選択（前から後ろの順）。選択の背景は描くときに文字列ごとに切って重ねる。
@@ -296,9 +298,11 @@ struct Build {
     on_copy_code: CodeCopyHandler,
     /// コピーボタンの書体（コードブロックの中でも UI の書体で出す）。
     ui_font: SharedString,
+    /// mermaid の図（呼び出し側が描画前に [`MermaidDiagrams::sync`] で揃えておく）。
+    diagrams: &'a MermaidDiagrams,
 }
 
-impl Build {
+impl Build<'_> {
     fn next_link_id(&self) -> usize {
         let id = self.next_link_id.get();
         self.next_link_id.set(id + 1);
@@ -411,6 +415,7 @@ pub(crate) fn render_preview(
     on_link: LinkHandler,
     selection: &PreviewSelection,
     on_copy_code: CodeCopyHandler,
+    diagrams: &MermaidDiagrams,
 ) -> (AnyElement, Vec<PreviewRegion>) {
     let build = Build {
         on_link,
@@ -423,6 +428,7 @@ pub(crate) fn render_preview(
         copied_code: selection.copied_code,
         on_copy_code,
         ui_font,
+        diagrams,
     };
     let prose = font_size + 1.0; // 本文は code より僅かに大きく（読み物として）
                                  // ブロックはスクロールする要素の**直下の子**に並べる（目次から `scroll_to_top_of_item` で飛ぶため）。
@@ -736,36 +742,12 @@ fn render_block(
         markdown::Block::Paragraph { text, spans } => div()
             .child(linked_text(text, &spans, theme, build, RegionKind::Block))
             .into_any_element(),
+        markdown::Block::Code { lang, text } if is_mermaid(lang.as_deref()) => {
+            render_mermaid(text, theme, font_size, code_font, build)
+        }
         markdown::Block::Code { lang, text } => {
             let language = lang.as_deref().and_then(lang::LanguageId::from_name);
-            let highlights = code_highlights(theme, language, &text);
-            let index = build.next_code();
-            let copy_button = code_copy_button(
-                index,
-                text.clone(),
-                build.copied_code == Some(index),
-                theme,
-                build,
-            );
-            div()
-                .relative()
-                .group("markdown-code")
-                .flex()
-                .flex_col()
-                .my(px(2.))
-                .rounded(px(6.))
-                .bg(theme.bg2)
-                .border_1()
-                .border_color(theme.border)
-                .px(px(11.))
-                .py(px(9.))
-                .font_family(code_font.clone())
-                .text_size(px(font_size))
-                .line_height(px(font_size * 1.5))
-                .text_color(theme.fg0)
-                .child(build.selectable(text, highlights, Vec::new(), RegionKind::Block))
-                .child(copy_button)
-                .into_any_element()
+            render_code(text, language, None, theme, font_size, code_font, build)
         }
         markdown::Block::ListItem {
             depth,
@@ -805,6 +787,113 @@ fn render_block(
             rows,
         } => render_table(alignments, head, rows, theme, font_size, build),
     }
+}
+
+/// コードブロック（ハイライト・範囲選択・右上のコピーボタン）。`notice` は本文の上に出す一行
+/// （mermaid の図を描けなかった時のエラー）。
+fn render_code(
+    text: String,
+    language: Option<lang::LanguageId>,
+    notice: Option<AnyElement>,
+    theme: &Theme,
+    font_size: f32,
+    code_font: &SharedString,
+    build: &Build,
+) -> AnyElement {
+    let highlights = code_highlights(theme, language, &text);
+    let index = build.next_code();
+    let copy_button = code_copy_button(
+        index,
+        text.clone(),
+        build.copied_code == Some(index),
+        i18n::t!("editor.code_copy_tip").into(),
+        theme,
+        build,
+    );
+    div()
+        .relative()
+        .group("markdown-code")
+        .flex()
+        .flex_col()
+        .my(px(2.))
+        .rounded(px(6.))
+        .bg(theme.bg2)
+        .border_1()
+        .border_color(theme.border)
+        .px(px(11.))
+        .py(px(9.))
+        .font_family(code_font.clone())
+        .text_size(px(font_size))
+        .line_height(px(font_size * 1.5))
+        .text_color(theme.fg0)
+        .children(notice)
+        .child(build.selectable(text, highlights, Vec::new(), RegionKind::Block))
+        .child(copy_button)
+        .into_any_element()
+}
+
+/// mermaid のブロック（D05）。描けた図はコードブロックと同じ枠の中に画像で出し（本文幅を超える
+/// 図は縮める）、右上のコピーボタンはソースを写す。描けなければ落とさずに、エラーの一行と
+/// 元のコード（ふつうのコードブロック＝選べる・写せる）を出す。
+fn render_mermaid(
+    text: String,
+    theme: &Theme,
+    font_size: f32,
+    code_font: &SharedString,
+    build: &Build,
+) -> AnyElement {
+    let error = match build.diagrams.get(&text) {
+        Some(Diagram::Rendered(image)) => {
+            let index = build.next_code();
+            let copy_button = code_copy_button(
+                index,
+                text,
+                build.copied_code == Some(index),
+                i18n::t!("editor.mermaid_copy_tip").into(),
+                theme,
+                build,
+            );
+            return div()
+                .relative()
+                .group("markdown-code")
+                .my(px(2.))
+                .rounded(px(6.))
+                .bg(theme.bg2)
+                .border_1()
+                .border_color(theme.border)
+                .p(px(11.))
+                .flex()
+                .justify_center()
+                .child(
+                    img(ImageSource::Render(image.clone()))
+                        .max_w_full()
+                        .object_fit(ObjectFit::ScaleDown),
+                )
+                .child(copy_button)
+                .into_any_element();
+        }
+        Some(Diagram::Failed(error)) => error.clone(),
+        // sync 前（描画の順が崩れた時の保険）: ソースをそのまま見せる。
+        None => SharedString::default(),
+    };
+    let notice = (!error.is_empty()).then(|| {
+        div()
+            .mb(px(6.))
+            .pb(px(6.))
+            .border_b_1()
+            .border_color(theme.border)
+            .font_family(build.ui_font.clone())
+            .text_size(px(12.5))
+            .line_height(px(18.))
+            .text_color(theme.err)
+            .child(SharedString::from(format!(
+                "⚠ {}: {}",
+                i18n::t!("editor.mermaid_error"),
+                error
+            )))
+            .into_any_element()
+    });
+    render_code(text, None, notice, theme, font_size, code_font, build)
 }
 
 /// GFM 表。列幅は内容比（[`markdown::table_columns`]）で `w(relative(..))` + 短い列の
@@ -1006,6 +1095,7 @@ fn code_copy_button(
     index: usize,
     text: String,
     copied: bool,
+    tip: SharedString,
     theme: &Theme,
     build: &Build,
 ) -> AnyElement {
@@ -1043,10 +1133,7 @@ fn code_copy_button(
         .cursor_pointer()
         .hover(move |style| style.text_color(fg0).bg(bg3))
         .when(!copied, |button| {
-            button.tooltip(ui::Tooltip::text(
-                i18n::t!("editor.code_copy_tip"),
-                theme.clone(),
-            ))
+            button.tooltip(ui::Tooltip::text(tip, theme.clone()))
         })
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();

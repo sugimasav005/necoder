@@ -31,6 +31,7 @@ enum ExternalChange {
 
 /// .md の整形プレビュー（rendered 側の Block→GPUI 描画）。source ⇄ rendered は ⌘⇧V。
 mod markdown_preview;
+mod mermaid_diagram;
 mod table_preview;
 
 const FONT_SIZE: f32 = 13.0; // code 13px（既定。settings の font_size で上書き・M10-13）
@@ -321,6 +322,8 @@ pub struct EditorView {
     markdown_blocks_version: u64,
     /// プレビューのドラッグ選択と、コードブロックの「コピーしました」（描画のたびに選べる文字列を積み直す）。
     markdown_selection: markdown_preview::PreviewSelection,
+    /// mermaid の図（ソース → 画像 / エラー。同じソースは描き直さない・D05）。
+    mermaid_diagrams: mermaid_diagram::MermaidDiagrams,
     /// 「コピーしました」を消すタイマー（押し直したら作り直す）。
     markdown_copied_task: Option<gpui::Task<()>>,
     /// CSV / TSV を表として見ている時の表（O29・版で持ち直す＝描き直しのたびに読み直さない）。
@@ -408,6 +411,7 @@ impl EditorView {
             markdown_front_matter: None,
             markdown_blocks_version: u64::MAX,
             markdown_selection: markdown_preview::PreviewSelection::default(),
+            mermaid_diagrams: mermaid_diagram::MermaidDiagrams::default(),
             markdown_copied_task: None,
             table: Rc::default(),
             table_version: u64::MAX,
@@ -710,7 +714,11 @@ impl EditorView {
 
     /// Markdown の整形プレビュー（⌘⇧V の全面・⌘K V の右半分で共有）。ブロックは本文の版で持ち直す
     /// （idle 再描画で読み直さない）。
-    fn markdown_preview_element(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn markdown_preview_element(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let version = self.buffer.version();
         if self.markdown_blocks_version != version {
             let text = self.buffer.text();
@@ -722,6 +730,9 @@ impl EditorView {
             self.markdown_selection.clear();
             self.markdown_selection.copied_code = None;
         }
+        // 変わった mermaid ブロックだけ描き直す（同じソースの図は前の画像のまま＝ちらつかない）。
+        self.mermaid_diagrams
+            .sync(&self.markdown_blocks, &self.theme, window, cx);
         let (element, regions) = markdown_preview::render_preview(
             &self.markdown_blocks,
             self.markdown_front_matter.as_ref(),
@@ -750,6 +761,7 @@ impl EditorView {
                     }
                 })
             },
+            &self.mermaid_diagrams,
         );
         self.markdown_selection.regions = regions;
         element
@@ -2755,7 +2767,7 @@ impl EventEmitter<EditorHoverEvent> for EditorView {}
 impl EventEmitter<PreviewLinkClicked> for EditorView {}
 
 impl Render for EditorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 書体の設定（O27）は描くたびに取り直す（設定が変わった次の描画から効く）。
         if let Some(fonts) = cx.try_global::<ui::FontFamilies>() {
             if *fonts != self.fonts {
@@ -2816,7 +2828,7 @@ impl Render for EditorView {
         // `.md` 整形プレビュー（rendered 側）: EditorElement を差し替え、編集ハンドラ/マウスは載せない。
         // ブロックは version キーでキャッシュ（idle 再描画で再パースしない）。
         if self.rendered_markdown && self.is_markdown() {
-            let preview = self.markdown_preview_element(cx);
+            let preview = self.markdown_preview_element(window, cx);
             return div()
                 .key_context("Editor")
                 .track_focus(&self.focus_handle(cx))
@@ -2837,8 +2849,8 @@ impl Render for EditorView {
                 .into_any_element();
         }
         // ⌘K V: 本文の右に整形プレビュー（打つたびに追いつく・O29）。
-        let side_preview =
-            (self.side_preview && self.is_markdown()).then(|| self.markdown_preview_element(cx));
+        let side_preview = (self.side_preview && self.is_markdown())
+            .then(|| self.markdown_preview_element(window, cx));
         let source = div()
             .key_context("Editor")
             .track_focus(&self.focus_handle(cx))
@@ -4247,6 +4259,109 @@ mod tests {
             assert!(!editor.has_text_preview());
             editor.set_rendered_markdown(true, cx);
             assert!(!editor.rendered_markdown(), ".txt は表にならない");
+        });
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// mermaid の図（D05）: 描けた図は選べる文字列にならず（図の位置にコードは出ない）、右上のボタンで
+    /// ソースを写せる。本文のほかの所を直しても図は描き直さない（同じ画像のまま＝ちらつかない）。
+    /// 図を直せばその図だけ描き直し、古い画像は手放す。描けない図は元のコードとエラーを出す。
+    #[gpui::test]
+    fn markdown_preview_draws_mermaid_diagrams(cx: &mut gpui::TestAppContext) {
+        let dir =
+            std::env::temp_dir().join(format!("necoder_preview_mermaid_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("作れる");
+        let path = dir.join("diagram.md");
+        let source = "flowchart LR\n    A[Start] --> B[Done]";
+        std::fs::write(
+            &path,
+            format!(
+                "# Title\n\n```mermaid\n{source}\n```\n\n```rust\nfn main() {{}}\n```\n\nafter\n"
+            ),
+        )
+        .expect("書ける");
+        let (editor, cx) = cx.add_window_view(move |_, cx| {
+            EditorView::new(
+                Buffer::from_file(&path).expect("読める"),
+                Theme::dark(),
+                gpui::red(),
+                cx,
+            )
+        });
+        editor.update_in(cx, |editor, _window, cx| {
+            editor.set_rendered_markdown(true, cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let diagram = |editor: &EditorView| match editor.mermaid_diagrams.get(source) {
+            Some(mermaid_diagram::Diagram::Rendered(image)) => image.clone(),
+            _ => panic!("図は描けている"),
+        };
+        let (first, title, code) = editor.update_in(cx, |editor, _window, _cx| {
+            let selection = &editor.markdown_selection;
+            assert_eq!(
+                selection.regions.len(),
+                3,
+                "見出し・rust のコード・段落（図はコードとして出ない）"
+            );
+            assert_eq!(selection.regions[1].text.as_ref(), "fn main() {}");
+            (
+                diagram(editor),
+                selection.region_bounds(0).expect("見出し"),
+                selection.region_bounds(1).expect("コード"),
+            )
+        });
+
+        // 図のボタン（見出しの直下の枠の右上）: ソースが写り、コードブロックと同じ番号の付け方。
+        let block_top = title.bottom() + px(11.) + px(2.);
+        cx.simulate_mouse_move(
+            point(code.center().x, block_top + px(20.)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let button = point(code.right() - px(4.), block_top + px(6.));
+        cx.simulate_mouse_down(button, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(button, MouseButton::Left, gpui::Modifiers::none());
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(source),
+            "図のボタンはソースを写す"
+        );
+        editor.update_in(cx, |editor, _window, _cx| {
+            assert_eq!(editor.markdown_selection.copied_code, Some(0));
+        });
+
+        // 図の外を直す → 図は同じ画像のまま。
+        editor.update_in(cx, |editor, _window, cx| {
+            let end = editor.buffer.text().len();
+            editor.replace_ranges(&[end..end], "more\n", cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        editor.update_in(cx, |editor, _window, _cx| {
+            assert!(
+                std::sync::Arc::ptr_eq(&first, &diagram(editor)),
+                "描き直さない"
+            );
+        });
+
+        // 図を壊す → 落ちずに、エラーと元のコード（選べる）を出す。古い画像は手放す。
+        editor.update_in(cx, |editor, _window, cx| {
+            let text = editor.buffer.text();
+            let start = text.find(source).expect("ある");
+            let broken = "flowchart LR\n    subgraph open\n    A --> B";
+            editor.replace_ranges(&[start..start + source.len()], broken, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        editor.update_in(cx, |editor, _window, _cx| {
+            assert!(
+                editor.mermaid_diagrams.get(source).is_none(),
+                "古い図は捨てる"
+            );
+            let regions = &editor.markdown_selection.regions;
+            assert_eq!(regions.len(), 4, "見出し・壊れた図のコード・rust・段落");
+            assert!(regions[1].text.starts_with("flowchart LR"));
         });
         std::fs::remove_dir_all(&dir).ok();
     }

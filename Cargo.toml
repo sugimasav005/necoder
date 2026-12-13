@@ -41,6 +41,9 @@ imara-diff = "0.1.8"
 # pulldown-cmark の公開 API から独立に実装する（DECISIONS §5）。
 # default-features off で CLI 用の getopts を外す（Zed と同じ）。
 pulldown-cmark = { version = "0.13", default-features = false }
+# Markdown プレビューの ```mermaid を SVG 図へ（D05 / O29）。純 Rust・MIT・ブラウザ / Node 不要。
+# default-features off で CLI（clap）と PNG 出力（resvg）を外す（ラスタライズは GPUI の SVG 描画に任せる）。
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 # tree-sitter（M7 ハイライト）。links=tree-sitter は 1 版のみ許容 → highlight 0.25 に揃える
 tree-sitter = "0.25"
 tree-sitter-highlight = "0.25"

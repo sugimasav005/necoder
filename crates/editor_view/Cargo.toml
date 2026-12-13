@@ -18,6 +18,8 @@ theme_core.workspace = true
 ui.workspace = true
 lang.workspace = true
 markdown.workspace = true
+# ```mermaid の図（D05）
+mermaid-rs-renderer.workspace = true
 i18n.workspace = true
 keymap_core.workspace = true
 project.workspace = true
