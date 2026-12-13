@@ -11,6 +11,9 @@ editor:
   toc_empty: 見出しがありません
   code_copy_tip: このコードをコピー
   code_copied: コピーしました
+  mermaid_error: "Mermaid の図を描けませんでした"
+  mermaid_crashed: "図を組み立てる途中で失敗しました（この記法にはまだ対応していない可能性があります）"
+  mermaid_copy_tip: この図のソースをコピー
   slash_h1: 見出し 1
   slash_h2: 見出し 2
   slash_h3: 見出し 3

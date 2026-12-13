@@ -7,6 +7,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ### Added
 
+- **Mermaid diagrams in the Markdown preview**: fenced `mermaid` code blocks are drawn as diagrams in the rendered preview (⌘⇧V) and the side preview (⌘K V), including flowcharts, sequence diagrams, git graphs, class, state, ER, pie and Gantt charts. The colors follow the current theme, so diagrams stay readable in dark and light themes. Diagrams are redrawn as you type, and only the diagram you changed is redrawn. If a diagram can't be drawn (for example a `subgraph` without `end`), the preview shows the error and the original code instead. The ⧉ button at the top right copies the diagram's source. Diagrams are rendered in Rust, without a browser or Node.js.
+
 - **Select several items in the explorer tree**: ⌘-click (Ctrl-click on Windows) adds or removes a row, and Shift-click selects every visible row from the anchor to the clicked row (rows inside closed folders are not included). Neither opens the file. A plain click goes back to one item, and Esc reduces the selection to one before it leaves the explorer. Right-clicking a selected row keeps the selection: Duplicate, Move to trash, Delete permanently…, Download…, Stage and Discard changes… then act on every selected item (Stage and Discard only on the changed files), and the menu says how many. Items inside a selected folder are handled with the folder, not twice. Trashing or duplicating several local items is undone with one ⌘Z. On a remote project, deleting several items asks once and lists their names, and downloading several items asks for a folder and refuses if a name is already there. New keys in the explorer: ⌘⌫ and Delete (Delete on Windows) trash the selection (on a remote project they ask first), and ⌥⌘C copies every selected path, one per line.
 
 - **Reorder projects on the rail by dragging**: drag a project icon onto another one and it moves to that place. While you drag, the icon follows the pointer, the icon under it lights up, and a line in the dragged project's color shows where it will go. The active project stays active, and moving another project does not change which one is active. Project colors do not change. The order is saved with the window session, so it comes back after a restart, and everything that follows the rail order (⌘1..9, ⌃⌘↑↓, the thread list, Fleet's "Order: rail", Resources) uses the new order. A small movement under 2 px is still a click.
@@ -36,6 +38,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 ### 日本語
 
 ### 追加
+
+- **Markdown プレビューで Mermaid の図を描くようにしました**: `mermaid` のコードブロックを、整形プレビュー（⌘⇧V）と横並びのプレビュー（⌘K V）で図として描きます。フローチャート・シーケンス図・git のグラフ・クラス図・状態図・ER 図・円グラフ・ガントチャートなどに対応します。色は今のテーマに合わせるので、ダークでもライトでも読めます。書くそばから描き直し、描き直すのは変えた図だけです。描けない図（`end` の無い `subgraph` など）は、落ちずにエラーと元のコードを出します。右上の ⧉ で図のソースをコピーできます。描画は Rust で行い、ブラウザや Node.js は使いません。
 
 - **エクスプローラのツリーで複数の項目を選べるようにしました**: ⌘+クリック（Windows は Ctrl+クリック）で足す・外す、Shift+クリックで起点からその行まで、見えている行の並びで選びます（閉じたフォルダの中は入りません）。どちらもファイルは開きません。普通のクリックで 1 件に戻り、Esc は 1 件に戻してから作業面へ戻ります。選んでいる行を右クリックすると選択はそのままで、複製・ゴミ箱に入れる・完全に削除…・ダウンロード…・ステージ・変更を破棄… が選んでいる全部に効きます（ステージと破棄は変更のあるファイルだけ）。メニューには件数が出ます。選んだフォルダの中のものはフォルダごと処理し、二重には処理しません。手元で複数をゴミ箱に入れた・複製したときは ⌘Z の 1 回で全部戻ります。接続先で複数を完全に削除するときは 1 回だけ、名前の一覧を出して確かめます。複数のダウンロードは保存先のフォルダを選び、同じ名前があれば断ります。エクスプローラのキーを足しました: ⌘⌫ と Delete（Windows は Delete）で選んでいる全部をゴミ箱へ（接続先は確かめてから削除）、⌥⌘C で選んでいる全部のパスを 1 行ずつコピーします。
 

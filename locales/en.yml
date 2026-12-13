@@ -10,6 +10,9 @@ editor:
   toc_empty: No headings
   code_copy_tip: Copy this code
   code_copied: Copied
+  mermaid_error: "Could not draw this Mermaid diagram"
+  mermaid_crashed: "Failed while laying out the diagram (this syntax may not be supported yet)"
+  mermaid_copy_tip: Copy this diagram's source
   slash_h1: Heading 1
   slash_h2: Heading 2
   slash_h3: Heading 3
