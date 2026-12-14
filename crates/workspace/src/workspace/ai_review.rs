@@ -1,9 +1,9 @@
-//! AI Review（FLEET-V2 §4.5）: review_ready の Task を、統合の前に別のモデルの AI にコードレビューさせる。
+//! AI Review（FLEET-V2 §4.5）: review_ready / merge_ready の Task を、統合の前に別のモデルの AI にコードレビューさせる。
 //!
 //! - 入口は Task カード見出しの split button `AI Review │ ▾`（左 = 設定のまま始める・▾ = 設定のポップオーバー）
 //! - 設定は repo ごとのレビュアーの一覧（`settings_core::AiReviewSetting`）。UI は先頭の 1 つ分だけ
 //! - レビュー担当は同じ Task の worktree（同じ AgentPanel）に足す名前付きのスレッドで、読み取り専用の席に座る
-//!   （書き込み・編集・shell は断る）。差分は統合先との merge-base から Task ブランチまで（necoder が取って渡す）
+//!   （書き込み・編集・shell は断る）。差分は統合先との merge-base から作業ツリーまで（コミット済み + 未コミット + 新規ファイル・necoder が取って渡す）
 //! - 指摘があれば「直させる」で元の担当へ送る（「競合を直させる」と同じ流れ）
 //!
 //! レビュー担当のターンは Task の phase を動かさない（`notifications.rs` が名前で見分けて素通しする）。
@@ -311,19 +311,19 @@ impl Workspace {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    // 分岐点は作業ツリーが今いるコミット（HEAD）から取る。差分はそこから作業ツリーまで
+                    // （コミット済み + 未コミット + 新規ファイル）。
                     let merge_base = project::review::git_merge_base_on(
                         host.as_ref(),
                         &root,
                         &fetch_base,
-                        &fetch_branch,
+                        "HEAD",
                     )
-                    .ok_or_else(|| anyhow::anyhow!("git merge-base {fetch_base} {fetch_branch}"))?;
-                    let (stat, patch) = project::review::git_range_diff_on(
-                        host.as_ref(),
-                        &root,
-                        &merge_base,
-                        &fetch_branch,
-                    )?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("git merge-base {fetch_base} HEAD ({fetch_branch})")
+                    })?;
+                    let (stat, patch) =
+                        project::review::git_worktree_diff_on(host.as_ref(), &root, &merge_base)?;
                     anyhow::Ok((merge_base, stat, patch))
                 })
                 .await;
@@ -667,10 +667,12 @@ impl Workspace {
         cx.notify();
     }
 
-    /// カード見出しの `AI Review │ ▾`（+ 指摘があれば「直させる」）。review_ready のフォーカス中のカードだけが呼ぶ。
+    /// カード見出しの `AI Review │ ▾`（+ 指摘があれば「直させる」）。review_ready / merge_ready のフォーカス中のカードだけが呼ぶ。
+    /// オレンジの面で目立たせるのは review_ready（`emphasized`）だけ。merge_ready は控えめな枠のボタン。
     pub(super) fn render_ai_review_buttons(
         &self,
         index: usize,
+        emphasized: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let theme = &self.theme;
@@ -687,11 +689,18 @@ impl Workspace {
         let (bg2, border, fg0, fg1) = (theme.bg2, theme.border, theme.fg0, theme.fg1);
         // split button だけはオレンジの面で目立たせる（UI-SPEC §1.3 の許可リスト・両テーマ共通の固定色）。
         // 走っている間は面を薄め、文字はテーマの fg1 に戻す（押せないことが分かるように）。
-        let face = theme_core::color_from_hex(AI_REVIEW_FACE);
-        let face_hover = theme_core::color_from_hex(AI_REVIEW_FACE_HOVER);
-        let face_active = theme_core::color_from_hex(AI_REVIEW_FACE_ACTIVE);
-        let edge = theme_core::color_from_hex(AI_REVIEW_EDGE);
-        let ink = theme_core::color_from_hex(AI_REVIEW_INK);
+        // merge_ready（統合の前の見直し）は強調しない: テーマの枠・面・文字の控えめなボタン。
+        let (face, face_hover, face_active, edge, ink) = if emphasized {
+            (
+                theme_core::color_from_hex(AI_REVIEW_FACE),
+                theme_core::color_from_hex(AI_REVIEW_FACE_HOVER),
+                theme_core::color_from_hex(AI_REVIEW_FACE_ACTIVE),
+                theme_core::color_from_hex(AI_REVIEW_EDGE),
+                theme_core::color_from_hex(AI_REVIEW_INK),
+            )
+        } else {
+            (theme.bg1, bg2, theme.bg3, border, fg0)
+        };
         let (split_face, split_ink) = if running {
             (face.opacity(0.35), fg1)
         } else {
@@ -1226,7 +1235,7 @@ mod tests {
     /// レビュー担当のターン（ここではエージェントが無いので失敗）は Task の phase を動かさない。
     /// 指摘があれば「直させる」で元の担当へ届く。
     #[gpui::test]
-    fn an_ai_review_reads_the_task_range_read_only_and_can_send_findings_back(
+    fn an_ai_review_reads_committed_and_uncommitted_changes_read_only_and_can_send_findings_back(
         cx: &mut gpui::TestAppContext,
     ) {
         let base = std::env::temp_dir().join(format!("necoder_ai_review_{}", std::process::id()));
@@ -1271,6 +1280,9 @@ mod tests {
         std::fs::write(task.join("task_change.rs"), "fn task_only() {}\n").expect("書ける");
         git(&task, &["add", "-A"]);
         git(&task, &["commit", "-qm", "task"]);
+        // コミットしていない変更（未ステージの編集・新規ファイル）もレビューの範囲に入る。
+        std::fs::write(task.join("a.txt"), "base\nunstaged_edit\n").expect("書ける");
+        std::fs::write(task.join("untracked_new.rs"), "fn fresh() {}\n").expect("書ける");
         // 分岐の後に統合先だけが進んだ分は、レビューの範囲に入らない。
         std::fs::write(repo.join("main_only.txt"), "main later\n").expect("書ける");
         git(&repo, &["add", "-A"]);
@@ -1352,6 +1364,10 @@ mod tests {
             assert!(
                 sent.contains("task_change.rs"),
                 "Task のコミットを見る: {sent}"
+            );
+            assert!(
+                sent.contains("unstaged_edit") && sent.contains("untracked_new.rs"),
+                "コミットしていない変更と新規ファイルも見る: {sent}"
             );
             assert!(
                 !sent.contains("main_only.txt"),

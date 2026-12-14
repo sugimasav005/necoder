@@ -303,31 +303,109 @@ pub fn git_merge_base_on(host: &dyn Host, dir: &Path, left: &str, right: &str) -
     (!oid.is_empty()).then_some(oid)
 }
 
-/// コミット同士の差分（`git diff --stat` と unified diff・`from..to`）。AI Review のレビュー担当へ渡す
-/// （FLEET-V2 §4.5・統合先との merge-base から Task ブランチまで）。作業ツリーは見ない。
-pub fn git_range_diff_on(
+/// AI Review の追跡外ファイルのパッチを読む上限（合計バイト）。超えた残りは stat の行だけにする。
+const WORKTREE_UNTRACKED_PATCH_LIMIT: usize = 256 * 1024;
+
+/// 基準コミットから作業ツリーまでの差分（`git diff --stat` と unified diff）。AI Review のレビュー担当へ渡す
+/// （FLEET-V2 §4.5・統合先との merge-base から、コミット済み + ステージ済み + 未ステージ + 新規ファイルまで）。
+///
+/// 追跡済みは `git diff <from>`（コミット済み・staged・unstaged をまとめて）。追跡外（`.gitignore` 以外）は
+/// 全行追加のパッチを組んで後ろへ足し、stat にも `(新規)` の行を足す。バイナリ・大きすぎる追跡外ファイルと、
+/// 読む上限を超えた残りはパッチを付けず stat の行だけにする。
+pub fn git_worktree_diff_on(
     host: &dyn Host,
     dir: &Path,
     from: &str,
-    to: &str,
 ) -> anyhow::Result<(String, String)> {
-    if from.starts_with('-') || to.starts_with('-') {
-        anyhow::bail!("rev が `-` で始まる: {from} {to}");
+    if from.starts_with('-') {
+        anyhow::bail!("rev が `-` で始まる: {from}");
     }
+    let repo_root = git_repo_root_on(host, dir)
+        .ok_or_else(|| anyhow::anyhow!("git リポジトリではない: {}", dir.display()))?;
     let run = |args: &[&str]| -> anyhow::Result<String> {
-        let output = run_git(host, dir, args.iter().copied())?;
+        let output = run_git(host, &repo_root, args.iter().copied())?;
         if !output.success() {
             anyhow::bail!(
-                "git {} に失敗: {}",
-                args.first().copied().unwrap_or_default(),
+                "git diff に失敗: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     };
-    let stat = run(&["diff", "--no-color", "--stat=120", from, to])?;
-    let patch = run(&["diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", from, to])?;
+    let mut stat = run(&[
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--no-color",
+        "--stat=120",
+        from,
+        "--",
+    ])?;
+    let mut patch = run(&[
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        from,
+        "--",
+    ])?;
+    let untracked = match git_untracked_files_on(host, &repo_root, &ReviewCancel::new()) {
+        Ok(paths) => paths,
+        Err(error) => anyhow::bail!("追跡外のファイルを読めない: {error}"),
+    };
+    let mut untracked_bytes = 0usize;
+    for path in untracked {
+        let full = repo_root.join(&path);
+        let small = host
+            .metadata(&full)
+            .is_ok_and(|metadata| metadata.len as usize <= MAX_TEXT_BYTES);
+        let bytes = if small && untracked_bytes < WORKTREE_UNTRACKED_PATCH_LIMIT {
+            host.read_file(&full).ok().map(|content| content.bytes)
+        } else {
+            None
+        };
+        match bytes
+            .as_deref()
+            .and_then(|bytes| untracked_patch_text(&path, bytes))
+        {
+            Some((text, lines)) => {
+                untracked_bytes += text.len();
+                patch.push_str(&text);
+                stat.push_str(&format!(" {path} (new) | {lines} +\n"));
+            }
+            None => stat.push_str(&format!(" {path} (new, no patch)\n")),
+        }
+    }
     Ok((stat, patch))
+}
+
+/// 追跡外ファイル 1 つ分の「全行追加」の unified diff と行数。バイナリ・大きすぎるものは `None`。
+fn untracked_patch_text(path: &str, bytes: &[u8]) -> Option<(String, usize)> {
+    if looks_binary(bytes) || bytes.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let (lines, missing_newline) = split_text_lines(&text);
+    let mut out = format!("diff --git a/{path} b/{path}\nnew file mode 100644\n");
+    if lines.is_empty() {
+        return Some((out, 0));
+    }
+    out.push_str(&format!(
+        "--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+        lines.len()
+    ));
+    for line in &lines {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    if missing_newline {
+        out.push_str("\\ No newline at end of file\n");
+    }
+    Some((out, lines.len()))
 }
 
 /// 任意の rev のファイル内容（`git show <rev>:<path>`・`path` はリポジトリルート相対）。
@@ -1674,6 +1752,64 @@ mod tests {
             .args(args)
             .output()
             .expect("git 実行")
+    }
+
+    /// AI Review の差分: merge-base から作業ツリーまで（コミット済み・ステージ済み・未ステージ・新規ファイル）。
+    /// 未コミットだけでも空にならず、何も無ければ空になる。
+    #[test]
+    fn worktree_diff_includes_uncommitted_and_untracked_changes() {
+        let dir = scratch("worktree_diff");
+        if !git(&dir, &["init", "-q", "-b", "main"]).status.success() {
+            return; // git の無い環境
+        }
+        std::fs::write(dir.join("committed.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("staged.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("unstaged.txt"), "one\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "base"]);
+        let base = String::from_utf8(git(&dir, &["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        let host = host::LocalHost;
+        git(&dir, &["switch", "-q", "-c", "task/x"]);
+        let (stat, patch) = git_worktree_diff_on(&host, &dir, &base).expect("差分");
+        assert!(patch.trim().is_empty() && stat.trim().is_empty(), "{stat}{patch}");
+
+        // 未コミットの変更だけ。
+        std::fs::write(dir.join("unstaged.txt"), "one\nUNSTAGED\n").unwrap();
+        let (_, patch) = git_worktree_diff_on(&host, &dir, &base).expect("差分");
+        assert!(patch.contains("+UNSTAGED"), "{patch}");
+
+        // コミット済み + ステージ済み + 未ステージ + 新規ファイル（.gitignore は除く）が混ざる。
+        std::fs::write(dir.join("committed.txt"), "one\nCOMMITTED\n").unwrap();
+        git(&dir, &["commit", "-qam", "work"]);
+        std::fs::write(dir.join("unstaged.txt"), "one\nUNSTAGED\n").unwrap();
+        std::fs::write(dir.join("staged.txt"), "one\nSTAGED\n").unwrap();
+        git(&dir, &["add", "staged.txt"]);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/fresh.txt"), "FRESH\nlast").unwrap();
+        std::fs::write(dir.join("blob.bin"), b"\x00\x01").unwrap();
+        std::fs::write(dir.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(dir.join("ignored.txt"), "IGNORED\n").unwrap();
+        let (stat, patch) = git_worktree_diff_on(&host, &dir.join("sub"), &base).expect("差分");
+        for needle in [
+            "+COMMITTED",
+            "+STAGED",
+            "+UNSTAGED",
+            "+++ b/sub/fresh.txt",
+            "+FRESH",
+            "+last",
+        ] {
+            assert!(patch.contains(needle), "{needle}: {patch}");
+        }
+        assert!(patch.contains("@@ -0,0 +1,2 @@"), "{patch}");
+        assert!(patch.contains("\\ No newline at end of file"), "{patch}");
+        assert!(!patch.contains("IGNORED"), "{patch}");
+        assert!(stat.contains("sub/fresh.txt (new) | 2 +"), "{stat}");
+        assert!(stat.contains("blob.bin (new, no patch)"), "{stat}");
+        assert!(!stat.contains("ignored.txt"), "{stat}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 一時 repo で「base コミット → 作業ツリー」の全経路（追跡済みの変更・改名・削除・追跡外・

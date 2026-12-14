@@ -374,10 +374,12 @@ main からは一度も統合できず、どのファイルのせいかも出な
 
 ### 4.5 AI Review（統合の前に別のモデルに読ませる・2026-12-13）
 
-「衝突を確かめる」は統合先との衝突しか見ない。コードの中身は誰も読んでいない。AI Review は review_ready の Task を、
+「衝突を確かめる」は統合先との衝突しか見ない。コードの中身は誰も読んでいない。AI Review は review_ready / merge_ready の Task を、
 統合の前に**別のモデル**の AI にコードレビューさせる。人の Integrate の前の判断材料で、ゲートではない（phase を動かさない）。
 
-- **入口**: Task カード見出しの split button `AI Review | ▾`（review_ready・フォーカス中のカード）。左 = 設定のまま今すぐ始める。
+- **入口**: Task カード見出しの split button `AI Review | ▾`（review_ready と merge_ready のフォーカス中のカード・integrated 以降は出さない。
+  2026-12-14: コミットすると担当や radar で merge_ready に進んでボタンが消え、使える時が無かったため merge_ready にも出す。
+  オレンジの強調は review_ready だけ・merge_ready はテーマの枠の控えめなボタン）。左 = 設定のまま今すぐ始める。
   ▾ = 設定のポップオーバー（エージェント・モデル・追加の指示）。走っている間は左が `AI Review…`（押せない）
 - **設定**（repo ごと・user の settings.json）: `ai_review.<repository_id>.reviewers` = **レビュアーの一覧**
   （`role` 役割名・`agent` エージェントの表示名・`model` モデルの value_id・`prompt` 追加の指示）。将来の役割（セキュリティ
@@ -392,8 +394,10 @@ main からは一度も統合できず、どのファイルのせいかも出な
   席（§5.8 の `SeatPolicy`）に座らせ **`read_only`**: 読む・探す・考える・fetch だけ許可、編集・削除・移動・shell は権限の問いで
   断る。Claude Code には書く道具（`Edit` `Write` `NotebookEdit` `Bash` 等）を `disallowedTools` でも渡さない（二重の関所・
   `acp_client::preset::forbid_writes`）。MCP は 1 つも渡さない。毎回会話を交代して新しいセッションで始める（前のレビューを引きずらない）
-- **見る差分**: 統合先のブランチ（無ければ `main`）と Task ブランチの merge-base から Task ブランチまで（`git diff <merge-base> <branch>`・
-  コミット済みの物だけ）。necoder が背景で取り、プロンプトに `--stat` とパッチを入れて渡す（レビュー担当は shell を使えないので）。
+- **見る差分**: 統合先のブランチ（無ければ `main`）と Task の worktree の HEAD の merge-base から**作業ツリーまで**（`git diff <merge-base>`・
+  コミット済み + ステージ済み + 未ステージ。2026-12-14 から）+ 追跡外の新規ファイル（`.gitignore` 以外）を全行追加のパッチにして足す
+  （`project::review::git_worktree_diff_on`・stat には `(new)` の行。バイナリ・1MB 超・読む上限 256KB を超えた残りは stat の行だけ）。
+  差分が何も無ければ「コミット済みも未コミットも無い」とトーストで案内して始めない。necoder が背景で取り、プロンプトに `--stat` とパッチを入れて渡す（レビュー担当は shell を使えないので）。
   大きすぎるパッチは 120KB で切り、残りのファイルは stat で名前を見せて「必要なら読んで」と頼む
 - **返し方**: 指摘を箇条書きで返し、最後の行を `VERDICT: LGTM`（指摘なし）か `VERDICT: CHANGES`（直すべき点あり）にさせる。
   necoder はこの行で見分ける（無ければ指摘ありに倒す）
