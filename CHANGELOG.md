@@ -7,6 +7,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ### Added
 
+- **AI Review now reads uncommitted changes, and is also offered on merge-ready Tasks**: the review covers everything since the branch point with the base, including commits, staged and unstaged edits, and new files that git doesn't track yet (ignored files are left out). Before, it only read commits, and once you committed, the Task usually moved on to merge-ready and the button disappeared. The AI Review button now also appears on merge-ready Task cards, without the orange highlight. When there is nothing to review, a message says that there are no committed or uncommitted changes.
+
 - **Mermaid diagrams in the Markdown preview**: fenced `mermaid` code blocks are drawn as diagrams in the rendered preview (⌘⇧V) and the side preview (⌘K V), including flowcharts, sequence diagrams, git graphs, class, state, ER, pie and Gantt charts. The colors follow the current theme, so diagrams stay readable in dark and light themes. Diagrams are redrawn as you type, and only the diagram you changed is redrawn. If a diagram can't be drawn (for example a `subgraph` without `end`), the preview shows the error and the original code instead. The ⧉ button at the top right copies the diagram's source. Diagrams are rendered in Rust, without a browser or Node.js.
 
 - **Select several items in the explorer tree**: ⌘-click (Ctrl-click on Windows) adds or removes a row, and Shift-click selects every visible row from the anchor to the clicked row (rows inside closed folders are not included). Neither opens the file. A plain click goes back to one item, and Esc reduces the selection to one before it leaves the explorer. Right-clicking a selected row keeps the selection: Duplicate, Move to trash, Delete permanently…, Download…, Stage and Discard changes… then act on every selected item (Stage and Discard only on the changed files), and the menu says how many. Items inside a selected folder are handled with the folder, not twice. Trashing or duplicating several local items is undone with one ⌘Z. On a remote project, deleting several items asks once and lists their names, and downloading several items asks for a folder and refuses if a name is already there. New keys in the explorer: ⌘⌫ and Delete (Delete on Windows) trash the selection (on a remote project they ask first), and ⌥⌘C copies every selected path, one per line.
@@ -39,6 +41,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 ### 日本語
 
 ### 追加
+
+- **AI Review が未コミットの変更も読み、統合待ちの Task にも出るようにしました**: 統合先との分岐点からの変更を全部（コミット済み・ステージ済み・未ステージ・git がまだ追跡していない新規ファイル。無視するファイルは除く）レビューします。これまではコミット済みの物しか読まず、コミットすると Task が統合待ちに進んでボタンが消えていました。統合待ちの Task カードにも AI Review ボタンを出します（オレンジにはしません）。レビューするものが何も無いときは、コミット済みも未コミットの変更も無いと案内します。
 
 - **Markdown プレビューの Mermaid の図を拡大して見られるようにしました**: 図にマウスを載せると、右上のコピーボタンの右に拡大ボタンが出ます。押すとウィンドウとほぼ同じ大きさのダイアログで、まず全体が収まる大きさで図を出します。− / ＋ のボタン（キーは - / =）で 25%〜400% の間を段階的に変え、「全体」（キーは 0）で戻ります。拡大した図はドラッグやホイールで動かせます。× か Esc か外側のクリックで閉じます。拡大用の図は高い解像度で描き直すので、400% でも文字がぼやけません。
 

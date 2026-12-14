@@ -814,6 +814,15 @@ impl Workspace {
                     cx.notify();
                 }
             }
+            // 選択中の Task を merge_ready にする（強調しない AI Review の split button と「統合」を撮る・統合はしない）。
+            "merge-ready" => {
+                let index = self.project_sessions.active;
+                let slot = &mut self.project_sessions.projects[index];
+                if !slot.task_space.is_integration() {
+                    slot.task_space.phase = TaskPhase::MergeReady;
+                    cx.notify();
+                }
+            }
             // 選択中の Task に AI Review の指摘を仕込む（「直させる」「指摘 N 件 · 開く」とレビュー担当のタブ名
             // `AI Review（Codex · GPT-5.5）` の見た目・エージェントには送らない）。
             "ai-review-findings" => {
