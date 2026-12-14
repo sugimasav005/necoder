@@ -169,7 +169,7 @@ fn mermaid_theme(theme: &Theme) -> mermaid_rs_renderer::Theme {
 }
 
 /// 配色が変わったかを見る指紋（図に使うトークンだけ）。
-fn palette_key(theme: &Theme) -> String {
+pub(crate) fn palette_key(theme: &Theme) -> String {
     [
         theme.bg1,
         theme.bg2,

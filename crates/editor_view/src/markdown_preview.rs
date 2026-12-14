@@ -31,6 +31,9 @@ pub(crate) type LinkHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 /// 書き込みと「コピーしました」を消すタイマーは状態を持つ親（EditorView）が受け持つ。
 pub(crate) type CodeCopyHandler = Rc<dyn Fn(usize, String, &mut Window, &mut App)>;
 
+/// mermaid の図の拡大ボタンが押された時の受け口（図のソース）。ダイアログの状態は親（EditorView）が持つ。
+pub(crate) type MermaidZoomHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
 /// プレビューの選択の 1 点（`region` = 選べる文字列の文書順の通し番号, `offset` = その文字列の byte）。
 /// タプル順で比べる = 文書の上から下の順（プレビューは全ブロックを描くので登録順 = 文書順）。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -300,6 +303,8 @@ struct Build<'a> {
     ui_font: SharedString,
     /// mermaid の図（呼び出し側が描画前に [`MermaidDiagrams::sync`] で揃えておく）。
     diagrams: &'a MermaidDiagrams,
+    /// 図の拡大ボタン（コピーボタンの右）。
+    on_zoom_mermaid: MermaidZoomHandler,
 }
 
 impl Build<'_> {
@@ -416,6 +421,7 @@ pub(crate) fn render_preview(
     selection: &PreviewSelection,
     on_copy_code: CodeCopyHandler,
     diagrams: &MermaidDiagrams,
+    on_zoom_mermaid: MermaidZoomHandler,
 ) -> (AnyElement, Vec<PreviewRegion>) {
     let build = Build {
         on_link,
@@ -429,6 +435,7 @@ pub(crate) fn render_preview(
         on_copy_code,
         ui_font,
         diagrams,
+        on_zoom_mermaid,
     };
     let prose = font_size + 1.0; // 本文は code より僅かに大きく（読み物として）
                                  // ブロックはスクロールする要素の**直下の子**に並べる（目次から `scroll_to_top_of_item` で飛ぶため）。
@@ -807,6 +814,7 @@ fn render_code(
         text.clone(),
         build.copied_code == Some(index),
         i18n::t!("editor.code_copy_tip").into(),
+        px(5.),
         theme,
         build,
     );
@@ -845,11 +853,14 @@ fn render_mermaid(
     let error = match build.diagrams.get(&text) {
         Some(Diagram::Rendered(image)) => {
             let index = build.next_code();
+            // 右上は [⧉ コピー][⤢ 拡大]（拡大は図にだけ出す・コピーはその左へ寄せる）。
+            let zoom_button = mermaid_zoom_button(index, text.clone(), theme, build);
             let copy_button = code_copy_button(
                 index,
                 text,
                 build.copied_code == Some(index),
                 i18n::t!("editor.mermaid_copy_tip").into(),
+                px(5. + CODE_BUTTON_SIZE + 4.),
                 theme,
                 build,
             );
@@ -870,6 +881,7 @@ fn render_mermaid(
                         .object_fit(ObjectFit::ScaleDown),
                 )
                 .child(copy_button)
+                .child(zoom_button)
                 .into_any_element();
         }
         Some(Diagram::Failed(error)) => error.clone(),
@@ -1088,6 +1100,51 @@ fn code_highlights(
         .collect()
 }
 
+/// コードブロック右上のボタンの一辺。
+const CODE_BUTTON_SIZE: f32 = 22.;
+
+/// mermaid の図の拡大ボタン（コピーボタンの右・hover で出る・Lucide `maximize`）。押すと図を
+/// ウィンドウ大のダイアログで開く（[`crate::mermaid_zoom`]）。押下はドラッグ選択の起点にしない。
+fn mermaid_zoom_button(index: usize, source: String, theme: &Theme, build: &Build) -> AnyElement {
+    let on_zoom = build.on_zoom_mermaid.clone();
+    let (fg0, bg3) = (theme.fg0, theme.bg3);
+    div()
+        .id(("markdown-mermaid-zoom", index))
+        .group("markdown-mermaid-zoom")
+        .absolute()
+        .top(px(5.))
+        .right(px(5.))
+        .invisible()
+        .group_hover("markdown-code", |style| style.visible())
+        .size(px(CODE_BUTTON_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.bg1)
+        .text_color(theme.fg2)
+        .cursor_pointer()
+        .hover(move |style| style.text_color(fg0).bg(bg3))
+        .tooltip(ui::Tooltip::text(
+            i18n::t!("editor.mermaid_zoom_tip"),
+            theme.clone(),
+        ))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_zoom(source.clone(), window, cx);
+        })
+        .child(
+            gpui::svg()
+                .path("icons/maximize.svg")
+                .size(px(12.))
+                .text_color(theme.fg2)
+                .group_hover("markdown-mermaid-zoom", move |style| style.text_color(fg0)),
+        )
+        .into_any_element()
+}
+
 /// コードブロック右上のコピーボタン（hover で出る・agent_panel の transcript と同じ ⧉ と置き方）。
 /// 押すと中身（フェンスと言語名を除いた本文）を親へ渡し、`copied` の間は「✓ コピーしました」を
 /// hover 無しでも出し続ける。押下はドラッグ選択の起点にしない（stop_propagation）。
@@ -1096,6 +1153,7 @@ fn code_copy_button(
     text: String,
     copied: bool,
     tip: SharedString,
+    right: Pixels,
     theme: &Theme,
     build: &Build,
 ) -> AnyElement {
@@ -1110,16 +1168,16 @@ fn code_copy_button(
         .id(("markdown-code-copy", index))
         .absolute()
         .top(px(5.))
-        .right(px(5.))
+        .right(right)
         .when(!copied, |button| {
             button
                 .invisible()
                 .group_hover("markdown-code", |style| style.visible())
-                .w(px(22.))
+                .w(px(CODE_BUTTON_SIZE))
                 .justify_center()
         })
         .when(copied, |button| button.px(px(7.)))
-        .h(px(22.))
+        .h(px(CODE_BUTTON_SIZE))
         .flex()
         .items_center()
         .rounded(px(5.))

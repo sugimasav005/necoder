@@ -14,6 +14,14 @@ editor:
   mermaid_error: "Mermaid の図を描けませんでした"
   mermaid_crashed: "図を組み立てる途中で失敗しました（この記法にはまだ対応していない可能性があります）"
   mermaid_copy_tip: この図のソースをコピー
+  mermaid_zoom_tip: 図を拡大して見る
+  mermaid_zoom_title: Mermaid の図
+  mermaid_zoom_in: 拡大
+  mermaid_zoom_out: 縮小
+  mermaid_zoom_fit: 全体
+  mermaid_zoom_fit_tip: 全体が収まる大きさに戻す
+  mermaid_zoom_close: 閉じる（Esc）
+  mermaid_zoom_hint: "ドラッグで移動 · Esc で閉じる"
   slash_h1: 見出し 1
   slash_h2: 見出し 2
   slash_h3: 見出し 3
