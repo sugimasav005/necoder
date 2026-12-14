@@ -1162,6 +1162,62 @@ fn index_after_move(index: usize, from: usize, to: usize) -> usize {
     }
 }
 
+/// レールのドラッグ並べ替えで、掴んだ `from` を枠 `target` の前（`after = false`）か後ろ（`true`）へ
+/// 入れる時の `move_project_slot` の `to`（抜いた後に差し込む添字）。順番が変わらない位置
+/// （自分自身・自分の直上の枠の下側・直下の枠の上側）は `None`＝キャレットも出さず何もしない。
+fn rail_drop_target(from: usize, target: usize, after: bool) -> Option<usize> {
+    // 元の並びでの挿入位置（target の前 = target、後ろ = target + 1）。
+    let position = target + usize::from(after);
+    // 自分を抜くと、自分より後ろの位置は 1 つ詰まる。
+    let to = if from < position {
+        position - 1
+    } else {
+        position
+    };
+    (to != from).then_some(to)
+}
+
+/// レールに**見えている並び**（`visible` = `rail_slots()` の順）で、掴んだ `from` を枠 `target` の前か
+/// 後ろへ入れる時の `move_project_slot` の `to`。順番の判定は見えている並びで行う: 内部の並びが
+/// `[A, 非表示, B]` の時に A を B の上へ落としても見た目は `[A, B]` のまま＝何もしない（`None`）。
+/// 入れる先は、見えている並びで次に来る枠の直前（末尾なら最後の枠の直後）。
+fn rail_visible_drop_target(
+    visible: &[usize],
+    from: usize,
+    target: usize,
+    after: bool,
+) -> Option<usize> {
+    let from_position = visible.iter().position(|index| *index == from)?;
+    let target_position = visible.iter().position(|index| *index == target)?;
+    // 見えている並びでの挿入位置（target の前 = その位置、後ろ = 次の位置）。
+    let insert_at = target_position + usize::from(after);
+    if insert_at == from_position || insert_at == from_position + 1 {
+        return None;
+    }
+    match visible.get(insert_at) {
+        Some(next) => rail_drop_target(from, *next, false),
+        None => rail_drop_target(from, *visible.last()?, true),
+    }
+}
+
+/// レールの並べ替えで、ポインタの縦位置 `y` が指す枠とその側（`true` = 下半分）。`slots` は
+/// 見えている枠の（添字・上端・下端）。横位置は見ない。枠の帯は枠の高さに上下の隙間の半分ずつを
+/// 足した範囲で、先頭の枠は上へ、末尾の枠は下へ無限に延ばす（帯は重ならず、どの高さも必ずどこかに入る）。
+/// キャレットの描画とドロップ（離した座標）が同じこの関数で判定する。
+fn rail_drop_point(slots: &[(usize, f32, f32)], y: f32, gap: f32) -> Option<(usize, bool)> {
+    let mut sorted = slots.to_vec();
+    sorted.sort_by(|left, right| left.1.total_cmp(&right.1));
+    let last = sorted.len().checked_sub(1)?;
+    sorted
+        .iter()
+        .enumerate()
+        .find(|(position, (_, top, bottom))| {
+            (*position == 0 || y >= top - gap / 2.0)
+                && (*position == last || y < bottom + gap / 2.0)
+        })
+        .map(|(_, (index, top, bottom))| (*index, y > (top + bottom) / 2.0))
+}
+
 /// 通常の rail 切替で変更してよいのは active index だけ。
 /// 同じ index と範囲外は no-op とし、session 配列には触れない。
 fn active_index_after_switch(
@@ -1703,6 +1759,14 @@ struct ChromeState {
     /// レール項目のドラッグ状態（index・押下位置・閾値超えフラグ）。窓の外で離すと
     /// 擬似 tear-off = その位置に新窓（M13。本物の tear-off は gpui 未対応・DECISIONS）。
     rail_drag: Option<(usize, Point<gpui::Pixels>, bool)>,
+    /// レールの並べ替えで、ポインタの**縦位置**が指す枠（添字）とその側（`true` = 下半分 = 枠の後ろ）。
+    /// 横位置は見ない（掴んだアイコンが重なってキャレットを隠さないよう、レールの外へ外してよい）。
+    /// `on_drag_move` が書き、キャレットの描画が読む。ドロップは離した座標で同じ判定をし直す
+    /// （`rail_drop_point`）。窓の外に出たら外れる（そこで離すと tear-off）。押した時に消す。
+    rail_drop: Option<(usize, bool)>,
+    /// ドラッグ中に見た、レールの枠の（添字・上端・下端）。各枠の `on_drag_move` が自分の分を書く。
+    /// キャレットとドロップの判定（`rail_drop_point`）に使う。押した時に消す。
+    rail_drop_slots: Vec<(usize, f32, f32)>,
     /// レールのフォーカス（`rail_view.rs` の root div が `track_focus` で載せる）。
     /// ここにフォーカスがある間だけ**素の ↑/↓ がプロジェクト切替**になる（2026-09-12 本人要望・
     /// 「レールを突いて上下だけで動きたい」）。以前は `rail_active` フラグでタブ切替（⌘{ ⌘}）を
@@ -2814,6 +2878,11 @@ impl Render for Workspace {
             // レール項目の擬似 tear-off（枠外ドロップ → 新窓・M13）。resize と独立のリスナー。
             .on_mouse_move(cx.listener(Self::on_rail_drag_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_rail_drag_end))
+            // レールの並べ替えは窓のどこで離しても効く（キャレットはポインタの縦位置だけで決まり、
+            // 横はレールの外でもよい・2026-12-15 本人要望）。窓の外で離した時は tear-off（上）。
+            .on_drop(cx.listener(|this, dragged: &DraggedRailProject, window, cx| {
+                this.drop_rail_project(dragged.index, window.mouse_position(), cx);
+            }))
             .flex()
             .flex_col()
             .size_full()
@@ -3842,6 +3911,76 @@ mod tests {
         assert_eq!(index_after_move(0, 1, 2), 0);
         assert_eq!(index_after_move(3, 1, 2), 3);
         assert_eq!(index_after_move(2, 1, 2), 1);
+    }
+
+    #[test]
+    fn rail_drop_target_inserts_before_or_after_the_hovered_slot() {
+        // [A,B,C,D]。上から下へ: A(0) を C(2) の上側 → [B,A,C,D]、下側 → [B,C,A,D]。
+        assert_eq!(rail_drop_target(0, 2, false), Some(1));
+        assert_eq!(rail_drop_target(0, 2, true), Some(2));
+        // 下から上へ: D(3) を B(1) の上側 → [A,D,B,C]、下側 → [A,B,D,C]。
+        assert_eq!(rail_drop_target(3, 1, false), Some(1));
+        assert_eq!(rail_drop_target(3, 1, true), Some(2));
+        // 先頭へ: C(2) を A(0) の上側 → [C,A,B,D]。末尾へ: B(1) を D(3) の下側 → [A,C,D,B]。
+        assert_eq!(rail_drop_target(2, 0, false), Some(0));
+        assert_eq!(rail_drop_target(1, 3, true), Some(3));
+        // 自分の隣（順番が変わらない）と自分自身は何もしない。
+        assert_eq!(rail_drop_target(1, 0, true), None, "直上の枠の下側");
+        assert_eq!(rail_drop_target(1, 2, false), None, "直下の枠の上側");
+        assert_eq!(rail_drop_target(1, 1, false), None);
+        assert_eq!(rail_drop_target(1, 1, true), None);
+        // 隣でも反対側なら入れ替わる: B(1) を A(0) の上側 → [B,A,C,D]、C(2) の下側 → [A,C,B,D]。
+        assert_eq!(rail_drop_target(1, 0, false), Some(0));
+        assert_eq!(rail_drop_target(1, 2, true), Some(2));
+    }
+
+    #[test]
+    fn rail_visible_drop_target_judges_by_the_order_on_the_rail() {
+        // 内部 [A(0), 非表示(1), B(2), C(3)]、レールは [A, B, C]。
+        let visible = [0, 2, 3];
+        // A を B の上半分: 見た目は [A, B, C] のまま＝何もしない（内部だけ動かさない）。
+        assert_eq!(rail_visible_drop_target(&visible, 0, 2, false), None);
+        assert_eq!(rail_visible_drop_target(&visible, 0, 0, true), None);
+        // A を B の下半分 → B の直後（C の直前）: 内部 [非表示, B, A, C]。
+        assert_eq!(rail_visible_drop_target(&visible, 0, 2, true), Some(2));
+        // A を C の下半分 → 末尾: 内部 [非表示, B, C, A]。
+        assert_eq!(rail_visible_drop_target(&visible, 0, 3, true), Some(3));
+        // C を A の上半分 → 先頭: 内部 [C, A, 非表示, B]。
+        assert_eq!(rail_visible_drop_target(&visible, 3, 0, false), Some(0));
+        // B を A の下半分 → 見た目 [A, B, C] のまま＝何もしない。
+        assert_eq!(rail_visible_drop_target(&visible, 2, 0, true), None);
+        // C を A の下半分 → B の直前: 内部 [A, 非表示, C, B]。
+        assert_eq!(rail_visible_drop_target(&visible, 3, 0, true), Some(2));
+        // 非表示の枠がなければ `rail_drop_target` と同じ。
+        let plain = [0, 1, 2, 3];
+        for from in 0..4 {
+            for target in 0..4 {
+                for after in [false, true] {
+                    assert_eq!(
+                        rail_visible_drop_target(&plain, from, target, after),
+                        rail_drop_target(from, target, after),
+                        "from={from} target={target} after={after}"
+                    );
+                }
+            }
+        }
+        // レールに無い枠は扱わない。
+        assert_eq!(rail_visible_drop_target(&visible, 1, 2, false), None);
+    }
+
+    #[test]
+    fn rail_drop_point_judges_by_the_height_only() {
+        // 高さ 30・隙間 8 の枠が 3 つ（上端 10 / 48 / 86）。並びは渡す順に依らない。
+        let slots = [(7, 48.0, 78.0), (5, 10.0, 40.0), (9, 86.0, 116.0)];
+        assert_eq!(rail_drop_point(&slots, 20.0, 8.0), Some((5, false)));
+        assert_eq!(rail_drop_point(&slots, 30.0, 8.0), Some((5, true)));
+        // 隙間の上半分は上の枠の下側、下半分は下の枠の上側（どちらも同じ線の位置）。
+        assert_eq!(rail_drop_point(&slots, 43.0, 8.0), Some((5, true)));
+        assert_eq!(rail_drop_point(&slots, 45.0, 8.0), Some((7, false)));
+        // 先頭より上・末尾より下は、その枠の外側へ延ばす。
+        assert_eq!(rail_drop_point(&slots, -500.0, 8.0), Some((5, false)));
+        assert_eq!(rail_drop_point(&slots, 900.0, 8.0), Some((9, true)));
+        assert_eq!(rail_drop_point(&[], 20.0, 8.0), None);
     }
 
     #[test]

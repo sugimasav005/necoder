@@ -967,6 +967,8 @@ impl Workspace {
                 explorer_clicked_file: None,
                 should_move_window: false,
                 rail_drag: None,
+                rail_drop: None,
+                rail_drop_slots: Vec::new(),
                 rail_focus: cx.focus_handle(),
                 threads_focus: cx.focus_handle(),
                 herd_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
