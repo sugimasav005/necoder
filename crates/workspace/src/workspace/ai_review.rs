@@ -9,6 +9,17 @@
 //! レビュー担当のターンは Task の phase を動かさない（`notifications.rs` が名前で見分けて素通しする）。
 use crate::workspace::*;
 
+/// review_ready の `AI Review │ ▾` の面（オレンジ・UI-SPEC §1.3）。両テーマ共通。
+const AI_REVIEW_FACE: u32 = 0xf0a24b;
+/// 押した側の hover の面（明るいオレンジ）。
+const AI_REVIEW_FACE_HOVER: u32 = 0xf6b973;
+/// 押している間の面（少し濃いオレンジ）。
+const AI_REVIEW_FACE_ACTIVE: u32 = 0xe08e35;
+/// 枠と左右の区切り（濃いオレンジ）。
+const AI_REVIEW_EDGE: u32 = 0xc27a2c;
+/// オレンジの面の上の文字と ▾（濃い茶。面との比 8:1 前後）。
+const AI_REVIEW_INK: u32 = 0x1f1a14;
+
 /// レビュー担当の席の名前（[`agent_panel::SeatPolicy::id`]）。
 pub(crate) const AI_REVIEW_SEAT: &str = "ai-review";
 /// プロンプトに入れるパッチの上限（バイト）。超えたらファイルの切れ目で切り、残りは stat で見せる。
@@ -673,8 +684,19 @@ impl Workspace {
             Some(AiReviewState::Findings(reply)) => Some(count_findings(reply)),
             _ => None,
         };
-        let (bg2, border, fg0, fg1, fg2) =
-            (theme.bg2, theme.border, theme.fg0, theme.fg1, theme.fg2);
+        let (bg2, border, fg0, fg1) = (theme.bg2, theme.border, theme.fg0, theme.fg1);
+        // split button だけはオレンジの面で目立たせる（UI-SPEC §1.3 の許可リスト・両テーマ共通の固定色）。
+        // 走っている間は面を薄め、文字はテーマの fg1 に戻す（押せないことが分かるように）。
+        let face = theme_core::color_from_hex(AI_REVIEW_FACE);
+        let face_hover = theme_core::color_from_hex(AI_REVIEW_FACE_HOVER);
+        let face_active = theme_core::color_from_hex(AI_REVIEW_FACE_ACTIVE);
+        let edge = theme_core::color_from_hex(AI_REVIEW_EDGE);
+        let ink = theme_core::color_from_hex(AI_REVIEW_INK);
+        let (split_face, split_ink) = if running {
+            (face.opacity(0.35), fg1)
+        } else {
+            (face, ink)
+        };
         let label = if running {
             i18n::t!("fleet.ai_review_running")
         } else {
@@ -690,9 +712,10 @@ impl Workspace {
             .items_center()
             .h(px(18.))
             .border_1()
-            .border_color(border)
+            .border_color(edge)
             .rounded(px(4.))
             .overflow_hidden()
+            .bg(split_face)
             .text_size(px(10.))
             .child(
                 div()
@@ -702,12 +725,13 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .whitespace_nowrap()
-                    .text_color(if running { fg2 } else { fg1 })
+                    .text_color(split_ink)
                     .child(SharedString::from(label))
                     .when(!running, |button| {
                         button
                             .cursor_pointer()
-                            .hover(move |style| style.bg(bg2).text_color(fg0))
+                            .hover(move |style| style.bg(face_hover))
+                            .active(move |style| style.bg(face_active))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -717,7 +741,7 @@ impl Workspace {
                             )
                     }),
             )
-            .child(div().flex_none().w(px(1.)).h_full().bg(border))
+            .child(div().flex_none().w(px(1.)).h_full().bg(edge))
             .child(
                 div()
                     .id(("ai-review-menu", index))
@@ -725,9 +749,10 @@ impl Workspace {
                     .px(px(5.))
                     .flex()
                     .items_center()
-                    .text_color(fg2)
+                    .text_color(split_ink)
                     .cursor_pointer()
-                    .hover(move |style| style.bg(bg2).text_color(fg0))
+                    .hover(move |style| style.bg(face_hover).text_color(ink))
+                    .active(move |style| style.bg(face_active).text_color(ink))
                     .tooltip(Tooltip::text(
                         i18n::t!("fleet.ai_review_settings_title"),
                         self.theme.clone(),

@@ -4763,3 +4763,8 @@
 - 学び/罠: `cargo fmt -p editor_view` は今回も EditorElement の既存箇所を書き換えたので、その hunk だけ `git apply -R` で戻した。`mermaid-rs-renderer` は `A[x] --> B[y] --> C[z]` のような連鎖の中の 2 つ目以降の定義を落とすことがある（ノードが id のまま・一部が消える）— 拡大とは別の描画側の制限
 - 次: ピンチ / ⌘+ホイールでの拡大、図を範囲選択のコピーに含める
 
+
+## 2026-12-14 — review_ready の AI Review ボタンをオレンジに
+- やったこと: Task カード見出しの `AI Review │ ▾`（`ai_review.rs` の `render_ai_review_buttons`）の面をオレンジ `#f0a24b`・文字と ▾ を `#1f1a14`・枠と区切りを `#c27a2c` にした。hover は押した側だけ `#f6b973`、押している間（`.active`）は `#e08e35`。走っている間は面を 35% に薄め文字は fg1（押せない）。両テーマ共通の固定色（定数 `AI_REVIEW_*`）。ボタン自体が review_ready のフォーカス中のカードにしか出ないので、他の phase の見た目は変わらない
+- 判断: UI-SPEC は「色相は使わない」だったが、文字だけのボタンが見落とされるため本人判断で例外にした。§1.3 の許可リストに「AI Review のオレンジ（この split button の面だけ・他のボタンに広げない）」を足し、Task カードの節を書き直した（文書が先）。テーマの `warn` は黄色寄り（ダーク `#e5c07b`）で「オレンジ」にならず、Claude のテラコッタ `#d97757` はバレット専用なので、プロジェクト色の amber と同じ `#f0a24b` を使った。文字との比は 8:1 前後（押している間でも 6.6:1）
+- 検証: `cargo check -p necoder`・`cargo test -p necoder -p workspace` green（1 回目は `captain_proposals::tests::approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it` が scheduler の panic で落ちたが、単独と 2 回目の全体では通る＝並列時のゆらぎ）。目視は XWayland + `gst-launch-1.0 ximagesrc xid=..`（`NECODER_FLEET_PROBE="graph;task:1;review-ready[;ai-review-findings]"`）でダーク / ライト・指摘ありの並びを確認。hover / 押下 / 走っている間は撮っていない
