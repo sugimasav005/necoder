@@ -102,7 +102,9 @@ impl Workspace {
         let focused_surface = theme.bg2;
         // ⌘O で選んでいる行の行き先（開いている間だけ・overlays の `switcher_rail_slots`）。
         let switcher_lit = self.switcher_rail_slots(cx);
-        // 掴んでいる枠（添字・色）。落とす位置の線をどの枠のどちら側に用意するかに使う。
+        // 掴んでいる枠（添字・色）。落とす位置の線の色と、順番が変わらない位置で線を出さない判定に使う。
+        // レールに見えている並び（線を出さない「順番が変わらない位置」の判定はこの並びで行う）。
+        let visible_slots = self.rail_slots();
         let drag_source = self.chrome.rail_drag.and_then(|(from, _, _)| {
             self.project_sessions
                 .projects
@@ -188,23 +190,24 @@ impl Workspace {
                     let icon_image = slot.icon_image.clone();
                     let name = slot.name.clone();
                     // ドラッグ並べ替え（本人要望・2026-12-01）。掴んだ枠と同じ形がカーソルに付き、
-                    // 別の枠の上に来るとその枠が hover と同じ濃さで点き、落とす位置に線が出る。
+                    // 枠の上半分ならその上、下半分なら下に線（キャレット）が出て、離すとそこへ入る。
+                    // 枠自体は点けない（線と二重の合図になって紛らわしい・2026-12-15）。
                     let dragged = DraggedRailProject {
                         index,
                         monogram: SharedString::from(monogram.clone()),
                         color,
                         theme: theme.clone(),
                     };
-                    let group = SharedString::from(format!("rail-project-{index}"));
-                    let insertion = drag_source
-                        .filter(|(from, _)| *from != index)
-                        .map(|(from, from_color)| {
-                            rail_insertion_bar(group.clone(), from > index, from_color)
-                        });
+                    let insertion = drag_source.and_then(|(from, from_color)| {
+                        let (target, after) =
+                            self.chrome.rail_drop.filter(|(target, _)| *target == index)?;
+                        // 順番が変わらない位置（見えている並びで判定）には出さない。
+                        rail_visible_drop_target(&visible_slots, from, target, after)?;
+                        Some(rail_insertion_bar(after, from_color))
+                    });
                     div()
                         .id(("rail-project", index))
                         .debug_selector(move || format!("rail-project-{index}"))
-                        .group(group)
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
@@ -278,8 +281,10 @@ impl Workspace {
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
                                 // 押した所からドラッグ追跡を開始する。窓の外で離せば擬似 tear-off =
-                                // その位置に新窓（rail.rs）。窓の中の枠の上で離せば並べ替え（on_drop）。
+                                // その位置に新窓（rail.rs）。窓の中で離せば並べ替え（root の on_drop）。
                                 this.chrome.rail_drag = Some((index, event.position, false));
+                                this.chrome.rail_drop = None;
+                                this.chrome.rail_drop_slots.clear();
                                 cx.notify();
                             }),
                         )
@@ -292,16 +297,17 @@ impl Workspace {
                         .on_drag(dragged, |dragged, _offset, _window, cx| {
                             cx.new(|_| dragged.clone())
                         })
-                        .drag_over::<DraggedRailProject>(move |style, dragged, _window, _cx| {
-                            if dragged.index == index {
-                                style
-                            } else {
-                                style.bg(color.alpha(0.24)).border_color(color)
-                            }
-                        })
-                        .on_drop(cx.listener(
-                            move |this, dragged: &DraggedRailProject, _window, cx| {
-                                this.move_project_slot(dragged.index, index, cx);
+                        // 落とす位置はポインタの縦位置だけで決める（横はレールの外でもよい）。
+                        // 離すのは窓のどこでもよい（root の on_drop・workspace.rs）。
+                        .on_drag_move(cx.listener(
+                            move |this, event: &gpui::DragMoveEvent<DraggedRailProject>, window, cx| {
+                                this.on_rail_slot_drag_move(
+                                    index,
+                                    event.event.position,
+                                    event.bounds,
+                                    window.viewport_size(),
+                                    cx,
+                                );
                             },
                         ))
                 }),
@@ -644,29 +650,27 @@ impl Workspace {
 /// レールのプロジェクト枠の一辺（`render_rail` の `size(px(30.))`）と枠線（`border_2`）。
 const RAIL_SLOT_SIZE: f32 = 30.0;
 const RAIL_SLOT_BORDER: f32 = 2.0;
+/// 枠の間の隙間（`render_rail` の `gap_2`）。
+pub(crate) const RAIL_SLOT_GAP: f32 = 8.0;
 
-/// ドラッグ中に落とす位置を示す線（枠の子・絶対配置）。上から下へ動かす時は落とす枠の下、下から上へ
-/// 動かす時は上に出る（`move_project_slot` は落とした枠の位置へ差し込むので、その枠の向こう側に入る）。
-/// 普段は透明で、掴んだ枠がこの枠（`group`）の上に来ている間だけ見える。線の色は掴んだプロジェクトの色
-/// ＝「この色がここへ入る」（識別への集約 §1.3）。枠の間（`gap_2` = 8px）の真ん中に置く。
-fn rail_insertion_bar(group: SharedString, above: bool, color: Hsla) -> impl IntoElement {
+/// ドラッグ中に落とす位置を示す水平キャレット（枠の子・絶対配置）。ポインタが枠の上半分なら枠の上、
+/// 下半分なら下（`after`）に出る（`chrome.rail_drop`・離すとこの位置へ入る）。線の色は掴んだプロジェクト
+/// の色＝「この色がここへ入る」（識別への集約 §1.3）。枠の間（`gap_2` = 8px）の真ん中に置く。
+fn rail_insertion_bar(after: bool, color: Hsla) -> impl IntoElement {
     const HEIGHT: f32 = 2.0;
-    const GAP: f32 = 8.0;
     // 原点は枠線の内側。枠の外縁から隙間の半分だけ外へ、線の半分だけ戻す。
-    let offset = -(RAIL_SLOT_BORDER + GAP / 2.0 + HEIGHT / 2.0);
+    let offset = -(RAIL_SLOT_BORDER + RAIL_SLOT_GAP / 2.0 + HEIGHT / 2.0);
     let bar = div()
         .absolute()
         .left(px(-RAIL_SLOT_BORDER))
         .w(px(RAIL_SLOT_SIZE))
         .h(px(HEIGHT))
         .rounded(px(HEIGHT / 2.0))
-        .bg(color)
-        .opacity(0.)
-        .group_drag_over::<DraggedRailProject>(group, |style| style.opacity(1.));
-    if above {
-        bar.top(px(offset))
-    } else {
+        .bg(color);
+    if after {
         bar.bottom(px(offset))
+    } else {
+        bar.top(px(offset))
     }
 }
 
