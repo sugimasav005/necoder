@@ -13,6 +13,14 @@ editor:
   mermaid_error: "Could not draw this Mermaid diagram"
   mermaid_crashed: "Failed while laying out the diagram (this syntax may not be supported yet)"
   mermaid_copy_tip: Copy this diagram's source
+  mermaid_zoom_tip: Enlarge this diagram
+  mermaid_zoom_title: Mermaid diagram
+  mermaid_zoom_in: Zoom in
+  mermaid_zoom_out: Zoom out
+  mermaid_zoom_fit: Fit
+  mermaid_zoom_fit_tip: Fit the whole diagram
+  mermaid_zoom_close: Close (Esc)
+  mermaid_zoom_hint: "Drag to move · Esc to close"
   slash_h1: Heading 1
   slash_h2: Heading 2
   slash_h3: Heading 3

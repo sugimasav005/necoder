@@ -32,6 +32,7 @@ enum ExternalChange {
 /// .md の整形プレビュー（rendered 側の Block→GPUI 描画）。source ⇄ rendered は ⌘⇧V。
 mod markdown_preview;
 mod mermaid_diagram;
+mod mermaid_zoom;
 mod table_preview;
 
 const FONT_SIZE: f32 = 13.0; // code 13px（既定。settings の font_size で上書き・M10-13）
@@ -324,6 +325,8 @@ pub struct EditorView {
     markdown_selection: markdown_preview::PreviewSelection,
     /// mermaid の図（ソース → 画像 / エラー。同じソースは描き直さない・D05）。
     mermaid_diagrams: mermaid_diagram::MermaidDiagrams,
+    /// 図の拡大ダイアログ（開いている時だけ）。
+    mermaid_zoom: Option<mermaid_zoom::MermaidZoom>,
     /// 「コピーしました」を消すタイマー（押し直したら作り直す）。
     markdown_copied_task: Option<gpui::Task<()>>,
     /// CSV / TSV を表として見ている時の表（O29・版で持ち直す＝描き直しのたびに読み直さない）。
@@ -412,6 +415,7 @@ impl EditorView {
             markdown_blocks_version: u64::MAX,
             markdown_selection: markdown_preview::PreviewSelection::default(),
             mermaid_diagrams: mermaid_diagram::MermaidDiagrams::default(),
+            mermaid_zoom: None,
             markdown_copied_task: None,
             table: Rc::default(),
             table_version: u64::MAX,
@@ -733,6 +737,8 @@ impl EditorView {
         // 変わった mermaid ブロックだけ描き直す（同じソースの図は前の画像のまま＝ちらつかない）。
         self.mermaid_diagrams
             .sync(&self.markdown_blocks, &self.theme, window, cx);
+        #[cfg(debug_assertions)]
+        self.debug_mermaid_zoom_probe(window, cx);
         let (element, regions) = markdown_preview::render_preview(
             &self.markdown_blocks,
             self.markdown_front_matter.as_ref(),
@@ -762,6 +768,16 @@ impl EditorView {
                 })
             },
             &self.mermaid_diagrams,
+            {
+                let editor = cx.entity().downgrade();
+                std::rc::Rc::new(move |source, window, cx| {
+                    if let Some(editor) = editor.upgrade() {
+                        editor.update(cx, |editor, cx| {
+                            editor.open_mermaid_zoom(source, window, cx)
+                        });
+                    }
+                })
+            },
         );
         self.markdown_selection.regions = regions;
         element
@@ -2829,7 +2845,9 @@ impl Render for EditorView {
         // ブロックは version キーでキャッシュ（idle 再描画で再パースしない）。
         if self.rendered_markdown && self.is_markdown() {
             let preview = self.markdown_preview_element(window, cx);
-            return div()
+            // 図の拡大ダイアログは Editor のキー文脈の外（兄弟）に置く＝開いている間の打鍵は本文へ届かない。
+            let zoom = self.render_mermaid_zoom(window, cx);
+            let content = div()
                 .key_context("Editor")
                 .track_focus(&self.focus_handle(cx))
                 .size_full()
@@ -2845,12 +2863,24 @@ impl Render for EditorView {
                 .on_mouse_move(cx.listener(Self::on_preview_mouse_move))
                 .on_mouse_up(MouseButton::Left, cx.listener(Self::on_preview_mouse_up))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_preview_mouse_up))
-                .child(preview)
+                .child(preview);
+            return div()
+                .size_full()
+                .child(content)
+                .children(zoom)
                 .into_any_element();
         }
         // ⌘K V: 本文の右に整形プレビュー（打つたびに追いつく・O29）。
         let side_preview = (self.side_preview && self.is_markdown())
             .then(|| self.markdown_preview_element(window, cx));
+        let zoom = match side_preview {
+            Some(_) => self.render_mermaid_zoom(window, cx),
+            // プレビューを閉じたら図の拡大も閉じる。
+            None => {
+                self.close_mermaid_zoom(window, cx);
+                None
+            }
+        };
         let source = div()
             .key_context("Editor")
             .track_focus(&self.focus_handle(cx))
@@ -2943,6 +2973,7 @@ impl Render for EditorView {
                         .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_preview_mouse_up))
                         .child(preview),
                 )
+                .children(zoom)
                 .into_any_element(),
         }
     }
@@ -4319,7 +4350,8 @@ mod tests {
             gpui::Modifiers::none(),
         );
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        let button = point(code.right() - px(4.), block_top + px(6.));
+        // 右上は [⧉ コピー][⤢ 拡大]: コピーは拡大ボタン（右端から 5〜27px）の左。
+        let button = point(code.right() - px(30.), block_top + px(6.));
         cx.simulate_mouse_down(button, MouseButton::Left, gpui::Modifiers::none());
         cx.simulate_mouse_up(button, MouseButton::Left, gpui::Modifiers::none());
         assert_eq!(
@@ -4362,6 +4394,192 @@ mod tests {
             let regions = &editor.markdown_selection.regions;
             assert_eq!(regions.len(), 4, "見出し・壊れた図のコード・rust・段落");
             assert!(regions[1].text.starts_with("flowchart LR"));
+        });
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 図の拡大（Mermaid の拡大プレビュー）: 図にだけ拡大ボタンがあり、押すとウィンドウ大のダイアログで
+    /// 全体が収まる倍率で開く。＋ / − は段で変わり上限・下限で止まる。拡大してドラッグすると動く。
+    /// Esc で閉じ、閉じた後もコピーボタンと選択のコピーは今まで通り動く。
+    #[gpui::test]
+    fn markdown_preview_zooms_mermaid_diagrams(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("necoder_preview_zoom_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("作れる");
+        let path = dir.join("diagram.md");
+        let source =
+            "flowchart LR\n    A[Start] --> B{OK?}\n    B -->|Yes| C[Build] --> D[Test] --> E[Deploy]\n    B -->|No| A";
+        std::fs::write(
+            &path,
+            format!("# Title\n\n```mermaid\n{source}\n```\n\n```rust\nfn main() {{}}\n```\n"),
+        )
+        .expect("書ける");
+        let (editor, cx) = cx.add_window_view(move |_, cx| {
+            EditorView::new(
+                Buffer::from_file(&path).expect("読める"),
+                Theme::dark(),
+                gpui::red(),
+                cx,
+            )
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_rendered_markdown(true, cx);
+            editor.focus_handle.focus(window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let (title, code) = editor.update_in(cx, |editor, _window, _cx| {
+            let selection = &editor.markdown_selection;
+            (
+                selection.region_bounds(0).expect("見出し"),
+                selection.region_bounds(1).expect("コード"),
+            )
+        });
+        let block_top = title.bottom() + px(11.) + px(2.);
+        let zoom_button = point(code.right() - px(4.), block_top + px(6.));
+
+        // ふつうのコードブロックの右上（同じ位置）を押しても拡大は開かない（ボタンはコピーだけ）。
+        let code_corner = point(code.right() - px(4.), code.top() - px(9.) + px(6.));
+        cx.simulate_mouse_move(code.center(), None, gpui::Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_mouse_down(code_corner, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(code_corner, MouseButton::Left, gpui::Modifiers::none());
+        editor.update_in(cx, |editor, _window, _cx| {
+            assert!(
+                editor.mermaid_zoom.is_none(),
+                "コードブロックには拡大が無い"
+            );
+        });
+
+        // 図の拡大ボタン → ダイアログ（全体が収まる倍率）。
+        cx.simulate_mouse_move(
+            point(code.center().x, block_top + px(20.)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_mouse_down(zoom_button, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(zoom_button, MouseButton::Left, gpui::Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let fit = editor.update_in(cx, |editor, window, _cx| {
+            let zoom = editor.mermaid_zoom.as_ref().expect("開いた");
+            let viewport = window.viewport_size();
+            let offset = zoom.current_offset();
+            let fit = zoom.current_zoom();
+            assert!(
+                offset.x >= px(0.) && offset.y >= px(0.),
+                "全体が枠に収まる: {offset:?}"
+            );
+            assert!(fit > 0.0 && fit <= 2.0);
+            assert!(viewport.width > px(100.));
+            assert!(
+                !editor.focus_handle.is_focused(window),
+                "打鍵は後ろの本文へ行かない"
+            );
+            fit
+        });
+
+        // ＋ を何度押しても上限で止まり、− を何度押しても下限で止まる。
+        for _ in 0..20 {
+            cx.simulate_keystrokes("=");
+        }
+        editor.update_in(cx, |editor, _window, _cx| {
+            let zoom = editor.mermaid_zoom.as_ref().expect("開いている");
+            assert_eq!(zoom.current_zoom(), mermaid_zoom::MAX_ZOOM);
+        });
+        for _ in 0..30 {
+            cx.simulate_keystrokes("-");
+        }
+        editor.update_in(cx, |editor, _window, _cx| {
+            let zoom = editor.mermaid_zoom.as_ref().expect("開いている");
+            assert_eq!(zoom.current_zoom(), mermaid_zoom::MIN_ZOOM.min(fit));
+        });
+        cx.simulate_keystrokes("0");
+        editor.update_in(cx, |editor, _window, _cx| {
+            let zoom = editor.mermaid_zoom.as_ref().expect("開いている");
+            assert_eq!(zoom.current_zoom(), fit, "0 で全体に戻る");
+        });
+
+        // 拡大してドラッグ → 表示位置が動く。
+        for _ in 0..6 {
+            cx.simulate_keystrokes("=");
+        }
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let (before, center) = editor.update_in(cx, |editor, window, _cx| {
+            let zoom = editor.mermaid_zoom.as_ref().expect("開いている");
+            let viewport = window.viewport_size();
+            (
+                zoom.current_offset(),
+                point(viewport.width / 2., viewport.height / 2.),
+            )
+        });
+        let to = point(center.x + px(60.), center.y + px(40.));
+        cx.simulate_mouse_down(center, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(to, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, gpui::Modifiers::none());
+        editor.update_in(cx, |editor, _window, _cx| {
+            let zoom = editor.mermaid_zoom.as_ref().expect("ドラッグでは閉じない");
+            assert_ne!(zoom.current_offset(), before, "動いた");
+        });
+
+        // Esc で閉じる → フォーカスは本文へ戻る。
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        editor.update_in(cx, |editor, window, _cx| {
+            assert!(editor.mermaid_zoom.is_none(), "Esc で閉じた");
+            assert!(editor.focus_handle.is_focused(window));
+        });
+
+        // 閉じた後もコピーボタン（図のソース）と選択のコピーは今まで通り。
+        cx.simulate_mouse_move(
+            point(code.center().x, block_top + px(20.)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let copy_button = point(code.right() - px(30.), block_top + px(6.));
+        cx.simulate_mouse_down(copy_button, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(copy_button, MouseButton::Left, gpui::Modifiers::none());
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(source)
+        );
+        let from = point(title.left() + px(1.), title.center().y);
+        let to = point(title.right(), title.center().y);
+        cx.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(to, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, gpui::Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.dispatch_action(Copy);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("Title")
+        );
+
+        // ×（見出しの帯の右端）でも閉じる。
+        cx.simulate_mouse_move(
+            point(code.center().x, block_top + px(20.)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_mouse_down(zoom_button, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(zoom_button, MouseButton::Left, gpui::Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let close = cx.update(|window, _cx| {
+            let viewport = window.viewport_size();
+            // 窓から 24px 内側の枠・帯（高さ 40）の右端から 12px 内側に 26px の ×。
+            point(
+                viewport.width - px(24. + 1. + 12. + 13.),
+                px(24. + 1. + 20.),
+            )
+        });
+        cx.simulate_mouse_down(close, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(close, MouseButton::Left, gpui::Modifiers::none());
+        editor.update_in(cx, |editor, _window, _cx| {
+            assert!(editor.mermaid_zoom.is_none(), "× で閉じた");
         });
         std::fs::remove_dir_all(&dir).ok();
     }
