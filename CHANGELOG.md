@@ -23,6 +23,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ### Changed
 
+- **The AI Review button on a review-ready Task card is now orange**, so it is harder to miss. Both halves of the split button (AI Review and ▾) have an orange background with dark text in the dark and light themes. While a review is running the orange is paler and the button can't be pressed.
 - **Clicking a project on the rail switches when you release the button** (it used to switch on press), so that dragging a project that is not active does not switch to it.
 - **GPUI updated** to zed-industries/zed@a36d485 (from b2d9c2e, August 2026), and the Rust toolchain to 1.100.0 to match. On Windows, GPUI now keeps child windows such as WebView2 above its own surface (zed#66368), and its renderer changed: fewer overdraws with a depth buffer, improved path rendering, color emoji layers composited on the CPU, translucent layers blended source-over, and fixes for window placement on monitors with different DPI and for a crash when displays change. The Zed crates necoder uses are now all Apache-2.0 (`ztracing` was relicensed and `zlog` is no longer a dependency).
 - **Pinned prompt follows what you are reading**: when you scroll up through a long answer, the band at the top now shows the instruction that asked for the answer at the top of the view, not always the latest one. Click the band to jump to that instruction. Settings › Behavior & editor has "Pin the prompt" to turn the band off.
@@ -57,6 +58,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ### 変更
 
+- **レビュー待ちの Task カードの AI Review ボタンをオレンジにしました**: 見落とされやすかったので、split button の両側（AI Review と ▾）の背景をオレンジ、文字を濃い色にしました。ダークでもライトでも同じ色です。レビューが走っている間はオレンジを薄くし、押せません。
 - **レールのプロジェクトのクリックは、ボタンを離した時に切り替わるようにしました**（以前は押した時）。アクティブでないプロジェクトを掴んで動かしただけで切り替わらないようにするためです。
 - **GPUI を更新しました**（zed-industries/zed@a36d485・以前は 2026 年 8 月の b2d9c2e）。合わせて Rust のツールチェインを 1.100.0 に上げました。Windows では、GPUI が WebView2 などの子窓を自分の描画面より上に出すようになり（zed#66368）、描画も変わりました（深度バッファで重ね描きを減らす・パス描画の改善・カラー絵文字のレイヤーを CPU で合成・半透明のレイヤーを source-over で重ねる・DPI の違うモニタでの窓の位置とディスプレイ変更時のクラッシュの修正）。necoder が使う Zed の crate はすべて Apache-2.0 になりました（`ztracing` のライセンスが変わり、`zlog` は依存から外れました）。
 - **固定プロンプトが読んでいる回答に追従**: 長い回答を上へスクロールすると、上部の帯が「最新の指示」ではなく「その位置の回答を求めた指示」に切り替わるようになりました。帯を押すとその指示へ移動します。設定 › 動作とエディタの「固定プロンプト」で帯を消せます。
