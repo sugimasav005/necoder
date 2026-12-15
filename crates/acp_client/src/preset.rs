@@ -171,7 +171,8 @@ pub const CLAUDE_WRITING_TOOLS: &[&str] = &["Edit", "MultiEdit", "Write", "Noteb
 /// **手前に**、書く道具をそもそもモデルへ見せない関所を足す。
 ///
 /// - **Claude Code**: 書く道具と shell を `disallowedTools` に入れる（[`CLAUDE_WRITING_TOOLS`]）。
-/// - **Codex**: 権限モード `read-only`（席が既に選ぶ）が書き込みの前に許可を求め、席が断る。ここでは足さない。
+/// - **Codex**: 権限モード `read-only`（席が既に選ぶ）が書き込みの前に許可を求め、席が断る。ここでは足さない
+///   （shell は隠さない。Codex はファイルを読むのにも shell を使うので、席が読むだけのコマンドに限って通す）。
 /// - その他: 隠し方が分からないので、席の権限の問いだけに任せる。
 pub fn forbid_writes(preferences: &mut crate::SessionPreferences, agent_id: &str) {
     if agent_id != "claude" {

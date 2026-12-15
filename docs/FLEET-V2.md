@@ -392,12 +392,14 @@ main からは一度も統合できず、どのファイルのせいかも出な
   決めていれば `AI Review（Codex · GPT-5.5）`（英 `AI Review (Codex)`・モデルは広告の表示名・無ければ value_id）で、元の担当のスレッドと
   一目で見分ける。2 回目からは同じスレッドを使い、名前を今のエージェント・モデルに付け直す。
   席（§5.8 の `SeatPolicy`）に座らせ **`read_only`**: 読む・探す・考える・fetch だけ許可、編集・削除・移動・shell は権限の問いで
-  断る。Claude Code には書く道具（`Edit` `Write` `NotebookEdit` `Bash` 等）を `disallowedTools` でも渡さない（二重の関所・
+  断る。ただし shell は**読むだけと判定できるコマンド**（`cat` `rg` `ls` `sed -n '1,200p'` `git diff/log/show` 等・リダイレクトは
+  `/dev/null` だけ・判定できないものは断る許可リスト方式）なら通す（2026-12-15・Codex はファイルを読むのにも shell を使うので、一律に
+  断ると渡された差分の外を読めない。判定は承認の rawInput の `command`・`agent_panel::seat::is_read_only_shell_command`）。Claude Code には書く道具（`Edit` `Write` `NotebookEdit` `Bash` 等）を `disallowedTools` でも渡さない（二重の関所・
   `acp_client::preset::forbid_writes`）。MCP は 1 つも渡さない。毎回会話を交代して新しいセッションで始める（前のレビューを引きずらない）
 - **見る差分**: 統合先のブランチ（無ければ `main`）と Task の worktree の HEAD の merge-base から**作業ツリーまで**（`git diff <merge-base>`・
   コミット済み + ステージ済み + 未ステージ。2026-12-14 から）+ 追跡外の新規ファイル（`.gitignore` 以外）を全行追加のパッチにして足す
   （`project::review::git_worktree_diff_on`・stat には `(new)` の行。バイナリ・1MB 超・読む上限 256KB を超えた残りは stat の行だけ）。
-  差分が何も無ければ「コミット済みも未コミットも無い」とトーストで案内して始めない。necoder が背景で取り、プロンプトに `--stat` とパッチを入れて渡す（レビュー担当は shell を使えないので）。
+  差分が何も無ければ「コミット済みも未コミットも無い」とトーストで案内して始めない。necoder が背景で取り、プロンプトに `--stat` とパッチを入れて渡す（Claude Code のレビュー担当は shell を持たず、Codex も git を自分で叩かずに済む）。
   大きすぎるパッチは 120KB で切り、残りのファイルは stat で名前を見せて「必要なら読んで」と頼む
 - **返し方**: 指摘を箇条書きで返し、最後の行を `VERDICT: LGTM`（指摘なし）か `VERDICT: CHANGES`（直すべき点あり）にさせる。
   necoder はこの行で見分ける（無ければ指摘ありに倒す）
