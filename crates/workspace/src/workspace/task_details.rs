@@ -70,8 +70,10 @@ impl Workspace {
             format!("{}（{}）", statuses.len(), agents.join("・"))
         };
         // 最後の依頼 = いちばん最近に打ったスレッドの原文（1 行目・長ければ切る）。
+        // レビュー担当へのプロンプト（necoder が組んだ指示 + パッチ）は人間の依頼ではないので除く。
         let asked = statuses
             .iter()
+            .filter(|(_, _, status)| !super::ai_review::is_reviewer_thread_name(&status.name))
             .filter_map(|(_, _, status)| {
                 Some((status.last_input_at_ms?, status.last_prompt.clone()?))
             })

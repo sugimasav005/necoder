@@ -38,6 +38,39 @@ struct TaskRow {
     captain_origin: bool,
 }
 
+/// Task 行の 2 段目（› 頼んだこと）の元: **レビュー担当を除き、依頼（`last_prompt`）を持つ**スレッドの
+/// うち、いちばん切迫したものの `last_prompt` を 1 行に畳んだ物。依頼の無いスレッド（立てただけ等）が
+/// 上位にいても、ほかのスレッドの依頼を消さない。
+///
+/// レビュー担当（[`is_reviewer_thread_name`]）へのプロンプトは necoder が組んだ指示 + diff stat +
+/// パッチで、人間が頼んだことではない。AI Review 中はレビュー担当がいちばん切迫する（Working）ので、
+/// 除かないと 2 段目がそのプロンプトになり、改行ごと出て行が縦に伸びていた（2026-12-16）。
+/// 畳みは [`agent_panel::flatten_digest_line`]（先頭行 + …）— 長い依頼でも行の高さが変わらない。
+///
+/// [`is_reviewer_thread_name`]: super::ai_review::is_reviewer_thread_name
+fn task_row_asked<'a>(
+    statuses: impl IntoIterator<Item = &'a agent_panel::AgentStatus>,
+) -> Option<SharedString> {
+    statuses
+        .into_iter()
+        .filter(|status| !super::ai_review::is_reviewer_thread_name(&status.name))
+        .filter_map(|status| Some((status.activity, status.last_prompt.as_deref()?)))
+        .max_by_key(|(activity, _)| activity.urgency())
+        .map(|(_, prompt)| agent_panel::flatten_digest_line(prompt))
+}
+
+/// Task 行の 3 段目（digest）: 結果の要約があればそれ、無ければいちばん切迫したスレッドの digest を
+/// 1 行に畳んだ物。エラー文・許可待ちの中身・Captain が書いた要約は複数行のことがあり、
+/// `whitespace_nowrap` だけでは文中の改行が畳まれず行が伸びる。
+fn task_row_digest(
+    result_summary: Option<&str>,
+    lead_digest: Option<&str>,
+) -> Option<SharedString> {
+    result_summary
+        .or(lead_digest)
+        .map(agent_panel::flatten_digest_line)
+}
+
 /// Task 行の並べ方（O21）。既定はレールの順。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum FleetSort {
@@ -781,12 +814,11 @@ impl Workspace {
                 color: slot.color,
                 branch,
                 activity: lead.map_or(ThreadActivity::Idle, |(_, _, status)| status.activity),
-                asked: lead.and_then(|(_, _, status)| status.last_prompt.clone()),
-                digest: slot
-                    .task_space
-                    .result_summary
-                    .clone()
-                    .or_else(|| lead.and_then(|(_, _, status)| status.digest.clone())),
+                asked: task_row_asked(statuses.iter().map(|(_, _, status)| status)),
+                digest: task_row_digest(
+                    slot.task_space.result_summary.as_deref(),
+                    lead.and_then(|(_, _, status)| status.digest.as_deref()),
+                ),
                 tokens: statuses
                     .iter()
                     .map(|(_, _, status)| status.tokens_used)
@@ -1855,6 +1887,128 @@ mod tests {
             last_input_at_ms: None,
             captain_origin: false,
         }
+    }
+
+    fn thread_status(
+        name: &str,
+        activity: agent_panel::ThreadActivity,
+        last_prompt: Option<&str>,
+    ) -> agent_panel::AgentStatus {
+        agent_panel::AgentStatus {
+            thread_id: SharedString::from(format!("thread-{name}")),
+            just_finished: false,
+            name: SharedString::from(name.to_string()),
+            color: gpui::black(),
+            activity,
+            agent: "Claude Code".into(),
+            tokens_used: 0,
+            tokens_max: 0,
+            created_at_ms: 0,
+            last_input_at_ms: None,
+            last_prompt: last_prompt.map(|prompt| SharedString::from(prompt.to_string())),
+            digest: None,
+            plan_done: 0,
+            plan_total: 0,
+            files_touched: 0,
+            turn_elapsed_secs: None,
+            muted: false,
+            tier2: None,
+        }
+    }
+
+    /// AI Review 中: いちばん切迫しているのはレビュー担当（Working）でも、2 段目は元の担当に
+    /// 人間が頼んだことのまま。レビュー用プロンプト（指示 + diff stat + パッチ）は出さない。
+    #[test]
+    fn task_row_asked_skips_the_reviewer_thread() {
+        use agent_panel::ThreadActivity;
+        let reviewer = super::super::ai_review::reviewer_thread_name("Codex", "GPT-5.5");
+        let statuses = [
+            thread_status(
+                "Task",
+                ThreadActivity::Done { interrupted: false },
+                Some("ログイン画面のバリデーションを直して"),
+            ),
+            thread_status(
+                &reviewer,
+                ThreadActivity::Working,
+                Some("次の変更をレビューしてください。\n\n 2 files changed\n\ndiff --git a/x b/x\n+1"),
+            ),
+        ];
+        assert_eq!(
+            task_row_asked(&statuses).as_deref(),
+            Some("ログイン画面のバリデーションを直して")
+        );
+        // レビュー担当しかいない Task では 2 段目を出さない（人間の依頼が無い）。
+        assert_eq!(task_row_asked(&statuses[1..]), None);
+    }
+
+    /// 依頼の無いスレッドがいちばん切迫していても、ほかのスレッドに残る依頼を 2 段目に出す。
+    #[test]
+    fn task_row_asked_ignores_threads_without_a_prompt() {
+        use agent_panel::ThreadActivity;
+        let statuses = [
+            thread_status("Task", ThreadActivity::Idle, Some("API の型を揃えて")),
+            thread_status("Task 2", ThreadActivity::Blocked, None),
+            thread_status("Task 3", ThreadActivity::Working, None),
+        ];
+        assert_eq!(
+            task_row_asked(&statuses).as_deref(),
+            Some("API の型を揃えて")
+        );
+        // 依頼を持つ物どうしでは、より切迫したほうを出す。
+        let statuses = [
+            thread_status("Task", ThreadActivity::Idle, Some("古い依頼")),
+            thread_status(
+                "Task 2",
+                ThreadActivity::Working,
+                Some("いま走っている依頼"),
+            ),
+            thread_status("Task 3", ThreadActivity::Blocked, None),
+        ];
+        assert_eq!(
+            task_row_asked(&statuses).as_deref(),
+            Some("いま走っている依頼")
+        );
+    }
+
+    /// 3 段目も改行を含む文は先頭行だけの 1 行。結果の要約があればそちらが先。
+    #[test]
+    fn task_row_digest_folds_to_one_line() {
+        assert_eq!(
+            task_row_digest(
+                None,
+                Some("エラー: build failed\n  at foo.rs:1\n  at bar.rs:2")
+            )
+            .as_deref(),
+            Some("エラー: build failed …")
+        );
+        assert_eq!(
+            task_row_digest(Some("直した\n詳細は PR に"), Some("作業中")).as_deref(),
+            Some("直した …")
+        );
+        assert_eq!(
+            task_row_digest(None, Some("Bash(ls)")).as_deref(),
+            Some("Bash(ls)")
+        );
+        assert_eq!(task_row_digest(None, None), None);
+    }
+
+    /// 改行を含む長い依頼も 2 段目は先頭行だけの 1 行（行の高さが変わらない）。
+    #[test]
+    fn task_row_asked_folds_multiline_prompts_to_one_line() {
+        use agent_panel::ThreadActivity;
+        let statuses = [thread_status(
+            "Task",
+            ThreadActivity::Working,
+            Some("  ねこの絵を直して\n細部:\n- 耳\n- しっぽ\n"),
+        )];
+        let asked = task_row_asked(&statuses).expect("頼んだことがある");
+        assert!(!asked.contains('\n'), "{asked}");
+        assert!(asked.starts_with("ねこの絵を直して"), "{asked}");
+        let long = "あ".repeat(500);
+        let statuses = [thread_status("Task", ThreadActivity::Working, Some(&long))];
+        let asked = task_row_asked(&statuses).expect("頼んだことがある");
+        assert!(asked.chars().count() < 120, "長すぎる依頼は切り詰める");
     }
 
     /// 親子（O21・A07）: 子は親の直後に 1 段下げて並ぶ（兄弟は今の並びのまま）。親が一覧に居ない子と、

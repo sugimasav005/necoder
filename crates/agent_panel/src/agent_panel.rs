@@ -1540,7 +1540,7 @@ impl Thread {
 /// digest 用の 1 行化: 複数行のツールタイトル（長いシェルコマンド等）は先頭行だけ残して
 /// 「…」を付け、1 行でも長すぎれば切り詰める。稼働中ライン・生成中行・編隊セル・窓上部
 /// ビーコンは全部この digest を表示するので、ここで畳めば縦に伸びない。
-fn flatten_digest_line(text: &str) -> SharedString {
+pub fn flatten_digest_line(text: &str) -> SharedString {
     const MAX_CHARS: usize = 100;
     let trimmed = text.trim();
     let first_line = trimmed.lines().next().unwrap_or("").trim_end();

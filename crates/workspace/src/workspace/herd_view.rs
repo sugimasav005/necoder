@@ -695,14 +695,17 @@ impl Workspace {
             SharedString::from(agent_panel::human_tokens(status.tokens_used))
         };
         let times_tooltip = thread_times_label(status.created_at_ms, status.last_input_at_ms);
+        // 1 行に畳む（改行を含む長い依頼でも行が縦に伸びない・Fleet の Task 行と同じ畳み方）。
         let prompt = status
             .last_prompt
-            .as_ref()
-            .and_then(|prompt| prompt.lines().next().map(str::to_string));
+            .as_deref()
+            .map(agent_panel::flatten_digest_line);
         // 遷移スナップショット: Blocked=許可待ちの内容 / Done=最後の発言の末尾 / Working=ライブ素材。
+        // エラー文や許可待ちの中身は複数行のことがあるので、ここでも 1 行に畳む。
         let digest = status
             .digest
-            .clone()
+            .as_deref()
+            .map(agent_panel::flatten_digest_line)
             .unwrap_or_else(|| SharedString::from(activity_label(activity)));
         let sub_line = |text: SharedString, text_color: Hsla| {
             div()
