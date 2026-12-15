@@ -814,6 +814,13 @@ impl Workspace {
                     cx.notify();
                 }
             }
+            // 選択中の Task の「衝突を確かめる」を押す（本物の Conflict Radar・統合先で git の下見が走り、
+            // phase が merge_ready / changes_requested に進む・2026-12-16: その後も AI Review がオレンジのままかを撮る）。
+            "check-conflicts" => {
+                let index = self.project_sessions.active;
+                let space = self.project_sessions.projects[index].task_space.id.clone();
+                self.check_task_conflicts(space, cx);
+            }
             // 選択中の Task を merge_ready にする（強調しない AI Review の split button と「統合」を撮る・統合はしない）。
             "merge-ready" => {
                 let index = self.project_sessions.active;

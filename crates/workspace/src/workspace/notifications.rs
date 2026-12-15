@@ -124,6 +124,7 @@ impl Workspace {
             agent_panel::PanelEvent::TurnStarted { thread, .. }
                 if super::ai_review::is_reviewer_thread_name(thread.as_ref()) => {}
             agent_panel::PanelEvent::TurnStarted { .. } => {
+                self.note_task_turn_started(session_index);
                 self.transition_task_space(
                     session_index,
                     TaskPhase::Working,

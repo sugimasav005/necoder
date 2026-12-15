@@ -556,9 +556,9 @@ impl Workspace {
         // 縮み、ブランチ名は省略で縮む。
         let focused_task = index == self.project_sessions.active && !slot.task_space.is_integration();
         // review_ready / merge_ready は次へ（衝突を確かめる / 統合）の左に `AI Review │ ▾`（+ 指摘があれば 指摘 N 件 · 開く）を
-        // 並べる（FLEET-V2 §4.5）。オレンジの強調は review_ready だけ。integrated 以降は出さない。
+        // 並べる（FLEET-V2 §4.5）。integrated 以降は出さない。オレンジの強調は Self::ai_review_emphasized。
         let review_buttons = (focused_task && matches!(phase, TaskPhase::ReviewReady | TaskPhase::MergeReady))
-            .then(|| self.render_ai_review_buttons(index, phase == TaskPhase::ReviewReady, cx));
+            .then(|| self.render_ai_review_buttons(index, self.ai_review_emphasized(&slot.task_space.id, phase), cx));
         let actions = div().ml_auto().min_w_0().max_w_full().flex().flex_wrap().justify_end().items_center().gap(px(7.))
             .when(focused_task, |actions| actions.child(div().flex_none().flex().items_center().gap(px(7.)).children(review_buttons).child(
                 div().id(("task-next", index)).cursor_pointer().whitespace_nowrap().text_size(px(10.)).text_color(self.theme.fg1).child(SharedString::from(i18n::t!(action_key)))
