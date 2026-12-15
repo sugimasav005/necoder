@@ -1636,7 +1636,7 @@ struct ChromeState {
     /// 統合先の手元の変更で統合を断った Task と、その理由の 1 行（ファイルの名指し・2026-10-03）。
     /// merge_ready の間、要対応カードに warn の行で出す。もう一度「統合」を押したら外す。起動している間だけ。
     task_integration_blocked: HashMap<SpaceId, SharedString>,
-    /// AI Review の状態（Task ごと・FLEET-V2 §4.5）。指摘があればカードに「直させる」。起動している間だけ。
+    /// AI Review の状態（Task ごと・FLEET-V2 §4.5）。指摘があればカードに「指摘 N 件 · 開く」。起動している間だけ。
     ai_reviews: HashMap<SpaceId, ai_review::AiReviewState>,
     /// Task の作業の世代（Task が作業に戻るたびに 1 進む・無ければ 0）。AI Review がどの変更を見たかの目印。
     /// 起動している間だけ。
@@ -1646,6 +1646,12 @@ struct ChromeState {
     /// AI Review が判定（`VERDICT:` の行）まで返した時の、そのレビューが見た作業の世代。今の世代と同じなら
     /// 「見終えた」= merge_ready のカードで AI Review を目立たせない。起動している間だけ。
     ai_reviewed: HashMap<SpaceId, u64>,
+    /// AI Review の結果を担当へ渡して、そのままターンが始まる Task（次の担当のターンを作業の世代に数えない —
+    /// 指摘を判定して説明するだけで、コードは変えない頼み方）。手一杯で後ろに並んだ時は印を付けない（数える側に倒す）。
+    ai_review_handoff_turns: std::collections::HashSet<SpaceId>,
+    /// AI Review の結果を Task の担当へ自動で送った本文（`HumanSend` が来たら外す）。人の発話ではないので
+    /// 台帳の `human_send` にしない（結果は `ai_review` の 1 行で残す）。
+    ai_review_handoffs: std::collections::HashSet<String>,
     /// AI Review の設定のポップオーバー（カードの ▾・開いている間だけ）。
     ai_review_popover: Option<ai_review::AiReviewPopover>,
     /// 作成中の Task（worktree・準備スクリプトを流している間の行・O20）。作れなかった物は

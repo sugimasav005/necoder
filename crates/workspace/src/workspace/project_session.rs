@@ -544,11 +544,6 @@ impl Workspace {
             return None;
         }
         slot.task_space.phase = phase;
-        if phase == TaskPhase::Working {
-            // 作業に戻った = この先の変更は AI Review がまだ見ていない（カードの AI Review をまた目立たせる）。
-            // 世代を進める: 走っている途中のレビューの結果が後から届いても、古い世代として数えない。
-            *self.chrome.task_work_epochs.entry(slot.task_space.id.clone()).or_default() += 1;
-        }
         let host = slot.worktree.host().clone();
         let root = slot.worktree.root().to_path_buf();
         // HEAD の取得は `git rev-parse` ＝ remote では SSH の往復。local だけ同期で取り、
@@ -925,6 +920,8 @@ impl Workspace {
                 task_work_epochs: HashMap::new(),
                 ai_review_epochs: HashMap::new(),
                 ai_reviewed: HashMap::new(),
+                ai_review_handoff_turns: std::collections::HashSet::new(),
+                ai_review_handoffs: std::collections::HashSet::new(),
                 ai_review_popover: None,
                 task_creations: Vec::new(),
                 next_task_creation_id: 0,

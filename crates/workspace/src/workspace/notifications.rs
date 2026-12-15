@@ -90,6 +90,9 @@ impl Workspace {
             // AI Review の依頼は necoder が送る物で人の発話ではない（台帳・Captain へ流さない・FLEET-V2 §4.5）。
             agent_panel::PanelEvent::HumanSend { thread, .. }
                 if super::ai_review::is_reviewer_thread_name(thread.as_ref()) => {}
+            // AI Review の結果を necoder が Task の担当へ送った物も人の発話ではない（結果は `ai_review` の 1 行で残す）。
+            agent_panel::PanelEvent::HumanSend { text, .. }
+                if self.chrome.ai_review_handoffs.remove(text.as_str()) => {}
             agent_panel::PanelEvent::HumanSend { thread, text } => {
                 if is_captain_thread_name(thread.as_ref()) {
                     self.refresh_captain_context(session_index, &panel, thread, cx);
@@ -121,6 +124,7 @@ impl Workspace {
             agent_panel::PanelEvent::TurnStarted { thread, .. }
                 if super::ai_review::is_reviewer_thread_name(thread.as_ref()) => {}
             agent_panel::PanelEvent::TurnStarted { .. } => {
+                self.note_task_turn_started(session_index);
                 self.transition_task_space(
                     session_index,
                     TaskPhase::Working,
