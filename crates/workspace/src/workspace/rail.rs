@@ -1,3 +1,4 @@
+use crate::workspace::rail_view::RAIL_SLOT_GAP;
 use crate::workspace::*;
 
 impl Workspace {
@@ -77,7 +78,67 @@ impl Workspace {
         }
     }
 
-    // ── ドラッグ並べ替え: レールの枠を掴んで別の枠の上で離すと、そこへ移る（タブと同じ所作）──
+    // ── ドラッグ並べ替え: レールの枠を掴んで別の枠の上で離すと、その枠の上か下へ入る ──
+
+    /// 枠 `index` の `on_drag_move`。ドラッグ中のマウス移動ごとに**全部の枠**へ届く（gpui は乗っているか
+    /// を見ない）。自分の枠の縦の範囲を覚え、ポインタの**縦位置だけ**から落とす位置を判定し直して
+    /// `rail_drop` に書く（`rail_drop_point`・横は見ない）。窓の外なら外す。変わった時だけ描き直す。
+    pub(crate) fn on_rail_slot_drag_move(
+        &mut self,
+        index: usize,
+        position: Point<gpui::Pixels>,
+        bounds: Bounds<gpui::Pixels>,
+        viewport: gpui::Size<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let top = f32::from(bounds.top());
+        let bottom = f32::from(bounds.bottom());
+        let slots = &mut self.chrome.rail_drop_slots;
+        match slots.iter_mut().find(|(slot, _, _)| *slot == index) {
+            Some(slot) => *slot = (index, top, bottom),
+            None => slots.push((index, top, bottom)),
+        }
+        let inside_window = position.x >= px(0.)
+            && position.y >= px(0.)
+            && position.x <= viewport.width
+            && position.y <= viewport.height;
+        let next = if inside_window {
+            rail_drop_point(
+                &self.chrome.rail_drop_slots,
+                f32::from(position.y),
+                RAIL_SLOT_GAP,
+            )
+        } else {
+            None
+        };
+        if self.chrome.rail_drop != next {
+            self.chrome.rail_drop = next;
+            cx.notify();
+        }
+    }
+
+    /// 窓の中で離した（root の on_drop）。最後のマウス移動ではなく**離した座標**で、キャレットと同じ
+    /// 判定（`rail_drop_point`）をし直して挿入先を決める。順番が変わらない位置は、レールに見えている
+    /// 並びで判定して何もしない（`rail_visible_drop_target`）。gpui の on_drop は伝播を止めるので、
+    /// 同じ root の `on_rail_drag_end` が先か後かに頼らず、ドラッグ追跡もここで終える。
+    pub(crate) fn drop_rail_project(
+        &mut self,
+        from: usize,
+        release: Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.chrome.rail_drag = None;
+        self.chrome.rail_drop = None;
+        let slots = std::mem::take(&mut self.chrome.rail_drop_slots);
+        cx.notify();
+        let Some((target, after)) = rail_drop_point(&slots, f32::from(release.y), RAIL_SLOT_GAP)
+        else {
+            return;
+        };
+        if let Some(to) = rail_visible_drop_target(&self.rail_slots(), from, target, after) {
+            self.move_project_slot(from, to, cx);
+        }
+    }
 
     /// `projects` の `from` を抜いて `to` へ差し込む（`to` は差し込んだ後の添字＝落とした枠の位置）。
     /// `projects` と `sessions` は同じ添字で並ぶので一緒に動かし、アクティブは**同じ枠を指したまま**
@@ -745,11 +806,20 @@ mod tests {
                 .center()
         };
         let none = gpui::Modifiers::none;
-        // 掴んだ枠から、途中の枠を通って、落とす枠の上で離す。
-        let drag = |from: &'static str, to: &'static str, cx: &mut gpui::VisualTestContext| {
+        // 掴んだ枠から、途中の枠を通って、落とす枠の上半分（`after = false`）か下半分の高さで離す。
+        // `aside` は横へずらす量（縦位置だけで決まる＝レールの外で離しても同じ所へ入る）。
+        let drag_aside = |from: &'static str,
+                          to: &'static str,
+                          after: bool,
+                          aside: f32,
+                          cx: &mut gpui::VisualTestContext| {
             draw(cx);
             let start = center(from, cx);
-            let end = center(to, cx);
+            let target = center(to, cx);
+            let end = gpui::point(
+                target.x + px(aside),
+                target.y + px(if after { 7. } else { -7. }),
+            );
             cx.simulate_mouse_down(start, MouseButton::Left, none());
             draw(cx);
             let middle = gpui::point(start.x, (start.y + end.y) / 2.);
@@ -759,6 +829,12 @@ mod tests {
             draw(cx);
             cx.simulate_mouse_up(end, MouseButton::Left, none());
             draw(cx);
+        };
+        let drag = |from: &'static str,
+                    to: &'static str,
+                    after: bool,
+                    cx: &mut gpui::VisualTestContext| {
+            drag_aside(from, to, after, 0., cx);
         };
 
         let (before, active, colors_before) = state(cx);
@@ -783,13 +859,17 @@ mod tests {
         });
 
         // アクティブでない alpha を gamma の位置へ。アクティブ（beta）は変わらない。
-        drag(SLOTS[0], SLOTS[2], cx);
+        drag(SLOTS[0], SLOTS[2], true, cx);
         let (order, active, _) = state(cx);
-        assert_eq!(order, ["beta", "gamma", "alpha"], "落とした位置へ移る");
+        assert_eq!(
+            order,
+            ["beta", "gamma", "alpha"],
+            "下半分＝その枠の下へ入る"
+        );
         assert_eq!(active, "beta", "掴んだだけでは切り替わらない");
 
         // アクティブの beta（いま 0 番）を gamma の位置へ。アクティブのまま添字だけ付いてくる。
-        drag(SLOTS[0], SLOTS[1], cx);
+        drag(SLOTS[0], SLOTS[1], true, cx);
         let (order, active, colors_after) = state(cx);
         assert_eq!(order, ["gamma", "beta", "alpha"]);
         assert_eq!(active, "beta", "動かしたアクティブはアクティブのまま");
@@ -800,6 +880,54 @@ mod tests {
                 "{name} の色が並べ替えで変わった"
             );
         }
+
+        // 自分の直上の枠の下半分＝順番が変わらない位置は何もしない。
+        drag(SLOTS[2], SLOTS[1], true, cx);
+        assert_eq!(state(cx).0, ["gamma", "beta", "alpha"], "隣への no-op");
+        // 上半分＝その枠の上へ入る（alpha を gamma の上＝先頭へ）。アイコンから右へ 200px 外した
+        // 所（エディタの上）で離しても縦位置で決まる。末尾の枠の下半分で元へ戻す。
+        drag_aside(SLOTS[2], SLOTS[0], false, 200., cx);
+        assert_eq!(
+            state(cx).0,
+            ["alpha", "gamma", "beta"],
+            "上半分＝その枠の上へ入る"
+        );
+        drag(SLOTS[0], SLOTS[2], true, cx);
+        let (order, active, _) = state(cx);
+        assert_eq!(order, ["gamma", "beta", "alpha"], "末尾へ戻る");
+        assert_eq!(active, "beta");
+
+        // 離した座標で決まる: 最後の移動は gamma の上半分でも、移動なしに下半分で離せば gamma の下へ入る。
+        draw(cx);
+        let start = center(SLOTS[2], cx);
+        let gamma = center(SLOTS[0], cx);
+        let upper = gpui::point(gamma.x, gamma.y - px(7.));
+        let lower = gpui::point(gamma.x, gamma.y + px(7.));
+        cx.simulate_mouse_down(start, MouseButton::Left, none());
+        draw(cx);
+        // 最初の移動でドラッグに昇格し、次の移動から枠が位置を受け取る（`drag` と同じ 2 段）。
+        let middle = gpui::point(start.x, (start.y + upper.y) / 2.);
+        cx.simulate_mouse_move(middle, MouseButton::Left, none());
+        draw(cx);
+        cx.simulate_mouse_move(upper, MouseButton::Left, none());
+        draw(cx);
+        let caret = workspace.read_with(cx, |workspace, _cx| workspace.chrome.rail_drop);
+        assert_eq!(
+            caret.map(|(_, after)| after),
+            Some(false),
+            "上半分ではキャレットは上"
+        );
+        cx.simulate_mouse_up(lower, MouseButton::Left, none());
+        draw(cx);
+        assert_eq!(
+            state(cx).0,
+            ["gamma", "alpha", "beta"],
+            "最後の移動の側ではなく離した側へ入る"
+        );
+        drag(SLOTS[1], SLOTS[2], true, cx);
+        let (order, active, _) = state(cx);
+        assert_eq!(order, ["gamma", "beta", "alpha"]);
+        assert_eq!(active, "beta");
 
         // 右クリックはメニュー（切り替えない・並べ替えない）。
         let alpha = center(SLOTS[2], cx);

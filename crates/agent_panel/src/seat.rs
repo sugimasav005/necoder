@@ -5,7 +5,8 @@
 //! Chat の裁定（`chat.rs`）と同じ作法で、**人間には何も聞かない**（体感は Bypass と同じ静かさ）。
 //!
 //! 1. **セッションの作り方** — 権限モードを「聞いてくる」モードに固定し、MCP は席のものだけを渡す
-//! 2. **権限** — 読む・探す・考える・fetch と席の道具は許可、編集・削除・移動・shell・他の道具は拒否
+//! 2. **権限** — 読む・探す・考える・fetch と席の道具は許可、編集・削除・移動・shell・他の道具は拒否。
+//!    読み取り専用の席だけは、読むだけと判定できる shell（`cat` / `rg` / `git diff` …）を通す（Codex が周りを読むため）
 //! 3. **見張り** — 編集・削除・移動の道具が**完了した**ら（許可を求めずに実行された＝決まりの漏れ）、
 //!    ターンを止めて知らせる。shell は安全な読み取りコマンドを聞かずに通すエージェントがあるので
 //!    見張りに入れない（止めすぎる）。shell の危険は権限の問いで断る
@@ -99,7 +100,17 @@ fn names_a_seat_tool(seat: &SeatPolicy, title: &str) -> bool {
 
 /// 権限の問いの裁定（純粋関数・テスト用に切り出す）。`true` = 許可。
 /// `mcp_tool` = MCP の道具への承認（codex-acp は種別「実行」で送る）。その時は種別でなく題名で決める。
-fn seat_allows(seat: &SeatPolicy, kind: Option<ToolCallKind>, title: &str, mcp_tool: bool) -> bool {
+/// `command` = shell の承認の実コマンド（rawInput の `command`）。読み取り専用の席では、読むだけと
+/// 判定できるコマンド（[`is_read_only_shell_command`]）に限って shell を通す。Codex はファイルを読むのにも
+/// shell（`cat` / `rg` / `sed -n` / `git diff` …）を使うので、一律に断ると差分の外を読めない。
+/// 題名は使わない（codex-acp の承認の題名は「Run command」「Read file」程度で、コマンドを表さない）。
+fn seat_allows(
+    seat: &SeatPolicy,
+    kind: Option<ToolCallKind>,
+    title: &str,
+    command: Option<&str>,
+    mcp_tool: bool,
+) -> bool {
     if mcp_tool {
         return names_a_seat_tool(seat, title);
     }
@@ -107,10 +118,328 @@ fn seat_allows(seat: &SeatPolicy, kind: Option<ToolCallKind>, title: &str, mcp_t
         Some(
             ToolCallKind::Read | ToolCallKind::Search | ToolCallKind::Think | ToolCallKind::Fetch,
         ) => true,
-        Some(
-            ToolCallKind::Edit | ToolCallKind::Delete | ToolCallKind::Move | ToolCallKind::Execute,
-        ) => false,
+        Some(ToolCallKind::Execute) => {
+            seat.read_only && command.is_some_and(is_read_only_shell_command)
+        }
+        Some(ToolCallKind::Edit | ToolCallKind::Delete | ToolCallKind::Move) => false,
         Some(ToolCallKind::Other) | None => names_a_seat_tool(seat, title),
+    }
+}
+
+/// 許可要求の rawInput（整形 JSON）から shell のコマンド文字列を取り出す（codex-acp は `command` に
+/// `bash -lc` を外した文字列を入れる）。
+fn shell_command_of(raw_input: Option<&str>) -> Option<String> {
+    let input: serde_json::Value = serde_json::from_str(raw_input?).ok()?;
+    input.get("command")?.as_str().map(str::to_string)
+}
+
+/// shell のコマンドが**読むだけ**と判定できるか（読み取り専用の席・AI Review の Codex）。
+///
+/// 判定できないものは全部 `false`（許可リスト方式）。`|` `&&` `||` `;` 改行でつないだ各段が全部
+/// 読むだけのコマンドの時だけ `true`。書き込みにつながる構文は丸ごと断る:
+/// - リダイレクト（`/dev/null` へ捨てる `2>/dev/null` と fd の付け替え `2>&1` だけは可）・`<` の入力
+/// - コマンド置換（`` ` `` / `$(`）・変数展開（`$NAME` 等。中身次第で `-i` に化けうる）・サブシェル・`&` の背景実行
+/// - 先頭の環境変数の代入（`LD_PRELOAD=…`）・パス付きのコマンド名
+fn is_read_only_shell_command(command: &str) -> bool {
+    let Some(segments) = split_shell_segments(command) else {
+        return false;
+    };
+    let mut any = false;
+    for words in &segments {
+        if words.is_empty() {
+            continue;
+        }
+        if !is_read_only_program(words) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// コマンド文字列を、つなぎ（`|` `&&` `||` `;` 改行）で区切った段ごとの語の並びにする。
+/// 書き込みにつながりうる構文・読み切れない構文に出会ったら `None`。
+fn split_shell_segments(command: &str) -> Option<Vec<Vec<String>>> {
+    let mut segments: Vec<Vec<String>> = vec![Vec::new()];
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = command.chars().peekable();
+
+    fn finish_word(segments: &mut [Vec<String>], word: &mut String, in_word: &mut bool) {
+        if *in_word {
+            if let Some(last) = segments.last_mut() {
+                last.push(std::mem::take(word));
+            }
+            *in_word = false;
+        }
+    }
+
+    while let Some(character) = chars.next() {
+        match character {
+            ' ' | '\t' => finish_word(&mut segments, &mut word, &mut in_word),
+            '\n' | ';' => {
+                finish_word(&mut segments, &mut word, &mut in_word);
+                segments.push(Vec::new());
+            }
+            '|' => {
+                finish_word(&mut segments, &mut word, &mut in_word);
+                // `||` も `|&`（stderr ごとのパイプ）も段の区切りとして同じに扱う。
+                if matches!(chars.peek(), Some('|' | '&')) {
+                    chars.next();
+                }
+                segments.push(Vec::new());
+            }
+            '&' => {
+                finish_word(&mut segments, &mut word, &mut in_word);
+                match chars.next() {
+                    Some('&') => segments.push(Vec::new()),
+                    // `&>/dev/null`（stdout と stderr を捨てる）。
+                    Some('>') => {
+                        if chars.peek() == Some(&'>') {
+                            chars.next();
+                        }
+                        if !redirect_target_is_dev_null(&mut chars) {
+                            return None;
+                        }
+                    }
+                    // 単独の `&`（背景実行）は読み切れない。
+                    _ => return None,
+                }
+            }
+            '>' => {
+                // 直前の語が数字だけならそれは fd（`2>`）。語として残さない。
+                if in_word && !word.is_empty() && word.chars().all(|digit| digit.is_ascii_digit()) {
+                    word.clear();
+                    in_word = false;
+                } else {
+                    finish_word(&mut segments, &mut word, &mut in_word);
+                }
+                match chars.peek() {
+                    Some('>' | '|') => {
+                        chars.next();
+                        if !redirect_target_is_dev_null(&mut chars) {
+                            return None;
+                        }
+                    }
+                    // fd の付け替え（`2>&1`）は書き込みではない。`>&file` は断る。
+                    Some('&') => {
+                        chars.next();
+                        let mut digits = 0;
+                        while chars.peek().is_some_and(|digit| digit.is_ascii_digit()) {
+                            chars.next();
+                            digits += 1;
+                        }
+                        if digits == 0 {
+                            return None;
+                        }
+                    }
+                    _ => {
+                        if !redirect_target_is_dev_null(&mut chars) {
+                            return None;
+                        }
+                    }
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        literal => word.push(literal),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => word.push(chars.next()?),
+                        '`' => return None,
+                        '$' if expands(chars.peek()) => return None,
+                        literal => word.push(literal),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                word.push(chars.next()?);
+            }
+            '`' | '<' | '(' | ')' => return None,
+            '$' if expands(chars.peek()) => return None,
+            '#' if !in_word => return None,
+            literal => {
+                in_word = true;
+                word.push(literal);
+            }
+        }
+    }
+    finish_word(&mut segments, &mut word, &mut in_word);
+    Some(segments)
+}
+
+/// `$` の後ろが展開になる文字か（`$NAME` `${…}` `$(…)` `$1` `$@` 等）。正規表現の行末の `$` は展開でない。
+fn expands(next: Option<&char>) -> bool {
+    next.is_some_and(|next| {
+        next.is_ascii_alphanumeric()
+            || matches!(
+                next,
+                '_' | '{' | '(' | '@' | '*' | '#' | '?' | '$' | '!' | '-'
+            )
+    })
+}
+
+/// リダイレクトの行き先が `/dev/null` か（空白を飛ばして、引用無しの 1 語を読む）。
+fn redirect_target_is_dev_null(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    while chars
+        .peek()
+        .is_some_and(|space| *space == ' ' || *space == '\t')
+    {
+        chars.next();
+    }
+    let mut target = String::new();
+    while let Some(&character) = chars.peek() {
+        if character.is_whitespace() || matches!(character, '|' | '&' | ';' | '>' | '<') {
+            break;
+        }
+        target.push(character);
+        chars.next();
+    }
+    target == "/dev/null"
+}
+
+/// 1 段のコマンド（語の並び）が読むだけか。知らないコマンドは `false`。
+fn is_read_only_program(words: &[String]) -> bool {
+    let Some((program, arguments)) = words.split_first() else {
+        return false;
+    };
+    let has = |flags: &[&str]| {
+        arguments.iter().any(|argument| {
+            flags.iter().any(|flag| {
+                argument == flag
+                    || (flag.starts_with("--") && argument.starts_with(&format!("{flag}=")))
+            })
+        })
+    };
+    match program.as_str() {
+        // 引数に関わらず読むだけ。
+        "cat" | "head" | "tail" | "ls" | "wc" | "nl" | "stat" | "du" | "pwd" | "echo"
+        | "printf" | "grep" | "egrep" | "fgrep" | "diff" | "cmp" | "comm" | "cut" | "tr"
+        | "column" | "basename" | "dirname" | "realpath" | "readlink" | "which" | "true" | "cd"
+        | "jq" => true,
+        // `--pre` は検索の前に任意のコマンドを走らせる。
+        "rg" => !arguments
+            .iter()
+            .any(|argument| argument.starts_with("--pre")),
+        // `-o` は結果をファイルへ書く。
+        "sort" => !arguments.iter().any(|argument| {
+            argument.starts_with("--output")
+                || (argument.starts_with('-')
+                    && !argument.starts_with("--")
+                    && argument.contains('o'))
+        }),
+        "tree" => !arguments.iter().any(|argument| argument == "-o"),
+        // 2 つ目の名前は出力先のファイルになる。
+        "uniq" => {
+            arguments
+                .iter()
+                .filter(|argument| !argument.starts_with('-'))
+                .count()
+                <= 1
+        }
+        "find" => !has(&[
+            "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf",
+            "-fls",
+        ]),
+        "fd" | "fdfind" => !has(&["-x", "--exec", "-X", "--exec-batch"]),
+        "sed" => is_read_only_sed(arguments),
+        "git" => is_read_only_git(arguments),
+        _ => false,
+    }
+}
+
+/// `sed -n '1,200p' file` の形だけ（`-n` 必須・スクリプトは行番号と `p` だけ）。`-i` は書き込み、
+/// スクリプトの `w` / `e` はファイルへの書き込み・コマンドの実行になるので、それ以外のスクリプトは断る。
+fn is_read_only_sed(arguments: &[String]) -> bool {
+    let printing_script = |script: &str| {
+        !script.trim().is_empty()
+            && script.chars().all(|character| {
+                character.is_ascii_digit()
+                    || matches!(character, ',' | '$' | 'p' | ';' | ' ' | '{' | '}')
+            })
+    };
+    let mut quiet = false;
+    let mut scripts = Vec::new();
+    let mut operands = Vec::new();
+    let mut iterator = arguments.iter();
+    while let Some(argument) = iterator.next() {
+        match argument.as_str() {
+            "-n" | "--quiet" | "--silent" => quiet = true,
+            "-E" | "-r" | "--regexp-extended" | "-u" | "--unbuffered" | "-s" | "--separate"
+            | "-z" | "--null-data" => {}
+            "-ne" => {
+                quiet = true;
+                scripts.push(iterator.next());
+            }
+            "-e" => scripts.push(iterator.next()),
+            "--" => operands.extend(iterator.by_ref()),
+            option if option.starts_with('-') && option != "-" => return false,
+            _ => operands.push(argument),
+        }
+    }
+    if scripts.is_empty() {
+        let Some((script, _)) = operands.split_first() else {
+            return false;
+        };
+        scripts.push(Some(*script));
+    }
+    quiet
+        && scripts
+            .iter()
+            .all(|script| script.is_some_and(|script| printing_script(script)))
+}
+
+/// 読むだけの git サブコマンド。`-c`（設定で pager や外部 diff を差し替えられる）・`--output`（diff を
+/// ファイルへ書く）・`--ext-diff`・`-O`（ファイルを pager で開く）は断る。
+fn is_read_only_git(arguments: &[String]) -> bool {
+    let mut iterator = arguments.iter();
+    let subcommand = loop {
+        let Some(argument) = iterator.next() else {
+            return false;
+        };
+        match argument.as_str() {
+            "--no-pager" | "-P" | "--no-optional-locks" => {}
+            "-C" => {
+                if iterator.next().is_none() {
+                    return false;
+                }
+            }
+            option if option.starts_with('-') => return false,
+            subcommand => break subcommand,
+        }
+    };
+    let rest: Vec<&String> = iterator.collect();
+    let forbidden = rest.iter().any(|argument| {
+        argument.starts_with("--output")
+            || argument.as_str() == "--ext-diff"
+            || argument.as_str() == "-O"
+            || argument.starts_with("--open-files-in-pager")
+    });
+    if forbidden {
+        return false;
+    }
+    match subcommand {
+        "diff" | "log" | "show" | "status" | "blame" | "grep" | "ls-files" | "ls-tree"
+        | "rev-parse" | "merge-base" | "cat-file" | "shortlog" | "describe" | "rev-list"
+        | "name-rev" | "whatchanged" => true,
+        // 一覧だけ（名前を渡すと作る・`-D` で消す）。
+        "branch" => rest.iter().all(|argument| {
+            matches!(
+                argument.as_str(),
+                "--show-current" | "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--list"
+            )
+        }),
+        _ => false,
     }
 }
 
@@ -464,6 +793,7 @@ impl AgentPanel {
         kind: Option<ToolCallKind>,
         title: &str,
         tool_call_id: &str,
+        raw_input: Option<&str>,
         mcp_tool: bool,
     ) -> Option<chat::ChatPermission> {
         let seat = thread.seat.as_ref()?;
@@ -473,13 +803,16 @@ impl AgentPanel {
             _ => title.to_string(),
         };
         let kind = kind.or_else(|| known.and_then(|call| call.kind));
-        Some(if seat_allows(seat, kind, &title, mcp_tool) {
-            chat::ChatPermission::Allow
-        } else {
-            chat::ChatPermission::Deny {
-                notice: format!("{} {title}", seat.denied_notice),
-            }
-        })
+        let command = shell_command_of(raw_input);
+        Some(
+            if seat_allows(seat, kind, &title, command.as_deref(), mcp_tool) {
+                chat::ChatPermission::Allow
+            } else {
+                chat::ChatPermission::Deny {
+                    notice: format!("{} {title}", seat.denied_notice),
+                }
+            },
+        )
     }
 
     /// 見張り（道具の開始）: 席のスレッドで走り出した道具の種類と題名を控える。
@@ -548,43 +881,61 @@ mod tests {
             &seat,
             Some(ToolCallKind::Read),
             "Read src/main.rs",
+            None,
             false
         ));
         assert!(seat_allows(
             &seat,
             Some(ToolCallKind::Search),
             "Grep TODO",
+            None,
             false
         ));
         assert!(seat_allows(
             &seat,
             Some(ToolCallKind::Fetch),
             "WebFetch",
+            None,
             false
         ));
         assert!(seat_allows(
             &seat,
             Some(ToolCallKind::Other),
             "mcp__necoder__fleet_propose_tasks",
+            None,
             false
         ));
         assert!(
-            seat_allows(&seat, None, "necoder.fleet_list_tasks", false),
+            seat_allows(&seat, None, "necoder.fleet_list_tasks", None, false),
             "エージェントごとの綴り違いも名前で拾う"
         );
         assert!(!seat_allows(
             &seat,
             Some(ToolCallKind::Edit),
             "Edit src/main.rs",
+            None,
             false
         ));
-        assert!(!seat_allows(&seat, Some(ToolCallKind::Delete), "rm", false));
-        assert!(!seat_allows(&seat, Some(ToolCallKind::Move), "mv", false));
+        assert!(!seat_allows(
+            &seat,
+            Some(ToolCallKind::Delete),
+            "rm",
+            None,
+            false
+        ));
+        assert!(!seat_allows(
+            &seat,
+            Some(ToolCallKind::Move),
+            "mv",
+            None,
+            false
+        ));
         assert!(
             !seat_allows(
                 &seat,
                 Some(ToolCallKind::Execute),
                 "necoder fleet create . x",
+                None,
                 false
             ),
             "shell は道具の名前を含んでいても断る（CLI の抜け道）"
@@ -593,20 +944,23 @@ mod tests {
             &seat,
             Some(ToolCallKind::Other),
             "mcp__higgsfield__generate_image",
+            None,
             false
         ));
-        assert!(!seat_allows(&seat, None, "write_file", false));
+        assert!(!seat_allows(&seat, None, "write_file", None, false));
         // codex-acp の MCP の承認は種別「実行」で来る。印があれば題名で決める（shell とは分ける）。
         assert!(seat_allows(
             &seat,
             Some(ToolCallKind::Execute),
             "mcp.necoder.fleet_propose_tasks",
+            None,
             true
         ));
         assert!(!seat_allows(
             &seat,
             Some(ToolCallKind::Execute),
             "mcp.computer-use.click",
+            None,
             true
         ));
         assert!(
@@ -614,10 +968,133 @@ mod tests {
                 &seat,
                 Some(ToolCallKind::Execute),
                 "fleet_list_tasks",
+                None,
                 false
             ),
             "印の無い実行は shell として断る"
         );
+    }
+
+    fn review_seat() -> SeatPolicy {
+        SeatPolicy {
+            id: "ai-review",
+            read_only: true,
+            allowed_tools: Vec::new(),
+            ..captain_seat()
+        }
+    }
+
+    fn shell_allowed(seat: &SeatPolicy, command: &str) -> bool {
+        seat_allows(
+            seat,
+            Some(ToolCallKind::Execute),
+            "Run command",
+            Some(command),
+            false,
+        )
+    }
+
+    /// 読み取り専用の席（AI Review の Codex）は、読むだけの shell を通す。Codex はファイルを読むのにも
+    /// shell を使うので、断ると渡された差分の外を読めない。
+    #[test]
+    fn a_read_only_seat_allows_shell_commands_that_only_read() {
+        let seat = review_seat();
+        for command in [
+            "cat crates/agent_panel/src/seat.rs",
+            "rg -n \"seat_allows\" crates",
+            "rg --files | rg seat",
+            "grep -rn TODO src 2>/dev/null",
+            "ls -la crates",
+            "sed -n '1,200p' src/main.rs",
+            "sed -n -e '10,20p' -e '40,$p' src/main.rs",
+            "nl -ba src/lib.rs | sed -n '30,80p'",
+            "head -50 README.md && tail -n 20 README.md",
+            "wc -l src/*.rs",
+            "find crates -name '*.rs' -type f",
+            "git diff main...HEAD -- crates/agent_panel",
+            "git log --oneline -20",
+            "git show HEAD:src/main.rs",
+            "git --no-pager diff --stat 2>&1",
+            "git -C /repo status --short",
+            "git branch --show-current",
+            "cd crates/agent_panel && rg -n 'fn seat_allows' src",
+            "rg -n 'end$' src",
+        ] {
+            assert!(shell_allowed(&seat, command), "{command} は読むだけ");
+        }
+    }
+
+    #[test]
+    fn a_read_only_seat_refuses_shell_commands_that_write_or_cannot_be_judged() {
+        let seat = review_seat();
+        for command in [
+            // 書く・消す・移す
+            "rm -rf target",
+            "mv a.rs b.rs",
+            "cp a.rs b.rs",
+            "touch new.rs",
+            "mkdir out",
+            "cat a.rs > b.rs",
+            "echo hi >> notes.md",
+            "rg foo &> out.txt",
+            "git diff >&out.patch",
+            "cat a.rs | tee b.rs",
+            "sed -i 's/a/b/' src/main.rs",
+            "sed -n 's/a/b/w out.txt' src/main.rs",
+            "sed -n '1e rm -rf /' src/main.rs",
+            "sed 's/a/b/' src/main.rs",
+            "sort -o out.txt in.txt",
+            "uniq in.txt out.txt",
+            "find . -name '*.tmp' -delete",
+            "find . -exec rm {} ;",
+            "fd tmp -x rm",
+            "rg --pre ./run.sh foo",
+            "git commit -m wip",
+            "git checkout main",
+            "git branch -D old",
+            "git reset --hard",
+            "git -c core.pager=sh log",
+            "git diff --output=out.patch",
+            "git diff --ext-diff",
+            // 判定できない
+            "cat $(echo a.rs)",
+            "cat `ls`",
+            "cat \"$HOME/.ssh/id_rsa\"",
+            "FOO=1 cat a.rs",
+            "/bin/rm a.rs",
+            "(cd src && ls)",
+            "ls &",
+            "cat < a.rs",
+            "python3 -c 'print(1)'",
+            "bash -c 'rm -rf /'",
+            "xargs rm < list.txt",
+            "cargo build",
+            "cat 'unterminated",
+            "",
+            "   ",
+        ] {
+            assert!(!shell_allowed(&seat, command), "{command} は断る");
+        }
+    }
+
+    /// shell を通すのは読み取り専用の席だけ。Captain の席は今までどおり shell を一律に断り、
+    /// 実コマンドが分からない shell の承認も断る。
+    #[test]
+    fn only_a_read_only_seat_lets_reading_shell_commands_through() {
+        assert!(!shell_allowed(&captain_seat(), "cat src/main.rs"));
+        assert!(!seat_allows(
+            &review_seat(),
+            Some(ToolCallKind::Execute),
+            "cat src/main.rs",
+            None,
+            false
+        ));
+        assert_eq!(
+            shell_command_of(Some(r#"{"command":"git diff","cwd":"/repo"}"#)).as_deref(),
+            Some("git diff")
+        );
+        assert_eq!(shell_command_of(Some(r#"{"command":["ls"]}"#)), None);
+        assert_eq!(shell_command_of(None), None);
     }
 
     #[test]
