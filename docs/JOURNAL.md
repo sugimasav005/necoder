@@ -4783,3 +4783,18 @@
 - 試験: 集合を直接いじらず、送る段（`send_ai_review`）→（作業に戻る）→ 席のスレッドに返事を足す（`AgentPanel::debug_push_agent_reply` を新設）→ ターンの終わり（`finish_ai_review`）の順で再現する。試験ではエージェントが居ないので `start_ai_review` の後に待つと依頼がすぐ失敗に変わる — 差分の取り方は前段で確かめ済みなので送る段から入る。直しを片方ずつ外すとそれぞれの assert で落ちることを確かめた
 - 罠: `captain_proposals::tests::approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it` が test scheduler の non-determinism で時々落ちる（`-- captain_proposals` だけで 10 回中 2 回・この変更は触っていない）。単独では通る
 - for-me（46bf68b: AI Review の結果を Task の担当へ自動で渡す・「直させる」を外した）を取り込んだ。噛み合わせ: 渡すと担当のターンが始まり `TurnStarted` で working になる＝「作業に戻ったら見ていない」の決まりのままだと、レビューが終わるたびに必ず「見ていない」に戻り、merge_ready の控えめが二度と出ない。世代を進める所を `apply_task_transition`（working への遷移）から `note_task_turn_started`（担当の `TurnStarted`）へ移し、結果を渡した頼みで**すぐ始まる**ターンだけ数えない（`ai_review_handoff_turns`・担当が手一杯で後ろに並んだ時と、新しいスレッドを立てて渡した時は印を付けない＝数える側・オレンジに倒す）。許可を出して working に戻るのは同じターンの続きなので数えない。試験に「渡したターンは数えない・印は残らない」を足し、印を外すと落ちることを確かめた
+
+## 2026-12-16 — AI Review 中に Fleet の Task 行がレビュー用プロンプトで縦に伸びる
+- 原因（3 つ重なり）: ① `fleet_sidebar.rs` の Task 行は 2 段目（› 頼んだこと）に**いちばん切迫したスレッド**の `last_prompt` を使う → AI Review 中はレビュー担当（Working）が選ばれる。② レビュー用プロンプト（指示 + diff stat + パッチ）は `send_user_prompt_to` 経由の普通の送信なので `last_prompt` に入る。③ 2・3 段目は `whitespace_nowrap` だけで、文中の改行は畳まれない（nowrap は折り返しを止めるだけで `\n` は改行のまま）→ パッチの行数ぶん縦に伸びた
+- やったこと:
+  - `task_row_asked`: レビュー担当（`is_reviewer_thread_name`）を除き、`last_prompt` を持つスレッドに絞ってから最も切迫したものの `last_prompt` を使う（AI Review の指摘: 依頼の無いスレッドが最上位だと、ほかのスレッドの依頼まで消えていた）。AI Review 中も元の担当に人が頼んだことが出る。レビュー担当しかいなければ 2 段目は出さない
+  - `task_row_digest`: 3 段目（結果の要約 / lead の digest）も 1 行に畳む
+  - 畳みは `agent_panel::flatten_digest_line`（先頭行 + ` …`・100 字）を `pub` にして共用（同じ役の関数を増やさない）
+  - herd_view: スレッド行の `› prompt` と digest も `flatten_digest_line` で畳む（digest はエラー文・許可待ちの中身で複数行になりうる）。**レビュー担当を除く処理は入れない** — herd はスレッド 1 本 = 1 行なので、レビュー担当の行にそのスレッドのプロンプト（先頭行）が出るのは正しい
+  - task_details: 「最後の依頼」（最も新しく入力したスレッド）からレビュー担当を除く（レビュー送信も `last_input_at_ms` を更新するため、そのままだとレビュー用プロンプトの先頭行が出ていた）。畳みは既に先頭行 + 160 字で済んでいたので変えない
+  - テスト 4 本（`task_row_asked_skips_the_reviewer_thread` / `task_row_asked_ignores_threads_without_a_prompt` / `task_row_asked_folds_multiline_prompts_to_one_line` / `task_row_digest_folds_to_one_line`）
+- 学び/罠:
+  - **GPUI の `whitespace_nowrap` は改行文字を畳まない**。1 行の欄に人や外部由来の文を出すときは表示前に `flatten_digest_line` 等で畳む
+  - レビュー担当への送信は「人の発話」扱い（`last_prompt` / `last_input_at_ms` が更新される）。Task 単位で「人が頼んだこと」を読む所は `is_reviewer_thread_name` で除く。並べ替え「最近」（`last_input_at_ms`）はレビューも Task への働きかけなので除いていない
+  - `cargo fmt -p workspace` は手を付けていないファイルまで整形する（既存コードが rustfmt 済みでない）。使ったら自分の変更以外を戻す
+- 次: なし（control_view の digest も result_summary / 代表スレッドの digest をそのまま出しているが、今回の範囲外。伸びが見えたら同じ畳みを入れる）
