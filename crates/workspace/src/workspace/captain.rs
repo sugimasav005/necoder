@@ -55,13 +55,15 @@ pub(crate) fn is_captain_thread_name(name: &str) -> bool {
 
 /// Captain へ渡す出来事か（§5.3）。working / planned などの途中経過と、Captain 自身の記録（`captain` /
 /// `captain_proposed`）・`tier2` は渡さない（現況表と digest で足りる）。作られた Task は渡す（id が要る）。
+/// AI Review の結果（`ai_review`・FLEET-V2 §4.5）も渡す（担当が判定して人間に説明する段に入ったことを知らせる）。
 fn is_captain_news(event: &storage::TaskEventRecord) -> bool {
     match event.kind.as_str() {
         "human_send"
         | "task_created"
         | "proposal_approved"
         | "proposal_rejected"
-        | super::captain_proposals::PROPOSAL_ROW_FAILED_EVENT => true,
+        | super::captain_proposals::PROPOSAL_ROW_FAILED_EVENT
+        | super::ai_review::AI_REVIEW_EVENT => true,
         "phase_changed" => {
             let payload: serde_json::Value =
                 serde_json::from_str(&event.payload).unwrap_or_default();
@@ -144,6 +146,15 @@ fn captain_event_line(event: &storage::RepositoryEvent) -> String {
             "skipped" => titles("skipped"),
         ),
         "proposal_rejected" => i18n::t!("captain.line_rejected"),
+        super::ai_review::AI_REVIEW_EVENT => super::ai_review::ai_review_result_line(
+            &text("verdict"),
+            payload
+                .get("findings")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|count| usize::try_from(count).ok())
+                .unwrap_or_default(),
+            &text("reviewer"),
+        ),
         super::captain_proposals::PROPOSAL_ROW_FAILED_EVENT => {
             // 理由は 1 行目だけ・長さも抑える（全文は fleet_events の payload にある）。
             let reason: String = text("reason")
