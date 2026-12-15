@@ -8983,7 +8983,14 @@ PYEOF"#;
                 let chat_permission = connector_decision
                     .or_else(|| Self::chat_permission(thread, kind, &paths))
                     .or_else(|| {
-                        Self::seat_permission(thread, kind, &title, &tool_call_id, mcp_tool)
+                        Self::seat_permission(
+                            thread,
+                            kind,
+                            &title,
+                            &tool_call_id,
+                            raw_input.as_deref(),
+                            mcp_tool,
+                        )
                     });
                 // checkpoint は**書かれる前**にここで切る（M12-2）。手動でも自動 Allow でも一本道。
                 // 変更前内容は**常にディスクから全文を読む**。diff の old_text は Edit ツールだと
@@ -17829,7 +17836,7 @@ PYEOF"#;
             ] {
                 assert!(
                     matches!(
-                        AgentPanel::seat_permission(thread, Some(kind), title, "id", false),
+                        AgentPanel::seat_permission(thread, Some(kind), title, "id", None, false),
                         Some(chat::ChatPermission::Deny { .. })
                     ),
                     "{title} を断る"
@@ -17841,10 +17848,35 @@ PYEOF"#;
                     Some(acp_client::ToolCallKind::Read),
                     "Read src/lib.rs",
                     "id",
+                    None,
                     false
                 ),
                 Some(chat::ChatPermission::Allow)
             ));
+            // Codex はファイルを読むのにも shell を使う。rawInput の実コマンドで、読むだけなら通す。
+            for (command, allowed) in [
+                ("sed -n '1,200p' crates/lib.rs", true),
+                ("rg -n seat_allows crates", true),
+                ("git diff main...HEAD", true),
+                ("rm -rf target", false),
+                ("cat a.txt > b.txt", false),
+            ] {
+                let raw_input =
+                    serde_json::json!({ "command": command, "cwd": "/repo" }).to_string();
+                let decision = AgentPanel::seat_permission(
+                    thread,
+                    Some(acp_client::ToolCallKind::Execute),
+                    "Run command",
+                    "id",
+                    Some(&raw_input),
+                    false,
+                );
+                assert_eq!(
+                    matches!(decision, Some(chat::ChatPermission::Allow)),
+                    allowed,
+                    "{command}"
+                );
+            }
         });
         std::fs::remove_file(settings_path).ok();
     }
