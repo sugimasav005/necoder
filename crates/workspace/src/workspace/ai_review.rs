@@ -4,7 +4,11 @@
 //! - 設定は repo ごとのレビュアーの一覧（`settings_core::AiReviewSetting`）。UI は先頭の 1 つ分だけ
 //! - レビュー担当は同じ Task の worktree（同じ AgentPanel）に足す名前付きのスレッドで、読み取り専用の席に座る
 //!   （書き込み・編集と、読むだけと判定できない shell は断る）。差分は統合先との merge-base から作業ツリーまで（コミット済み + 未コミット + 新規ファイル・necoder が取って渡す）
-//! - 指摘があれば「直させる」で元の担当へ送る（「競合を直させる」と同じ流れ）
+//! - レビューが終わったら、返事（指摘の本文と VERDICT）を Task の担当のスレッドへ自動で送る（作業中なら終わってから
+//!   流れる・スレッドが無ければ立てる）。担当には「各指摘が妥当かをコードと照らして判定し、人間に説明して指示を待つ・
+//!   自分からは直さない」と頼む。直させるかどうかは人間が担当に直接言う
+//! - 結果（LGTM / CHANGES と指摘の件数）は台帳に `ai_review` の 1 行で残し、Captain を起こす
+//! - 人が指摘を開いて聞き返したターン（follow_up）は担当へ送らず、台帳にも残さない
 //!
 //! レビュー担当のターンは Task の phase を動かさない（`notifications.rs` が名前で見分けて素通しする）。
 use crate::workspace::*;
@@ -26,6 +30,8 @@ pub(crate) const AI_REVIEW_SEAT: &str = "ai-review";
 const REVIEW_PATCH_LIMIT: usize = 120 * 1024;
 /// 指摘の有無を見分ける最後の行の頭。
 const VERDICT_PREFIX: &str = "VERDICT:";
+/// 台帳（task_events）の kind: AI Review の結果（payload = verdict・findings・reviewer）。
+pub(crate) const AI_REVIEW_EVENT: &str = "ai_review";
 
 /// Task ごとの AI Review の状態（起動している間だけ）。
 #[derive(Debug, Clone, PartialEq)]
@@ -34,7 +40,7 @@ pub(crate) enum AiReviewState {
     Preparing,
     /// レビュー担当が読んでいる。
     Running,
-    /// 指摘があった（本文）。カードに「直させる」が出る。
+    /// 指摘があった（本文）。カードに「指摘 N 件 · 開く」が出る（本文は Task の担当へもう送ってある）。
     Findings(String),
 }
 
@@ -43,6 +49,16 @@ pub(crate) enum AiReviewState {
 pub(crate) enum ReviewVerdict {
     Lgtm,
     Changes,
+}
+
+impl ReviewVerdict {
+    /// 台帳の payload の綴り（`lgtm` / `changes`）。
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ReviewVerdict::Lgtm => "lgtm",
+            ReviewVerdict::Changes => "changes",
+        }
+    }
 }
 
 /// ▾ で開く設定のポップオーバー（1 枚だけ）。
@@ -218,13 +234,44 @@ pub(crate) fn review_prompt(
     prompt
 }
 
-/// 「直させる」で元の担当へ送る依頼（指摘の本文は翻訳の差し込みに入れず後ろへ足す）。
-pub(crate) fn review_fix_prompt(findings: &str) -> String {
+/// レビューが終わったら Task の担当へ送る依頼（純粋関数）。指摘があれば「各指摘を判定して人間に説明し、指示を待つ・
+/// 自分からは直さない」、無ければ「指摘なしを人間へ一言報告する」。レビュー担当の返事の本文は翻訳の差し込みに
+/// 入れず後ろへ足す（`%{…}` を含んでいても崩れないよう）。
+pub(crate) fn review_handoff_prompt(
+    verdict: ReviewVerdict,
+    findings: usize,
+    reviewer: &str,
+    reply: &str,
+) -> String {
+    let request = match verdict {
+        ReviewVerdict::Lgtm => i18n::t!("fleet.ai_review_handoff_lgtm", "reviewer" => reviewer),
+        ReviewVerdict::Changes => i18n::t!(
+            "fleet.ai_review_handoff_changes",
+            "reviewer" => reviewer,
+            "count" => findings
+        ),
+    };
+    let reply = reply.trim();
+    if reply.is_empty() {
+        return request;
+    }
     format!(
-        "{}\n\n{}",
-        i18n::t!("fleet.ai_review_fix_prompt"),
-        findings.trim()
+        "{request}\n\n{}\n\n{reply}",
+        i18n::t!("fleet.ai_review_handoff_reply_heading")
     )
+}
+
+/// 台帳の `ai_review` の 1 行（ニュースと Captain の wake の本文で同じ物）。`verdict` は台帳の綴り（`lgtm` / `changes`）。
+pub(crate) fn ai_review_result_line(verdict: &str, findings: usize, reviewer: &str) -> String {
+    if verdict == ReviewVerdict::Lgtm.as_str() {
+        i18n::t!("fleet.ai_review_line_lgtm", "reviewer" => reviewer)
+    } else {
+        i18n::t!(
+            "fleet.ai_review_line_changes",
+            "reviewer" => reviewer,
+            "count" => findings
+        )
+    }
 }
 
 /// 読み取り専用の席の決まり（MCP は渡さない・読む / 探す / 考える / fetch だけ）。
@@ -488,58 +535,146 @@ impl Workspace {
             self.push_toast(i18n::t!("fleet.ai_review_stopped").into(), accent, cx);
             return;
         }
-        let reply = {
+        let (reviewer, reply) = {
             let read = panel.read(cx);
-            read.seat_thread(AI_REVIEW_SEAT)
-                .and_then(|thread| read.last_agent_reply(thread))
-                .unwrap_or_default()
+            let thread = read.seat_thread(AI_REVIEW_SEAT);
+            (
+                thread
+                    .and_then(|thread| read.thread_name(thread))
+                    .map(|name| name.to_string())
+                    .unwrap_or_else(|| i18n::t!("fleet.ai_review_thread")),
+                thread
+                    .and_then(|thread| read.last_agent_reply(thread))
+                    .unwrap_or_default(),
+            )
         };
+        self.conclude_ai_review(session_index, space, follow_up, &reviewer, reply, cx);
+    }
+
+    /// レビュー担当の返事を見分けて片付ける。necoder が頼んだレビュー（`follow_up` が偽）なら、結果を台帳に 1 行残して
+    /// Captain を起こし、返事を Task の担当へ判定を頼む文面つきで送る。聞き返しのターンは `VERDICT:` の行があれば
+    /// カードの指摘を差し替えるだけ（担当へは送らない・台帳にも残さない）。
+    fn conclude_ai_review(
+        &mut self,
+        session_index: usize,
+        space: SpaceId,
+        follow_up: bool,
+        reviewer: &str,
+        reply: String,
+        cx: &mut Context<Self>,
+    ) {
         if follow_up && !has_verdict_line(&reply) {
             return;
         }
-        match parse_review_verdict(&reply) {
+        let verdict = parse_review_verdict(&reply);
+        let findings = match verdict {
+            ReviewVerdict::Lgtm => 0,
+            ReviewVerdict::Changes => count_findings(&reply),
+        };
+        match verdict {
             ReviewVerdict::Lgtm => {
                 self.chrome.ai_reviews.remove(&space);
-                self.push_toast(i18n::t!("fleet.ai_review_clean").into(), accent, cx);
             }
             ReviewVerdict::Changes => {
                 self.chrome
                     .ai_reviews
-                    .insert(space, AiReviewState::Findings(reply));
-                self.push_toast(i18n::t!("fleet.ai_review_findings").into(), accent, cx);
+                    .insert(space, AiReviewState::Findings(reply.clone()));
             }
         }
+        let accent = self.accent();
+        if follow_up {
+            let toast = match verdict {
+                ReviewVerdict::Lgtm => i18n::t!("fleet.ai_review_clean"),
+                ReviewVerdict::Changes => {
+                    i18n::t!("fleet.ai_review_findings_updated", "count" => findings)
+                }
+            };
+            self.push_toast(toast.into(), accent, cx);
+            cx.notify();
+            return;
+        }
+        self.record_ai_review_result(session_index, verdict, findings, reviewer, cx);
+        let prompt = review_handoff_prompt(verdict, findings, reviewer, &reply);
+        self.hand_ai_review_to_owner(session_index, prompt, cx);
+        let toast = match verdict {
+            ReviewVerdict::Lgtm => i18n::t!("fleet.ai_review_clean_sent"),
+            ReviewVerdict::Changes => i18n::t!("fleet.ai_review_findings_sent", "count" => findings),
+        };
+        self.push_toast(toast.into(), accent, cx);
         cx.notify();
     }
 
-    /// 「直させる」: 指摘を元の担当のスレッドへ人間の発話として送る（作業中なら終わってから流れる・
-    /// スレッドが無ければ立てる）。送ったら覚えを消す。
-    pub(crate) fn ask_task_to_address_review(&mut self, space: SpaceId, cx: &mut Context<Self>) {
-        let Some(index) = self.session_index_for_space(&space) else {
-            return;
-        };
-        let Some(AiReviewState::Findings(findings)) = self.chrome.ai_reviews.get(&space).cloned()
-        else {
-            return;
-        };
-        self.chrome.ai_reviews.remove(&space);
-        let prompt = review_fix_prompt(&findings);
+    /// レビューの結果を Task の担当のスレッドへ送る（人間の発話の形・作業中なら終わってから流れる・
+    /// スレッドが無ければ立てる）。表示中のタブは奪わない。人の発話ではないので台帳の `human_send` にはしない
+    /// （`notifications.rs` が `chrome.ai_review_handoffs` で見分ける）。
+    fn hand_ai_review_to_owner(&mut self, index: usize, prompt: String, cx: &mut Context<Self>) {
         let sent = match self.review_owner_thread(index, cx) {
             Some((panel, thread)) => {
-                self.project_sessions.sessions[index].agent_panel = panel.clone();
-                panel.update(cx, |panel, cx| {
-                    panel.select_thread(thread, cx);
+                self.chrome.ai_review_handoffs.insert(prompt.clone());
+                let sent = panel.update(cx, |panel, cx| {
                     panel.send_user_prompt_to(thread, prompt.clone(), cx)
-                })
+                });
+                if !sent {
+                    self.chrome.ai_review_handoffs.remove(&prompt);
+                }
+                sent
             }
             None => false,
         };
         if !sent {
             self.ipc_spawn_into(index, None, Some(prompt), cx);
         }
-        let accent = self.accent();
-        self.push_toast(i18n::t!("fleet.ai_review_fix_sent").into(), accent, cx);
-        cx.notify();
+    }
+
+    /// AI Review の結果を台帳（`ai_review`）に 1 行残し、ニュースに載せ、書けたら Captain を起こす。
+    fn record_ai_review_result(
+        &mut self,
+        index: usize,
+        verdict: ReviewVerdict,
+        findings: usize,
+        reviewer: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(slot) = self.project_sessions.projects.get(index) else {
+            return;
+        };
+        let id = slot.task_space.id.0.clone();
+        let repository = slot.repository_key().to_string();
+        let (color, title) = (slot.color, slot.task_space.title.clone());
+        let line = ai_review_result_line(verdict.as_str(), findings, reviewer);
+        self.push_news(
+            NewsKind::Digest,
+            color,
+            title,
+            line.into(),
+            Some(SpaceId(id.clone())),
+        );
+        let Some(storage) = self.persistence.storage.clone() else {
+            return;
+        };
+        let payload = serde_json::json!({
+            "verdict": verdict.as_str(),
+            "findings": findings,
+            "reviewer": reviewer,
+        })
+        .to_string();
+        cx.spawn(async move |workspace, cx| {
+            let written = cx
+                .background_executor()
+                .spawn(async move { storage.append_task_event(&id, AI_REVIEW_EVENT, &payload) })
+                .await;
+            if let Err(error) = written {
+                eprintln!("AI Review の結果を台帳に書けない: {error:#}");
+                return;
+            }
+            // 書けてから起こす（先に起こすと未読に入らない）。Err = 窓が閉じた（起こす先が無い）。
+            if let Err(error) = workspace.update(cx, |workspace, cx| {
+                workspace.request_captain_wake(&repository, cx);
+            }) {
+                eprintln!("AI Review の結果の後に窓が無い: {error:#}");
+            }
+        })
+        .detach();
     }
 
     /// 「指摘 N 件 · 開く」: レビュー担当のスレッドを前面に出す（指摘の全文はそのスレッドの会話に残っていて、そこで
@@ -667,7 +802,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// カード見出しの `AI Review │ ▾`（+ 指摘があれば「直させる」）。review_ready / merge_ready のフォーカス中のカードだけが呼ぶ。
+    /// カード見出しの `AI Review │ ▾`（+ 指摘があれば「指摘 N 件 · 開く」）。review_ready / merge_ready のフォーカス中のカードだけが呼ぶ。
     /// オレンジの面で目立たせるのは review_ready（`emphasized`）だけ。merge_ready は控えめな枠のボタン。
     pub(super) fn render_ai_review_buttons(
         &self,
@@ -713,7 +848,7 @@ impl Workspace {
         };
         let start_space = space.clone();
         let menu_space = space.clone();
-        let open_space = space.clone();
+        let open_space = space;
         let split = div()
             .id(("ai-review-split", index))
             .flex_none()
@@ -788,32 +923,6 @@ impl Workspace {
             .child(split)
             .when_some(findings, |group, count| {
                 group
-                    .child(
-                        div()
-                            .id(("ai-review-fix", index))
-                            .flex_none()
-                            .h(px(18.))
-                            .px(px(6.))
-                            .flex()
-                            .items_center()
-                            .whitespace_nowrap()
-                            .border_1()
-                            .border_color(border)
-                            .rounded(px(4.))
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(fg0)
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(bg2))
-                            .child(SharedString::from(i18n::t!("fleet.ai_review_fix")))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.ask_task_to_address_review(space.clone(), cx);
-                                }),
-                            ),
-                    )
                     .child(
                         div()
                             .id(("ai-review-open", index))
@@ -1215,10 +1324,159 @@ mod tests {
         );
     }
 
+    /// 担当へ送る文面: 指摘があれば「判定して人間に説明し、指示を待つ・自分からは直さない」と頼み、返事の全文を
+    /// 後ろに付ける（差し込みに通さない）。指摘が無ければ「一言報告」を頼む。どちらも「直して」とは頼まない。
     #[test]
-    fn the_fix_prompt_ends_with_the_findings() {
-        let prompt = review_fix_prompt("- a.rs:3 境界\nVERDICT: CHANGES\n");
-        assert!(prompt.ends_with("- a.rs:3 境界\nVERDICT: CHANGES"));
+    fn the_handoff_prompt_asks_the_owner_to_judge_and_explain_without_fixing() {
+        let reply = "- a.rs:3 境界 %{count}\nVERDICT: CHANGES\n";
+        let changes =
+            review_handoff_prompt(ReviewVerdict::Changes, 1, "AI Review（Codex）", reply);
+        assert!(
+            matches_template(&changes, "fleet.ai_review_handoff_changes"),
+            "{changes}"
+        );
+        assert!(changes.contains("AI Review（Codex）"), "{changes}");
+        // 文面そのもの（ロケールに依らず ja で確かめる）: 判定・説明・指示待ち・直さない。「直して」とは頼まない。
+        let ja = i18n::translate_in("ja", "fleet.ai_review_handoff_changes").expect("ja");
+        for phrase in ["判定", "人間に説明", "指示を待って", "まだ直さないでください"] {
+            assert!(ja.contains(phrase), "{phrase}: {ja}");
+        }
+        assert!(!ja.contains("直してコミット"), "{ja}");
+        assert!(
+            changes.ends_with("- a.rs:3 境界 %{count}\nVERDICT: CHANGES"),
+            "返事の全文を差し込みに通さず後ろへ: {changes}"
+        );
+        let lgtm = review_handoff_prompt(
+            ReviewVerdict::Lgtm,
+            0,
+            "AI Review（Codex）",
+            "問題なし\nVERDICT: LGTM",
+        );
+        assert!(
+            matches_template(&lgtm, "fleet.ai_review_handoff_lgtm"),
+            "{lgtm}"
+        );
+        assert!(lgtm.ends_with("VERDICT: LGTM"), "{lgtm}");
+        let ja = i18n::translate_in("ja", "fleet.ai_review_handoff_lgtm").expect("ja");
+        assert!(ja.contains("指摘はありませんでした") && ja.contains("一言"), "{ja}");
+    }
+
+    /// 台帳の `ai_review` は Captain へ渡す出来事で、LGTM / CHANGES と件数が 1 行で読める。
+    #[test]
+    fn the_ai_review_ledger_line_reaches_the_captain() {
+        let event = |payload: &str| storage::RepositoryEvent {
+            event: storage::TaskEventRecord {
+                id: 7,
+                task_id: "space-x".to_string(),
+                kind: AI_REVIEW_EVENT.to_string(),
+                payload: payload.to_string(),
+                created_at: 1,
+            },
+            title: Some("境界の修正".to_string()),
+        };
+        let lines = super::super::captain::captain_wake_lines(&[
+            event(r#"{"verdict":"changes","findings":3,"reviewer":"AI Review（Codex）"}"#),
+            event(r#"{"verdict":"lgtm","findings":0,"reviewer":"AI Review（Codex）"}"#),
+        ]);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains("space-x")
+                && lines[0].contains("AI Review（Codex）")
+                && lines[0].contains('3')
+                && matches_template(&lines[0], "fleet.ai_review_line_changes"),
+            "{lines:?}"
+        );
+        assert!(
+            matches_template(&lines[1], "fleet.ai_review_line_lgtm"),
+            "{lines:?}"
+        );
+    }
+
+    /// `text` がどれかのロケールの `key` の文面でできているか（差し込み `%{…}` の間の文字が順に全部ある）。
+    /// 共有のロケールはほかの試験が並列で替えるので、今のロケールの `t!` と突き合わせない。
+    fn matches_template(text: &str, key: &str) -> bool {
+        i18n::available_locales().into_iter().any(|locale| {
+            let Some(template) = i18n::translate_in(locale, key) else {
+                return false;
+            };
+            let mut rest = text;
+            template
+                .split("%{")
+                .map(|piece| piece.split_once('}').map_or(piece, |(_, literal)| literal))
+                .all(|literal| match rest.find(literal) {
+                    Some(position) => {
+                        rest = &rest[position + literal.len()..];
+                        true
+                    }
+                    None => false,
+                })
+        })
+    }
+
+    const CHANGES_REPLY: &str =
+        "- task_change.rs:1 名前が曖昧\n- a.txt:2 末尾の改行\nVERDICT: CHANGES";
+
+    /// レビュー担当の返事が来たことにする（エージェントを起こさずに `finish_ai_review` の後半を通す）。
+    /// `follow_up` でなければ、necoder が頼んだレビューが走っている状態から。
+    fn conclude(
+        workspace: &Entity<Workspace>,
+        space: &SpaceId,
+        follow_up: bool,
+        reply: &str,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        workspace.update_in(cx, |workspace, _window, cx| {
+            if !follow_up {
+                workspace
+                    .chrome
+                    .ai_reviews
+                    .insert(space.clone(), AiReviewState::Running);
+            }
+            let index = workspace.session_index_for_space(space).expect("Task");
+            workspace.conclude_ai_review(
+                index,
+                space.clone(),
+                follow_up,
+                "AI Review（Codex）",
+                reply.to_string(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    /// Task の担当（席の無いスレッド）へ届いた AI Review の結果（人の発話の行・送信待ちを含む）。
+    fn owner_prompts(workspace: &Workspace, space: &SpaceId, cx: &App) -> Vec<String> {
+        let index = workspace.session_index_for_space(space).expect("Task");
+        workspace.project_sessions.sessions[index]
+            .fleet_agents
+            .iter()
+            .flat_map(|panel| {
+                let read = panel.read(cx);
+                (0..read.thread_count())
+                    .filter(|thread| read.thread_seat(*thread).is_none())
+                    .flat_map(|thread| {
+                        read.transcript_lines(thread, 200)
+                            .into_iter()
+                            .filter(|(bullet, _)| bullet.as_ref() == "▸")
+                            .map(|(_, text)| text.to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|text| text.contains("VERDICT:"))
+            .collect()
+    }
+
+    /// 台帳の `ai_review` の payload（古い順）。
+    fn ai_review_events(storage: &storage::Storage, space: &SpaceId) -> Vec<String> {
+        storage
+            .load_task_events(&space.0)
+            .expect("台帳を読める")
+            .into_iter()
+            .filter(|event| event.kind == AI_REVIEW_EVENT)
+            .map(|event| event.payload)
+            .collect()
     }
 
     #[test]
@@ -1233,9 +1491,10 @@ mod tests {
     /// 統合先との merge-base から Task ブランチまでの差分（統合先の後のコミットは含まない）を受け取る。
     /// ▾ で保存した設定（エージェント・モデル・追加の指示）は repo ごとに残り、左ボタンにそのまま効く。
     /// レビュー担当のターン（ここではエージェントが無いので失敗）は Task の phase を動かさない。
-    /// 指摘があれば「直させる」で元の担当へ届く。
+    /// 終わったら結果（CHANGES / LGTM）が判定を頼む文面つきで元の担当へ自動で届き、台帳に 1 行残る。
+    /// 聞き返しのターンでは送らない。
     #[gpui::test]
-    fn an_ai_review_reads_committed_and_uncommitted_changes_read_only_and_can_send_findings_back(
+    fn an_ai_review_reads_changes_read_only_and_hands_the_result_to_the_task_owner(
         cx: &mut gpui::TestAppContext,
     ) {
         let base = std::env::temp_dir().join(format!("necoder_ai_review_{}", std::process::id()));
@@ -1294,8 +1553,18 @@ mod tests {
         )
         .expect("設定を書ける");
         cx.update(|cx| settings::init(Some(settings_path), None, cx));
+        let storage = storage::Storage::open(&base.join("necoder.db")).expect("台帳を開ける");
+        let persistence = crate::persistence::WindowPersistence {
+            storage: Some(storage.clone()),
+            window_id: Some("ai-review".to_string()),
+        };
         let (workspace, cx) = cx.add_window_view(|_, cx| {
-            Workspace::new(vec![repo.clone(), task.clone()], Theme::dark(), None, cx)
+            Workspace::new(
+                vec![repo.clone(), task.clone()],
+                Theme::dark(),
+                Some(persistence),
+                cx,
+            )
         });
         // ▾ で設定を選んで保存する（repo ごと）。
         let (space, repository_id) = workspace.update_in(cx, |workspace, window, cx| {
@@ -1399,15 +1668,12 @@ mod tests {
             );
         });
 
-        // 指摘があれば「直させる」で元の担当へ届く（押した時だけ・送ったら覚えを消す）。
+        // 人が聞き返したターン（`VERDICT:` の行の無い返事・失敗）は指摘を消さない。
         workspace.update_in(cx, |workspace, _window, cx| {
             workspace.chrome.ai_reviews.insert(
                 space.clone(),
-                AiReviewState::Findings(
-                    "- task_change.rs:1 名前が曖昧\nVERDICT: CHANGES".to_string(),
-                ),
+                AiReviewState::Findings("- 前の指摘\nVERDICT: CHANGES".to_string()),
             );
-            // 人が聞き返したターン（`VERDICT:` の行の無い返事・失敗）は指摘を消さない。
             let index = workspace.session_index_for_space(&space).expect("Task");
             let panel = workspace.project_sessions.sessions[index].fleet_agents[0].clone();
             workspace.finish_ai_review(index, &panel, true, None, cx);
@@ -1419,32 +1685,73 @@ mod tests {
                 ),
                 "聞き返しでは指摘が残る"
             );
-            workspace.ask_task_to_address_review(space.clone(), cx);
         });
-        cx.run_until_parked();
+
+        // necoder が頼んだレビューが CHANGES で終わった: 判定を頼む文面つきで担当へ自動で届き、台帳に 1 行残る。
+        conclude(&workspace, &space, false, CHANGES_REPLY, cx);
         workspace.update_in(cx, |workspace, _window, cx| {
             assert!(
-                workspace.chrome.ai_reviews.get(&space).is_none(),
-                "送ったら消す"
+                matches!(
+                    workspace.chrome.ai_reviews.get(&space),
+                    Some(AiReviewState::Findings(reply)) if reply.contains("名前が曖昧")
+                ),
+                "カードの「指摘 N 件 · 開く」は残す"
             );
-            let index = workspace.session_index_for_space(&space).expect("Task");
-            let delivered = workspace.project_sessions.sessions[index]
-                .fleet_agents
-                .iter()
-                .any(|panel| {
-                    let read = panel.read(cx);
-                    (0..read.thread_count()).any(|thread| {
-                        read.thread_seat(thread).is_none()
-                            && read
-                                .transcript_lines(thread, 50)
-                                .iter()
-                                .any(|(bullet, text)| {
-                                    bullet.as_ref() == "▸" && text.contains("名前が曖昧")
-                                })
-                    })
-                });
-            assert!(delivered, "元の担当のスレッドへ指摘が届く");
+            let sent = owner_prompts(workspace, &space, cx);
+            assert_eq!(sent.len(), 1, "担当へ 1 通: {sent:?}");
+            assert!(
+                sent[0].contains("名前が曖昧") && sent[0].contains("VERDICT: CHANGES"),
+                "指摘の本文と VERDICT が届く: {sent:?}"
+            );
+            assert!(
+                matches_template(&sent[0], "fleet.ai_review_handoff_changes"),
+                "判定して説明を頼み、直させない文面: {sent:?}"
+            );
+            assert!(
+                workspace.chrome.ai_review_handoffs.is_empty(),
+                "送った本文の覚えは HumanSend で外れる"
+            );
         });
+        let ledger = ai_review_events(&storage, &space);
+        assert_eq!(ledger.len(), 1, "台帳に 1 行: {ledger:?}");
+        assert!(
+            ledger[0].contains("\"changes\"") && ledger[0].contains("\"findings\":2"),
+            "{ledger:?}"
+        );
+        assert!(
+            !storage
+                .load_task_events(&space.0)
+                .expect("台帳を読める")
+                .iter()
+                .any(|event| event.kind == "human_send"),
+            "自動で送った物は人の発話として残さない"
+        );
+
+        // 聞き返しのターンは `VERDICT:` の行で答え直しても担当へ送らず、台帳にも残さない。
+        conclude(&workspace, &space, true, "見直した\n- 1 つだけ\nVERDICT: CHANGES", cx);
+        workspace.update_in(cx, |workspace, _window, cx| {
+            assert_eq!(owner_prompts(workspace, &space, cx).len(), 1, "増えない");
+            assert!(matches!(
+                workspace.chrome.ai_reviews.get(&space),
+                Some(AiReviewState::Findings(reply)) if reply.contains("1 つだけ")
+            ));
+        });
+        assert_eq!(ai_review_events(&storage, &space).len(), 1);
+
+        // LGTM: 指摘なしを担当へ返し（一言報告を頼む）、台帳にもう 1 行。カードの指摘は消える。
+        conclude(&workspace, &space, false, "問題なし\nVERDICT: LGTM", cx);
+        workspace.update_in(cx, |workspace, _window, cx| {
+            assert!(workspace.chrome.ai_reviews.get(&space).is_none());
+            let sent = owner_prompts(workspace, &space, cx);
+            assert_eq!(sent.len(), 2, "{sent:?}");
+            assert!(
+                matches_template(&sent[1], "fleet.ai_review_handoff_lgtm"),
+                "指摘なしを返して一言報告を頼む: {sent:?}"
+            );
+        });
+        let ledger = ai_review_events(&storage, &space);
+        assert_eq!(ledger.len(), 2, "{ledger:?}");
+        assert!(ledger[1].contains("\"lgtm\""), "{ledger:?}");
         std::fs::remove_dir_all(&base).ok();
     }
 }

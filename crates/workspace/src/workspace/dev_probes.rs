@@ -823,7 +823,7 @@ impl Workspace {
                     cx.notify();
                 }
             }
-            // 選択中の Task に AI Review の指摘を仕込む（「直させる」「指摘 N 件 · 開く」とレビュー担当のタブ名
+            // 選択中の Task に AI Review の指摘を仕込む（「指摘 N 件 · 開く」とレビュー担当のタブ名
             // `AI Review（Codex · GPT-5.5）` の見た目・エージェントには送らない）。
             "ai-review-findings" => {
                 let index = self.project_sessions.active;
