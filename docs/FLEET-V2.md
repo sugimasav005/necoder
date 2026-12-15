@@ -379,7 +379,8 @@ main からは一度も統合できず、どのファイルのせいかも出な
 
 - **入口**: Task カード見出しの split button `AI Review | ▾`（review_ready と merge_ready のフォーカス中のカード・integrated 以降は出さない。
   2026-12-14: コミットすると担当や radar で merge_ready に進んでボタンが消え、使える時が無かったため merge_ready にも出す。
-  オレンジの強調は review_ready だけ・merge_ready はテーマの枠の控えめなボタン）。左 = 設定のまま今すぐ始める。
+  オレンジの強調は review_ready と、AI Review がまだ判定を返していない merge_ready。見終えた merge_ready はテーマの枠の控えめなボタン。
+  2026-12-16: 「衝突を確かめる」で merge_ready に進むと、まだ見ていないのに黒に戻っていたため。作業に戻ると「見ていない」に戻る）。左 = 設定のまま今すぐ始める。
   ▾ = 設定のポップオーバー（エージェント・モデル・追加の指示）。走っている間は左が `AI Review…`（押せない）
 - **設定**（repo ごと・user の settings.json）: `ai_review.<repository_id>.reviewers` = **レビュアーの一覧**
   （`role` 役割名・`agent` エージェントの表示名・`model` モデルの value_id・`prompt` 追加の指示）。将来の役割（セキュリティ

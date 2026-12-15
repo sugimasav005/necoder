@@ -291,6 +291,20 @@ impl AgentPanel {
         cx.notify();
     }
 
+    /// 開発用: スレッドにエージェントの返事を 1 つ足す（workspace のテストで、レビュー担当の返事が届いた所を
+    /// 作る・エージェントには送らない）。
+    #[cfg(debug_assertions)]
+    pub fn debug_push_agent_reply(&mut self, thread_index: usize, text: &str, cx: &mut Context<Self>) {
+        let Some(thread) = self.threads.get_mut(thread_index) else {
+            return;
+        };
+        thread.entries.push(Entry::Agent(text.to_string().into()));
+        if thread_index == self.active {
+            self.reset_transcript_list(true);
+        }
+        cx.notify();
+    }
+
     /// 開発用: スレッドのトークン（文脈の使用量）を直に置く（workspace のテスト・offscreen 撮影用）。
     #[cfg(debug_assertions)]
     pub fn debug_set_thread_tokens(

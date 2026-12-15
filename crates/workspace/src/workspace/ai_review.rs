@@ -304,6 +304,8 @@ impl Workspace {
         self.chrome
             .ai_reviews
             .insert(space.clone(), AiReviewState::Preparing);
+        // 差分を取り始めた時の作業の世代。依頼を送れた時に、このレビューが見た世代として覚える。
+        let epoch = self.task_work_epoch(&space);
         cx.notify();
         cx.spawn(async move |workspace, cx| {
             let fetch_branch = branch.clone();
@@ -329,7 +331,7 @@ impl Workspace {
                 .await;
             // Err = 待っている間に窓が閉じた（送る先が無い）。
             if let Err(error) = workspace.update(cx, |workspace, cx| {
-                workspace.send_ai_review(space, &reviewer, &base, &branch, result, cx);
+                workspace.send_ai_review(space, epoch, &reviewer, &base, &branch, result, cx);
             }) {
                 eprintln!("AI Review: 差分を取った後に窓が無い: {error:#}");
             }
@@ -341,6 +343,7 @@ impl Workspace {
     fn send_ai_review(
         &mut self,
         space: SpaceId,
+        epoch: u64,
         reviewer: &settings::ReviewerSetting,
         base: &str,
         branch: &str,
@@ -437,6 +440,8 @@ impl Workspace {
             self.push_toast(i18n::t!("fleet.ai_review_busy").into(), accent, cx);
             return;
         }
+        // 送れなかった（担当が手一杯など）時は覚えない — 前のレビューの結果を新しい世代で数えないため。
+        self.chrome.ai_review_epochs.insert(space.clone(), epoch);
         self.chrome.ai_reviews.insert(space, AiReviewState::Running);
         self.push_toast(
             SharedString::from(i18n::t!("fleet.ai_review_started", "agent" => agent)),
@@ -496,6 +501,13 @@ impl Workspace {
         };
         if follow_up && !has_verdict_line(&reply) {
             return;
+        }
+        // 判定の行まで返した時だけ「見終えた」と数える（モデルが使えない警告だけの返事などは数えない）。
+        // 数えるのはレビューを始めた時の世代 — その後に作業へ戻っていれば、今の変更はまだ見ていない。
+        if has_verdict_line(&reply) {
+            if let Some(epoch) = self.chrome.ai_review_epochs.get(&space).copied() {
+                self.chrome.ai_reviewed.insert(space.clone(), epoch);
+            }
         }
         match parse_review_verdict(&reply) {
             ReviewVerdict::Lgtm => {
@@ -669,6 +681,25 @@ impl Workspace {
 
     /// カード見出しの `AI Review │ ▾`（+ 指摘があれば「直させる」）。review_ready / merge_ready のフォーカス中のカードだけが呼ぶ。
     /// オレンジの面で目立たせるのは review_ready（`emphasized`）だけ。merge_ready は控えめな枠のボタン。
+    /// カードの AI Review をオレンジで目立たせるか。review_ready は常に（ターンが終わった直後の次の一手）。
+    /// merge_ready は AI Review がまだ判定を返していない時だけ — 「衝突を確かめる」で review_ready から
+    /// merge_ready に進んでも、まだ見ていなければ目立ったまま。見終えたら控えめに戻す（次へ = 統合が主役）。
+    /// それ以外の phase（integrated など）はボタン自体を出さない。
+    pub(super) fn ai_review_emphasized(&self, space: &SpaceId, phase: TaskPhase) -> bool {
+        match phase {
+            TaskPhase::ReviewReady => true,
+            TaskPhase::MergeReady => {
+                self.chrome.ai_reviewed.get(space).copied() != Some(self.task_work_epoch(space))
+            }
+            _ => false,
+        }
+    }
+
+    /// Task の今の作業の世代（作業に戻るたびに進む）。
+    fn task_work_epoch(&self, space: &SpaceId) -> u64 {
+        self.chrome.task_work_epochs.get(space).copied().unwrap_or(0)
+    }
+
     pub(super) fn render_ai_review_buttons(
         &self,
         index: usize,
@@ -689,7 +720,8 @@ impl Workspace {
         let (bg2, border, fg0, fg1) = (theme.bg2, theme.border, theme.fg0, theme.fg1);
         // split button だけはオレンジの面で目立たせる（UI-SPEC §1.3 の許可リスト・両テーマ共通の固定色）。
         // 走っている間は面を薄め、文字はテーマの fg1 に戻す（押せないことが分かるように）。
-        // merge_ready（統合の前の見直し）は強調しない: テーマの枠・面・文字の控えめなボタン。
+        // 強調しない時（merge_ready で AI Review を見終えた後）はテーマの枠・面・文字の控えめなボタン
+        // （どちらにするかは ai_review_emphasized）。
         let (face, face_hover, face_active, edge, ink) = if emphasized {
             (
                 theme_core::color_from_hex(AI_REVIEW_FACE),
@@ -1444,6 +1476,93 @@ mod tests {
                     })
                 });
             assert!(delivered, "元の担当のスレッドへ指摘が届く");
+        });
+
+        // オレンジの強調: 衝突を確かめて merge_ready に進んでも、AI Review がまだ見ていなければ目立ったまま。
+        // レビュー担当の返事が届いた所は、席のスレッドに返事を足してからターンの終わりを流して作る。
+        let review_and_reply = |workspace: &mut Workspace, reply: &str, cx: &mut Context<Workspace>| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            let panel = workspace.project_sessions.sessions[index].fleet_agents[0].clone();
+            panel.update(cx, |panel, cx| {
+                let thread = panel.seat_thread(AI_REVIEW_SEAT).expect("レビュー担当");
+                panel.debug_push_agent_reply(thread, reply, cx);
+            });
+            workspace.finish_ai_review(index, &panel, true, None, cx);
+        };
+        // レビューを依頼した所（差分を取り終えて送った所）。差分の取り方は上で確かめたので、ここは送る段から
+        // 入る（試験ではエージェントが居ないので、待つと依頼がすぐ失敗に変わる＝待たずに同じ更新の中で続ける）。
+        let send_review = |workspace: &mut Workspace, cx: &mut Context<Workspace>| {
+            let epoch = workspace.task_work_epoch(&space);
+            let reviewer = settings::ReviewerSetting::default();
+            let diff = Ok((
+                "base".to_string(),
+                " task_change.rs | 1 +".to_string(),
+                "diff --git a/task_change.rs b/task_change.rs\n+fn task_only() {}\n".to_string(),
+            ));
+            workspace.chrome.ai_reviews.remove(&space);
+            workspace.send_ai_review(space.clone(), epoch, &reviewer, "main", "task/review", diff, cx);
+            assert!(
+                matches!(workspace.chrome.ai_reviews.get(&space), Some(AiReviewState::Running)),
+                "レビューの依頼が送れている"
+            );
+        };
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            for phase in [
+                TaskPhase::Working,
+                TaskPhase::Blocked,
+                TaskPhase::ChangesRequested,
+                TaskPhase::Integrating,
+                TaskPhase::Integrated,
+            ] {
+                assert!(!workspace.ai_review_emphasized(&space, phase), "{phase:?}");
+            }
+            assert!(workspace.ai_review_emphasized(&space, TaskPhase::ReviewReady));
+            assert!(
+                workspace.ai_review_emphasized(&space, TaskPhase::MergeReady),
+                "まだ見ていない merge_ready はオレンジのまま"
+            );
+        });
+
+        // 判定の行の無い返事（モデルが使えない警告だけ等）は、見終えたと数えない。
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, _window, cx| {
+            send_review(workspace, cx);
+            review_and_reply(workspace, "Warning: The model is not supported.", cx);
+            assert!(
+                workspace.ai_review_emphasized(&space, TaskPhase::MergeReady),
+                "判定の無い返事ではオレンジが残る"
+            );
+        });
+
+        // レビューの途中で Task が作業に戻ったら、後から届いた古いレビューの結果では見終えたと数えない。
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, _window, cx| {
+            send_review(workspace, cx);
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.transition_task_space(index, TaskPhase::Working, "test", None, cx);
+            review_and_reply(workspace, "問題なし\nVERDICT: LGTM", cx);
+            assert!(
+                workspace.ai_review_emphasized(&space, TaskPhase::MergeReady),
+                "作業に戻った後の変更はまだ見ていない"
+            );
+        });
+
+        // 今の変更を見て判定まで返したら控えめに戻り、また作業に戻ればオレンジに戻る。
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, _window, cx| {
+            send_review(workspace, cx);
+            review_and_reply(workspace, "問題なし\nVERDICT: LGTM", cx);
+            assert!(
+                !workspace.ai_review_emphasized(&space, TaskPhase::MergeReady),
+                "見終えた merge_ready は控えめ"
+            );
+            assert!(
+                workspace.ai_review_emphasized(&space, TaskPhase::ReviewReady),
+                "review_ready は今までどおり常にオレンジ"
+            );
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.transition_task_space(index, TaskPhase::Working, "test", None, cx);
+            assert!(workspace.ai_review_emphasized(&space, TaskPhase::MergeReady));
         });
         std::fs::remove_dir_all(&base).ok();
     }

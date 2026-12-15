@@ -1638,6 +1638,14 @@ struct ChromeState {
     task_integration_blocked: HashMap<SpaceId, SharedString>,
     /// AI Review の状態（Task ごと・FLEET-V2 §4.5）。指摘があればカードに「直させる」。起動している間だけ。
     ai_reviews: HashMap<SpaceId, ai_review::AiReviewState>,
+    /// Task の作業の世代（Task が作業に戻るたびに 1 進む・無ければ 0）。AI Review がどの変更を見たかの目印。
+    /// 起動している間だけ。
+    task_work_epochs: HashMap<SpaceId, u64>,
+    /// 最後に始めた AI Review が、始めた時の作業の世代（聞き返しも同じレビューの続きとして扱う）。
+    ai_review_epochs: HashMap<SpaceId, u64>,
+    /// AI Review が判定（`VERDICT:` の行）まで返した時の、そのレビューが見た作業の世代。今の世代と同じなら
+    /// 「見終えた」= merge_ready のカードで AI Review を目立たせない。起動している間だけ。
+    ai_reviewed: HashMap<SpaceId, u64>,
     /// AI Review の設定のポップオーバー（カードの ▾・開いている間だけ）。
     ai_review_popover: Option<ai_review::AiReviewPopover>,
     /// 作成中の Task（worktree・準備スクリプトを流している間の行・O20）。作れなかった物は
