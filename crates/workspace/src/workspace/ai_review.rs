@@ -10,7 +10,10 @@
 //! - 結果（LGTM / CHANGES と指摘の件数）は台帳に `ai_review` の 1 行で残し、Captain を起こす
 //! - 人が指摘を開いて聞き返したターン（follow_up）は担当へ送らず、台帳にも残さない
 //!
+//! 2 回目からの依頼には、前回までの経緯（指摘・担当の判定・人間の指示と担当の報告）を入れる（`ai_review_history.rs`）。
+//!
 //! レビュー担当のターンは Task の phase を動かさない（`notifications.rs` が名前で見分けて素通しする）。
+use super::ai_review_history::{history_section, ReviewRound, REVIEW_HISTORY_LIMIT};
 use crate::workspace::*;
 
 /// review_ready の `AI Review │ ▾` の面（オレンジ・UI-SPEC §1.3）。両テーマ共通。
@@ -45,7 +48,8 @@ pub(crate) enum AiReviewState {
 }
 
 /// 返事の最後の行の判定。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum ReviewVerdict {
     Lgtm,
     Changes,
@@ -190,6 +194,7 @@ fn truncate_patch(patch: &str, limit: usize) -> (&str, bool) {
 
 /// レビュー担当へ送る依頼（役割の観点・差分の範囲・返し方 + 追加の指示 + stat + パッチ）。
 /// 差分と追加の指示は翻訳の差し込みに入れない（`%{…}` を含んでいても崩れないよう後ろへ足す）。
+/// `history` = 前回までの経緯。空（1 回目）なら何も足さない。
 pub(crate) fn review_prompt(
     reviewer: &settings::ReviewerSetting,
     base: &str,
@@ -197,6 +202,7 @@ pub(crate) fn review_prompt(
     merge_base: &str,
     stat: &str,
     patch: &str,
+    history: &[ReviewRound],
 ) -> String {
     let focus = if reviewer.role == settings::AI_REVIEW_ROLE_CODE {
         i18n::t!("fleet.ai_review_role_code_focus")
@@ -217,6 +223,12 @@ pub(crate) fn review_prompt(
         prompt.push_str(&i18n::t!("fleet.ai_review_extra_heading"));
         prompt.push('\n');
         prompt.push_str(extra);
+    }
+    if let Some(history) = history_section(history, REVIEW_HISTORY_LIMIT) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&history);
+        prompt.push_str("\n\n");
+        prompt.push_str(&i18n::t!("fleet.ai_review_history_diff_heading"));
     }
     let (patch, truncated) = truncate_patch(patch, REVIEW_PATCH_LIMIT);
     prompt.push_str("\n\n````text\n");
@@ -441,7 +453,8 @@ impl Workspace {
             owner_agent
         };
         let (agent, model) = resolve_reviewer_model(reviewer, &owner_agent, &owner_model);
-        let prompt = review_prompt(reviewer, base, branch, &merge_base, &stat, &patch);
+        let history = self.ai_review_rounds(&space);
+        let prompt = review_prompt(reviewer, base, branch, &merge_base, &stat, &patch, &history);
         let Some(panel) = self.project_sessions.sessions[index]
             .fleet_agents
             .first()
@@ -590,7 +603,7 @@ impl Workspace {
             ReviewVerdict::Changes => {
                 self.chrome
                     .ai_reviews
-                    .insert(space, AiReviewState::Findings(reply.clone()));
+                    .insert(space.clone(), AiReviewState::Findings(reply.clone()));
             }
         }
         let accent = self.accent();
@@ -607,7 +620,13 @@ impl Workspace {
         }
         self.record_ai_review_result(session_index, verdict, findings, reviewer, cx);
         let prompt = review_handoff_prompt(verdict, findings, reviewer, &reply);
-        self.hand_ai_review_to_owner(session_index, prompt, cx);
+        let owner = self.hand_ai_review_to_owner(session_index, prompt.clone(), cx);
+        // 次の AI Review へ渡す経緯。判定の行の無い返事（モデルが使えない警告だけ等）はレビューに数えない。
+        let round = has_verdict_line(&reply).then(|| match verdict {
+            ReviewVerdict::Lgtm => ReviewRound::lgtm(reviewer),
+            ReviewVerdict::Changes => ReviewRound::changes(reviewer, reply.trim(), owner),
+        });
+        self.record_ai_review_round(&space, round, prompt);
         let toast = match verdict {
             ReviewVerdict::Lgtm => i18n::t!("fleet.ai_review_clean_sent"),
             ReviewVerdict::Changes => i18n::t!("fleet.ai_review_findings_sent", "count" => findings),
@@ -618,11 +637,18 @@ impl Workspace {
 
     /// レビューの結果を Task の担当のスレッドへ送る（人間の発話の形・作業中なら終わってから流れる・
     /// スレッドが無ければ立てる）。表示中のタブは奪わない。人の発話ではないので台帳の `human_send` にはしない
-    /// （`notifications.rs` が `chrome.ai_review_handoffs` で見分ける）。
-    fn hand_ai_review_to_owner(&mut self, index: usize, prompt: String, cx: &mut Context<Self>) {
+    /// （`notifications.rs` が `chrome.ai_review_handoffs` で見分ける）。返すのは送った先のスレッドの永続 id。
+    fn hand_ai_review_to_owner(
+        &mut self,
+        index: usize,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
         let space = self.project_sessions.projects.get(index).map(|slot| slot.task_space.id.clone());
+        let mut owner = None;
         let sent = match self.review_owner_thread(index, cx) {
             Some((panel, thread)) => {
+                owner = panel.read(cx).thread_id(thread);
                 self.chrome.ai_review_handoffs.insert(prompt.clone());
                 // 担当が空いていればこの頼みでターンが始まる — そのターンは作業の世代に数えない（判定と説明だけ）。
                 let starts_now = !panel.read(cx).thread_busy(thread);
@@ -643,8 +669,18 @@ impl Workspace {
             None => false,
         };
         if !sent {
-            self.ipc_spawn_into(index, None, Some(prompt), cx);
+            let spawned = self.ipc_spawn_into(index, None, Some(prompt), cx);
+            owner = spawned
+                .get("thread_index")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|thread| usize::try_from(thread).ok())
+                .and_then(|thread| {
+                    self.project_sessions.sessions[index].fleet_agents[0]
+                        .read(cx)
+                        .thread_id(thread)
+                });
         }
+        owner.map(|owner| owner.to_string())
     }
 
     /// AI Review の結果を台帳（`ai_review`）に 1 行残し、ニュースに載せ、書けたら Captain を起こす。
@@ -1331,6 +1367,7 @@ mod tests {
             "0123456789abcdef",
             " 2 files changed\n",
             &patch,
+            &[],
         );
         assert!(prompt.contains("main"));
         assert!(prompt.contains("task/x"));
@@ -1545,6 +1582,204 @@ mod tests {
         assert!(seat.read_only);
         assert!(seat.mcp_servers.is_empty());
         assert!(seat.allowed_tools.is_empty());
+    }
+
+    /// 2 回目からの依頼に、前回までの経緯（指摘・判定と理由・人間の指示と報告）が古い順に入る。1 回目には入らない。
+    /// 人間が答える前は未決。窓を作り直しても残り、続きも書き足せる。別の Task や、同じフォルダに作り直した Task
+    /// には混ざらない。競合を直させるボタンの文は、人間の返事に数えない。
+    #[gpui::test]
+    fn later_reviews_receive_the_history_of_the_same_task(cx: &mut gpui::TestAppContext) {
+        let base = std::env::temp_dir().join(format!("necoder_ai_history_{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(base.join("repo")).expect("作業フォルダを作れる");
+        let base = paths::canonicalize(&base).expect("正規化できる");
+        let repo = base.join("repo");
+        let git = |args: &[&str]| {
+            child_process::command("git")
+                .current_dir(&repo)
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .output()
+                .expect("git を起動できる")
+        };
+        if !git(&["init", "-q", "-b", "main"]).status.success() {
+            return;
+        }
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let roots = ["one", "two"].map(|name| base.join("repo-worktrees").join(name));
+        for (name, root) in ["task/one", "task/two"].iter().zip(&roots) {
+            let added = git(&["worktree", "add", "-q", "-b", name, root.to_str().expect("パス")]);
+            assert!(added.status.success(), "{added:?}");
+        }
+        let settings_path = base.join("settings.json");
+        std::fs::write(&settings_path, r#"{"onboarded":true,"agent_prewarm":false}"#)
+            .expect("設定を書ける");
+        cx.update(|cx| settings::init(Some(settings_path), None, cx));
+        let storage = storage::Storage::open(&base.join("necoder.db")).expect("台帳を開ける");
+        let open_window = |cx: &mut gpui::VisualTestContext| {
+            let sources = vec![repo.clone(), roots[0].clone(), roots[1].clone()];
+            let persistence = crate::persistence::WindowPersistence {
+                storage: Some(storage.clone()),
+                window_id: Some("ai-history".to_string()),
+            };
+            let workspace = cx.update(|_, cx| {
+                cx.new(|cx| Workspace::new(sources, Theme::dark(), Some(persistence), cx))
+            });
+            cx.run_until_parked();
+            workspace.update(cx, |workspace, _| {
+                for session in &mut workspace.project_sessions.sessions {
+                    session._watch = None;
+                    session._watch_pump = None;
+                }
+            });
+            workspace
+        };
+        let cx = cx.add_empty_window();
+        let space_of = |workspace: &Entity<Workspace>, root: &Path, cx: &gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                let slot = workspace
+                    .project_sessions
+                    .projects
+                    .iter()
+                    .find(|slot| slot.worktree.root() == root);
+                slot.expect("Task がレールにある").task_space.id.clone()
+            })
+        };
+        // レビューを頼み、レビュー担当に届いた依頼の全文を返す。
+        let request = |workspace: &Entity<Workspace>, space: &SpaceId, cx: &mut gpui::VisualTestContext| {
+            let prompt = workspace.update_in(cx, |workspace, _window, cx| {
+                let diff = Ok((
+                    "0123456789abc".to_string(),
+                    " cache.rs | 1 +".to_string(),
+                    "diff --git a/cache.rs b/cache.rs\n+fn cache() {}\n".to_string(),
+                ));
+                let reviewer = settings::ReviewerSetting::default();
+                workspace.chrome.ai_reviews.remove(space);
+                workspace.send_ai_review(space.clone(), 0, &reviewer, "main", "task/one", diff, cx);
+                let index = workspace.session_index_for_space(space).expect("Task");
+                let panel = workspace.project_sessions.sessions[index].fleet_agents[0].read(cx);
+                let thread = panel.seat_thread(AI_REVIEW_SEAT).expect("レビュー担当");
+                let sent = panel
+                    .transcript_lines(thread, 200)
+                    .into_iter()
+                    .rfind(|(bullet, _)| bullet.as_ref() == "▸");
+                sent.expect("依頼").1.to_string()
+            });
+            cx.run_until_parked();
+            prompt
+        };
+        // 担当のスレッドの出来事を流す（`reply` が `None` なら人間の送信、あれば走り切ったターン）。
+        let owner_event = |workspace: &Entity<Workspace>,
+                           space: &SpaceId,
+                           prompt: &str,
+                           reply: Option<&str>,
+                           cx: &mut gpui::VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let thread_id = workspace.ai_review_rounds(space).last().expect("回").owner_thread();
+                let thread_id = SharedString::from(thread_id.expect("担当"));
+                let index = workspace.session_index_for_space(space).expect("Task");
+                let panel = workspace.project_sessions.sessions[index].fleet_agents[0].clone();
+                panel.update(cx, |_, cx| {
+                    cx.emit(match reply {
+                        None => agent_panel::PanelEvent::HumanSend {
+                            thread: "担当".into(),
+                            thread_id,
+                            text: prompt.to_string(),
+                        },
+                        Some(reply) => agent_panel::PanelEvent::TurnExchanges {
+                            thread_id,
+                            exchanges: vec![agent_panel::TurnExchange {
+                                prompt: prompt.to_string().into(),
+                                automatic: false,
+                                reply: reply.to_string(),
+                            }],
+                            completed: true,
+                        },
+                    });
+                });
+            });
+            cx.run_until_parked();
+        };
+        let in_order = |text: &str, pieces: &[&str]| {
+            let mut rest = text;
+            for piece in pieces {
+                let position = rest.find(piece).unwrap_or_else(|| panic!("{piece} が無い: {text}"));
+                rest = &rest[position + piece.len()..];
+            }
+        };
+
+        let workspace = open_window(cx);
+        let (one, two) = (
+            space_of(&workspace, &roots[0], cx),
+            space_of(&workspace, &roots[1], cx),
+        );
+        // 1 回目: 経緯の節が無い、今までどおりの文。
+        let first = request(&workspace, &one, cx);
+        assert!(!matches_template(&first, "fleet.ai_review_history_heading"), "{first}");
+
+        conclude(&workspace, &one, false, "1. 境界の誤り\n2. 名前が曖昧\nVERDICT: CHANGES", cx);
+        let handoff = workspace.update(cx, |workspace, cx| {
+            owner_prompts(workspace, &one, cx).pop().expect("担当へ渡した文")
+        });
+        // 判定を渡す前から走っていた作業の報告は、判定ではない。
+        owner_event(&workspace, &one, "先に頼んだこと", Some("関係のない報告"), cx);
+        owner_event(&workspace, &one, &handoff, Some("1 は直すべき。2 は不要: 既存の流儀どおり"), cx);
+        let conflict = "統合先を取り込んで競合を直して";
+        workspace.update(cx, |workspace, _| {
+            workspace.chrome.ai_review_unrelated_prompts.insert(conflict.to_string());
+        });
+        owner_event(&workspace, &one, conflict, None, cx);
+
+        // 人間がまだ答えていない: 判定は入るが未決。中断したレビューは経緯に入らない。
+        let second = request(&workspace, &one, cx);
+        in_order(
+            &second,
+            &["1. 境界の誤り", "2 は不要: 既存の流儀どおり", "diff --git a/cache.rs"],
+        );
+        assert!(matches_template(&second, "fleet.ai_review_history_undecided"), "{second}");
+        assert!(!second.contains("関係のない報告") && !second.contains(conflict), "{second}");
+        workspace.update_in(cx, |workspace, _window, cx| {
+            workspace.chrome.ai_reviews.insert(one.clone(), AiReviewState::Running);
+            let index = workspace.session_index_for_space(&one).expect("Task");
+            let panel = workspace.project_sessions.sessions[index].fleet_agents[0].clone();
+            workspace.finish_ai_review(index, &panel, false, None, cx);
+            assert_eq!(workspace.ai_review_rounds(&one).len(), 1, "中断は数えない");
+        });
+
+        // 窓を作り直した後に人間が答えても、続きとして書き足される。
+        let workspace = open_window(cx);
+        owner_event(&workspace, &one, "1 だけ直して", None, cx);
+        owner_event(&workspace, &one, "1 だけ直して", Some("1 を直した"), cx);
+        let second = request(&workspace, &one, cx);
+        in_order(
+            &second,
+            &["1. 境界の誤り", "2 は不要: 既存の流儀どおり", "1 だけ直して", "1 を直した"],
+        );
+        assert!(!matches_template(&second, "fleet.ai_review_history_undecided"), "{second}");
+
+        // 3 回目: 指摘なしの回はその旨だけ・4 回目まで順に並ぶ。
+        conclude(&workspace, &one, false, "問題なし、と本文\nVERDICT: LGTM", cx);
+        let third = request(&workspace, &one, cx);
+        in_order(&third, &["1 を直した", "VERDICT: LGTM", "diff --git a/cache.rs"]);
+        assert!(!third.contains("問題なし、と本文"), "{third}");
+        conclude(&workspace, &one, false, "- 新しい指摘\nVERDICT: CHANGES", cx);
+        // 判定の行の無い返事（モデルが使えない警告だけ等）は経緯に入らない。
+        conclude(&workspace, &one, false, "Warning: model is not supported", cx);
+
+        // 保存した物だけから作り直しても同じ。別の Task には混ざらない。
+        let workspace = open_window(cx);
+        let fourth = request(&workspace, &one, cx);
+        in_order(&fourth, &["1. 境界の誤り", "VERDICT: LGTM", "- 新しい指摘"]);
+        assert!(!fourth.contains("model is not supported"), "{fourth}");
+        let other = request(&workspace, &two, cx);
+        assert!(!matches_template(&other, "fleet.ai_review_history_heading"), "{other}");
+
+        // 同じフォルダに新しい Task を作ったら、前の Task の経緯は引き継がない。
+        workspace.update(cx, |workspace, _| workspace.forget_ai_review_history(&one));
+        let workspace = open_window(cx);
+        let fresh = request(&workspace, &one, cx);
+        assert!(!matches_template(&fresh, "fleet.ai_review_history_heading"), "{fresh}");
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// 実 git: 左ボタンでレビュー担当が同じ Task の worktree に 1 本増え、読み取り専用の席に座り、

@@ -1036,6 +1036,7 @@ impl Workspace {
         if let Some(auto_branch) = super::task_creation::auto_branch_plan(task, branch) {
             self.chrome.auto_branches.insert(space.clone(), auto_branch);
         }
+        self.forget_ai_review_history(&space);
         self.ensure_task_cell(&space);
         let record = self.apply_task_transition(index, TaskPhase::Planned, None, cx)?;
         Some((index, record, host))

@@ -521,6 +521,8 @@ impl Workspace {
             .and_then(|slot| slot.branch.clone())
             .unwrap_or_else(|| "main".to_string());
         let prompt = conflict_prompt(&base, &paths);
+        // ボタンの定型文は、AI Review の指摘への人間の返事には数えない（FLEET-V2 §4.5）。
+        self.chrome.ai_review_unrelated_prompts.insert(prompt.clone());
         let panel = self.project_sessions.sessions[index].agent_panel.clone();
         let sent = panel.update(cx, |panel, cx| {
             let thread = panel.active_thread();
@@ -528,6 +530,7 @@ impl Workspace {
         });
         // 作業中への遷移は、ターンが始まった所で既存の経路（TurnStarted）が付ける。
         if !sent {
+            self.chrome.ai_review_unrelated_prompts.remove(&prompt);
             self.ipc_spawn_into(index, None, Some(prompt), cx);
         }
         let accent = self.accent();
@@ -618,6 +621,7 @@ impl Workspace {
         // でも親を書く（同じフォルダに前に居た Task の親子を引き継がない）。
         self.project_sessions.projects[index].task_space.parent = parent;
         self.persist_new_task_space(index, cx);
+        self.forget_ai_review_history(&space_id);
         self.transition_task_space(index, TaskPhase::Planned, "task_created", None, cx);
         if let Some(error) = failure {
             // 依頼は送らずに控える（「準備をやり直す」/「飛ばして始める」で送る・O20）。

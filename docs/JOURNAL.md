@@ -4825,3 +4825,20 @@
   - `enabled_agents` は表示名ではなく id（`"claude"`）。Xwayland は `gnome-shell --headless --wayland-display=…` の中で動かせば、使用中の画面に窓を出さずに済む
 - AI Review（Codex）の指摘 2 件を直した（試験 2 本は修正前に失敗）: (1) 通知の Captain 判定を名前から `thread_id` に変え、`PanelEvent::HumanSend` にも `thread_id` を足した。席の名前は固定なので「会話名のままの Captain」は起きないが、普通のスレッドが「Captain」という名前だと、その完了・失敗を Captain の物として扱っていた（以前の版から）。(2) 交代で退いた Captain も旧版では印が DB に無く、現役を閉じて元のエージェントを任命し直すと、復元が退いた会話を席へ戻していた → 退役名（全ロケール・エージェント名は問わない）を候補から外した。退いた後に会話名へ変わった物は名前で見分けられず、残る
 - AI Review（Codex・3 回目）の指摘 2 件のうち 1 件を直した: 席の持ち主を名前で探していたので、再起動の後や予約の付け直し・セッションの開始で、同じ名前（「Captain」）の普通のスレッドへ席が移っていた（足した試験 2 本は修正前に失敗）。持ち主のスレッド id を `seat_threads` に残し、`seat_holder`（座っている物 → 記録の id → 記録が無い旧 DB だけ名前）に 1 本化した。見送り: 退いた後に会話名へ変わった旧版の Captain の自動復帰をやめて選ばせる案 — 現役か退役かは残っている記録で見分けられず、やめると改名された Captain の自動の復帰そのものが失われる（wake では選ぶ画面も出せない）
+
+## 2026-12-16 — 2 回目以降の AI Review に、前回までの経緯を渡す
+- 原因: AI Review は毎回新しい会話で、依頼に入るのは差分・観点・追加の指示だけだった。理由を付けて見送った指摘が次の回でまた出る
+- やったこと（仕様は FLEET-V2 §4.5）:
+  - `workspace/ai_review_history.rs`（新規）: 1 回 = `ReviewRound`（指摘・担当の判定・人間の指示と報告）。依頼の節を組む所（未決・上限・囲み）と、スレッドの出来事から書き足す所
+  - `agent_panel`: `PanelEvent::TurnExchanges`（終わったターンで送った文と返事）と `has_queued_prompt`。`storage`: `ai_review_rounds` の表
+  - 同じフォルダに Task を作り直した時は経緯を消す（＋ Task・Captain の分解案・CLI）
+- 判断:
+  - 担当の文章から却下の一覧を作らず、原文を区切って渡す。判定の書き方は決まっておらず解析は取り違えるうえ、見送りを決めるのは人間
+  - 保存先を `task_events` にしない。`fleet events` と Captain が読む台帳に、指摘や報告の全文が流れ込む
+  - `VERDICT:` の行の無い返事は残さない（「見終えた」と数えないのと同じ線引き・モデルが使えない警告だけの返事がある）
+- 学び/罠:
+  - **`PanelEvent::TurnEnded` を受けた時点で transcript を読むと、次のターンの文を読むことがある**。emit した物が届くのは update を抜けた後で、その前に送信待ちの次の文がもう積まれている。返事が要る受け手は `TurnExchanges` を使う。レビュー担当の返事を読む `finish_ai_review`（`last_agent_reply`）は前からこの形のままで、レビュー中にレビュー担当へ文を積むと空の返事になりうる（今回は直していない）
+  - `persist_new_task_space` は新規作成以外（`update_repository_id`）からも呼ばれる。「新しい Task の時だけ」の処理をそこに置かない
+  - スマホからの送信は `HumanSend` を出さない（台帳にも載らない）。経緯には `remote_control.rs` から直接足した
+- 検証: `cargo test -p workspace -p agent_panel -p storage -p i18n` は、既知の不安定な試験 `approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it` を除いて失敗 0（この試験だけを交互に 40 回ずつ走らせて、変更前 3 回・変更後 2 回落ちた。文面は同じ `Detected activity on thread "blocking-N"`）。実エージェント・実画面・スマホ実機・mac / Windows では確かめていない
+- 次: 実際の Task で 2 回以上レビューし、見送った指摘が繰り返されないかを見る

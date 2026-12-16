@@ -934,6 +934,14 @@ pub enum PanelEvent {
         message: SharedString,
         muted: bool,
     },
+    /// 終わったターンの中身（送った文と、それへの返事の全文）。`TurnEnded` / `TurnFailed` の直前に出す。
+    /// 受け手が動く時には送信待ちの次の文がもう transcript に積まれていることがあるので、後から読まずに
+    /// ここで渡す。`completed` = 最後まで走り切った（中断・失敗・ログイン切れは偽）。
+    TurnExchanges {
+        thread_id: SharedString,
+        exchanges: Vec<TurnExchange>,
+        completed: bool,
+    },
     /// 権限待ちで停止中（裏の窓でも気づけるように）。`title` = 何の許可か（digest 素材・P1）。
     /// `thread_index` = このパネル内でのスレッド添字（右下トーストのクリックで当該タブへ飛ぶのに使う）。
     PermissionWaiting {
@@ -1004,6 +1012,17 @@ pub enum PanelEvent {
     SettingsSaveFailed {
         message: SharedString,
     },
+}
+
+/// 1 ターンの中の、送った文 1 つとその返事（[`PanelEvent::TurnExchanges`]）。途中で差し込んだ文が
+/// あれば 1 ターンに 2 つ以上になる。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnExchange {
+    pub prompt: SharedString,
+    /// necoder の知らせ（[`Entry::AutoPrompt`]）への返事か（人や他の道具が送った文ではない）。
+    pub automatic: bool,
+    /// エージェントの本文（道具の実行を挟んだ分は空行でつなぐ）。無ければ空。
+    pub reply: String,
 }
 
 /// ターンの終わり方（`PanelEvent::TurnEnded`・O12）。OS 通知の言い方を分ける。
@@ -1291,6 +1310,8 @@ struct Thread {
     pending_elicitation: Option<PendingElicitation>,
     /// 永続化済みの entries 数（TurnEnded 時にここから先を DB へ追記・M12-1）。
     persisted_entries: usize,
+    /// 今の（終わっていれば最後の）ターンを始めた文の、entries での位置。
+    turn_entry_start: usize,
     /// このスレッドが（承認済み編集で）触ったファイル（色リンク・M12-4）。
     touched_files: Vec<std::path::PathBuf>,
     /// エージェントの実行プラン（`SessionUpdate::Plan` の最新全量・M12-9）。
@@ -1400,6 +1421,33 @@ struct Thread {
 }
 
 impl Thread {
+    /// 今の（終わっていれば最後の）ターンで送った文と、それぞれへの返事。
+    fn turn_exchanges(&self) -> Vec<TurnExchange> {
+        let mut exchanges: Vec<TurnExchange> = Vec::new();
+        for entry in self.entries.iter().skip(self.turn_entry_start) {
+            let (prompt, automatic) = match entry {
+                Entry::User(text) => (text.clone(), false),
+                Entry::AutoPrompt(auto) => (auto.text.clone(), true),
+                Entry::Agent(text) => {
+                    if let Some(exchange) = exchanges.last_mut() {
+                        if !exchange.reply.is_empty() {
+                            exchange.reply.push_str("\n\n");
+                        }
+                        exchange.reply.push_str(text);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            exchanges.push(TurnExchange {
+                prompt,
+                automatic,
+                reply: String::new(),
+            });
+        }
+        exchanges
+    }
+
     /// 応答を待っていた差し込みを送信待ちの先頭へ戻す。セッションが終わった・立て直した＝もう応答は
     /// 来ない（文は届いたか分からないが、失うよりは送り直す側に倒す）。
     fn requeue_pending_steer(&mut self) {
@@ -1469,6 +1517,7 @@ impl Thread {
             pending_permission: None,
             pending_elicitation: None,
             persisted_entries: 0,
+            turn_entry_start: 0,
             touched_files: Vec::new(),
             plan: Vec::new(),
             name_is_custom: false,
@@ -3893,6 +3942,19 @@ PYEOF"#;
         self.thread_index_by_id(thread_id)
     }
 
+    /// その文が、まだ届いていない送信待ち（差し込みの応答待ちを含む）に居るか。
+    pub fn has_queued_prompt(&self, thread_id: &str, prompt: &str) -> bool {
+        self.thread_index_by_id(thread_id)
+            .and_then(|index| self.threads.get(index))
+            .is_some_and(|thread| {
+                thread.queued_prompts.iter().any(|queued| queued == prompt)
+                    || thread
+                        .steering
+                        .as_ref()
+                        .is_some_and(|steer| steer.prompt == prompt)
+            })
+    }
+
     /// 永続 id のスレッドの色（通知の履歴が行の印に使う・O13）。閉じられていれば None。
     pub fn thread_color_by_id(&self, thread_id: &str) -> Option<Hsla> {
         self.thread_index_by_id(thread_id)
@@ -5470,6 +5532,11 @@ PYEOF"#;
             None
         };
         if let Some((thread, thread_id, color, muted)) = abandoned {
+            cx.emit(PanelEvent::TurnExchanges {
+                thread_id: thread_id.clone(),
+                exchanges: self.threads[thread_index].turn_exchanges(),
+                completed: false,
+            });
             cx.emit(PanelEvent::TurnFailed {
                 thread,
                 thread_id,
@@ -7992,6 +8059,7 @@ PYEOF"#;
                 Some(auto) => Entry::AutoPrompt(auto),
                 None => Entry::User(user_entry_text(&prompt, &image_paths)),
             });
+            thread.turn_entry_start = thread.entries.len() - 1;
             // 画像は**その 1 通だけ**に添える（パスの添付と違って毎ターン送り直すと重い）。
             thread.context.retain(|path| !image_paths.contains(path));
             thread.running = true;
@@ -8660,6 +8728,7 @@ PYEOF"#;
             AgentEvent::HistoryReplayed { items, omitted } => {
                 if std::mem::take(&mut thread.replay_pending) {
                     let mut entries = history::entries_from_replay(items, omitted);
+                    thread.turn_entry_start += entries.len(); // 前に積む分だけずれる
                     entries.append(&mut thread.entries);
                     thread.entries = entries;
                     thread.last_prompt = last_prompt_from_entries(&thread.entries);
@@ -9342,6 +9411,11 @@ PYEOF"#;
                         i18n::t!("agent.done_touched", "elapsed" => elapsed, "n" => thread.touched_files.len()),
                     ),
                 };
+                cx.emit(PanelEvent::TurnExchanges {
+                    thread_id: SharedString::from(thread.id.clone()),
+                    exchanges: thread.turn_exchanges(),
+                    completed: turn_succeeded,
+                });
                 cx.emit(PanelEvent::TurnEnded {
                     thread: thread.name.clone(),
                     thread_id: SharedString::from(thread.id.clone()),
@@ -9829,6 +9903,11 @@ PYEOF"#;
             None
         };
         if let Some((thread, thread_id, color, muted)) = failed {
+            cx.emit(PanelEvent::TurnExchanges {
+                thread_id: thread_id.clone(),
+                exchanges: self.threads[thread_index].turn_exchanges(),
+                completed: false,
+            });
             cx.emit(PanelEvent::TurnFailed {
                 thread,
                 thread_id,
@@ -15513,6 +15592,7 @@ fn seed_threads() -> Vec<Thread> {
     let rope = Thread {
         id: new_thread_id(),
         persisted_entries: 0,
+        turn_entry_start: 0,
         touched_files: Vec::new(),
         plan: Vec::new(),
         name_is_custom: false,
@@ -16905,6 +16985,50 @@ PYEOF"#;
                 "無いスレッドは false"
             );
         });
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    /// 終わったターンの中身は、その後で送信待ちが流れても取り違えない。前のターンの返事も混ざらない。
+    #[gpui::test]
+    fn finished_turns_report_their_own_prompts_and_replies(cx: &mut gpui::TestAppContext) {
+        let (panel, cx, _command_rx, settings_path) =
+            running_thread_with_queue(cx, "exchanges", false, &["次の指示"]);
+        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let recorder = seen.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&panel, move |_panel, event: &PanelEvent, _cx| {
+                if let PanelEvent::TurnExchanges { exchanges, completed, .. } = event {
+                    recorder.borrow_mut().push((exchanges.clone(), *completed));
+                }
+            })
+            .detach();
+        });
+        panel.update(cx, |panel, cx| {
+            let active = panel.active;
+            let thread = &mut panel.threads[active];
+            let thread_id = thread.id.clone();
+            thread.turn_entry_start = thread.entries.len();
+            thread.entries.push(Entry::User("最初の指示".into()));
+            panel.on_event(active, AgentEvent::AgentChunk("最初の返事".into()), cx);
+            assert!(panel.has_queued_prompt(&thread_id, "次の指示"));
+            for reason in [TurnEnd::Completed, TurnEnd::Interrupted] {
+                panel.on_event(active, AgentEvent::TurnEnded { reason }, cx);
+            }
+            assert!(!panel.has_queued_prompt(&thread_id, "次の指示"));
+        });
+        cx.run_until_parked();
+        let exchange = |prompt: &str, reply: &str| TurnExchange {
+            prompt: prompt.to_string().into(),
+            automatic: false,
+            reply: reply.to_string(),
+        };
+        assert_eq!(
+            *seen.borrow(),
+            [
+                (vec![exchange("最初の指示", "最初の返事")], true),
+                (vec![exchange("次の指示", "")], false),
+            ]
+        );
         let _ = std::fs::remove_file(settings_path);
     }
 
