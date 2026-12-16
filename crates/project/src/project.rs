@@ -3099,7 +3099,7 @@ impl FolderOpening {
         let reason = match status.code() {
             Some(0) => return Ok(()),
             Some(2) => "フォルダーが見つからない".to_string(),
-            Some(3) => "フォルダーを開くアプリが見つからない".to_string(),
+            Some(3) => "フォルダーを開くためのコマンドか関連付けが見つからない".to_string(),
             Some(4) => "ファイルマネージャーを起動できない".to_string(),
             _ => format!("xdg-open が失敗（{status}）"),
         };
@@ -3328,9 +3328,9 @@ mod tests {
             FolderOpening::new(command, &folder)
         };
         shell(r#"[ "$#" = 1 ] && [ "$1" = "$EXPECTED" ]"#).run().unwrap();
-        let no_application = shell("exit 3").run().unwrap_err().to_string();
-        assert!(no_application.contains("アプリが見つからない"), "{no_application}");
-        assert!(no_application.contains("空白 と 日本語"), "{no_application}");
+        let no_method = shell("exit 3").run().unwrap_err().to_string();
+        assert!(no_method.contains("コマンドか関連付けが見つからない"), "{no_method}");
+        assert!(no_method.contains("空白 と 日本語"), "{no_method}");
         assert!(shell("exit 4").run().is_err());
         let missing_opener = child_process::command("necoder-no-such-opener");
         assert!(FolderOpening::new(missing_opener, &folder).run().is_err());
