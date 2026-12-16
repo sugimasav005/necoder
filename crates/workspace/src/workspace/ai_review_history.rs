@@ -23,6 +23,23 @@ pub(crate) struct ReviewAnswer {
     instruction: String,
     /// 走り切ったターンの返事（まだ・中断なら `None`）。
     report: Option<String>,
+    /// この文のターンが終わったか（中断・失敗も含む）。DB から読んだ物は、もう走っていない。
+    #[serde(skip, default = "finished_before_restart")]
+    finished: bool,
+}
+
+fn finished_before_restart() -> bool {
+    true
+}
+
+impl ReviewAnswer {
+    fn running(instruction: &str) -> Self {
+        Self {
+            instruction: instruction.to_string(),
+            report: None,
+            finished: false,
+        }
+    }
 }
 
 /// 終わった AI Review 1 回分。
@@ -35,10 +52,19 @@ pub(crate) struct ReviewRound {
     verdict: ReviewVerdict,
     /// レビュー担当の返事の全文（指摘なしなら空）。
     findings: String,
-    /// 結果を渡した担当のスレッドの永続 id。`None` = もう書き足さない。
+    /// 結果を渡した担当のスレッドの永続 id。
     owner_thread: Option<String>,
     judgement: Option<String>,
     answers: Vec<ReviewAnswer>,
+    /// 後のレビュー（判定の行が無く、経緯に残さなかった物）の結果を渡したので、新しい指示はもう足さない。
+    #[serde(default)]
+    closed: bool,
+    /// 結果を担当へ渡した文（この文への返事が判定）。起動している間だけ。
+    #[serde(skip)]
+    handoff: Option<String>,
+    /// 人間が書いたが、まだ担当に届いていない文（送信待ち）。届く前に取り消せるので、届いてから残す。
+    #[serde(skip)]
+    queued: Vec<String>,
 }
 
 impl ReviewRound {
@@ -52,6 +78,9 @@ impl ReviewRound {
             owner_thread: None,
             judgement: None,
             answers: Vec::new(),
+            closed: false,
+            handoff: None,
+            queued: Vec::new(),
         }
     }
 
@@ -76,20 +105,20 @@ impl ReviewRound {
 pub(crate) struct ReviewHistory {
     /// 古い順。
     rounds: Vec<ReviewRound>,
-    /// 最後の回の結果を担当へ渡した文（この文への返事が判定）。起動している間だけ。
-    handoff: Option<String>,
-    /// 人間が書いたが、まだ担当に届いていない文（送信待ち）。届く前に取り消せるので、届いてから残す。
-    queued: Vec<String>,
+    /// 担当に最後に届いた文が人間の指示なら、その `(回, やり取り)`。背景のジョブの知らせへの返事の足し先。
+    reporting: Option<(usize, usize)>,
 }
 
 impl ReviewHistory {
-    /// このスレッドを担当として書き足している最後の回。
+    /// このスレッドへの新しい指示を足す回（最後の回）。
     fn open_round(&self, thread_id: &str) -> Option<usize> {
         let last = self.rounds.len().checked_sub(1)?;
-        (self.rounds[last].owner_thread.as_deref() == Some(thread_id)).then_some(last)
+        let round = &self.rounds[last];
+        (!round.closed && round.owner_thread.as_deref() == Some(thread_id)).then_some(last)
     }
 
-    /// 終わったターンを取り込む。変わった回の添字を返す。
+    /// 終わったターンを取り込む。変わった回の添字を返す。文が届いた順と回が終わった順は入れ替わりうるので、
+    /// 最後の回とは限らず、その文を覚えている回へ書き足す。
     fn absorb(
         &mut self,
         thread_id: &str,
@@ -101,65 +130,86 @@ impl ReviewHistory {
             let reply = Some(exchange.reply.trim())
                 .filter(|reply| completed && !reply.is_empty())
                 .map(str::to_string);
-            let open = self.open_round(thread_id);
+            let reporting = self
+                .reporting
+                .filter(|(round, _)| self.rounds[*round].owner_thread.as_deref() == Some(thread_id));
             if exchange.automatic {
-                // 背景のジョブが終わった知らせなど: 人間に頼まれた作業の続きの報告として足す。
-                let answer = open.and_then(|index| self.rounds[index].answers.last_mut());
-                if let (Some(index), Some(answer), Some(reply)) = (open, answer, reply) {
-                    answer.report = Some(match answer.report.take() {
+                // 背景のジョブが終わった知らせなど。直前に届いた文が人間の指示なら、その続きの報告として足す。
+                if let (Some((round, answer)), Some(reply)) = (reporting, reply) {
+                    let report = &mut self.rounds[round].answers[answer].report;
+                    *report = Some(match report.take() {
                         Some(report) => format!("{report}\n\n{reply}"),
                         None => reply,
                     });
-                    changed.push(index);
+                    changed.push(round);
                 }
                 continue;
             }
-            if let Some(index) = open {
-                let is_handoff = self
-                    .handoff
-                    .as_deref()
-                    .is_some_and(|handoff| same_prompt(&exchange.prompt, handoff));
-                if is_handoff {
-                    if reply.is_some() {
-                        self.rounds[index].judgement = reply;
-                        changed.push(index);
-                    }
-                    continue;
-                }
-                if let Some(position) = self
-                    .queued
-                    .iter()
-                    .position(|queued| same_prompt(&exchange.prompt, queued))
-                {
-                    let instruction = self.queued.remove(position);
-                    self.rounds[index].answers.push(ReviewAnswer {
-                        instruction,
-                        report: None,
-                    });
-                    changed.push(index);
-                }
+            if reporting.is_some() {
+                self.reporting = None;
             }
-            // 次のレビューの結果が先に届いていることもあるので、前の回の指示まで探す。
-            let Some(reply) = reply else { continue };
-            let answered = self.rounds.iter_mut().enumerate().rev().find_map(|(index, round)| {
-                if round.owner_thread.as_deref() != Some(thread_id) {
-                    return None;
+            if let Some(round) = self.round_of_handoff(thread_id, &exchange.prompt) {
+                if reply.is_some() {
+                    self.rounds[round].judgement = reply;
+                    changed.push(round);
                 }
-                let answer = round
-                    .answers
-                    .iter_mut()
-                    .rev()
-                    .find(|answer| same_prompt(&exchange.prompt, &answer.instruction))?;
-                Some((index, answer))
-            });
-            if let Some((index, answer)) = answered {
-                answer.report = Some(reply);
-                changed.push(index);
+                continue;
+            }
+            if let Some((round, answer)) = self.delivered_answer(thread_id, &exchange.prompt) {
+                let delivered = &mut self.rounds[round].answers[answer];
+                delivered.finished = true;
+                if reply.is_some() {
+                    delivered.report = reply;
+                }
+                self.reporting = Some((round, answer));
+                changed.push(round);
             }
         }
         changed.sort_unstable();
         changed.dedup();
         changed
+    }
+
+    /// この文で結果を渡した回。
+    fn round_of_handoff(&self, thread_id: &str, prompt: &str) -> Option<usize> {
+        self.rounds.iter().rposition(|round| {
+            round.owner_thread.as_deref() == Some(thread_id)
+                && round
+                    .handoff
+                    .as_deref()
+                    .is_some_and(|handoff| same_prompt(prompt, handoff))
+        })
+    }
+
+    /// 終わったターンで届いていた人間の指示 `(回, やり取り)`。同じ文が続けて送られていることがあるので、
+    /// 走っていた物 → 送信待ちだった物（ここでやり取りに移す）→ 終わった物（エージェントが自分で続けた
+    /// ターンや送り直し）の順に探す。
+    fn delivered_answer(&mut self, thread_id: &str, prompt: &str) -> Option<(usize, usize)> {
+        let owned = |round: &ReviewRound| round.owner_thread.as_deref() == Some(thread_id);
+        let running = self.rounds.iter().enumerate().find_map(|(index, round)| {
+            let answer = round.answers.iter().position(|answer| {
+                owned(round) && !answer.finished && same_prompt(prompt, &answer.instruction)
+            })?;
+            Some((index, answer))
+        });
+        if running.is_some() {
+            return running;
+        }
+        for (index, round) in self.rounds.iter_mut().enumerate() {
+            let queued = round.queued.iter().position(|queued| same_prompt(prompt, queued));
+            if let Some(position) = queued.filter(|_| owned(round)) {
+                let instruction = round.queued.remove(position);
+                round.answers.push(ReviewAnswer::running(&instruction));
+                return Some((index, round.answers.len() - 1));
+            }
+        }
+        self.rounds.iter().enumerate().rev().find_map(|(index, round)| {
+            let answer = round
+                .answers
+                .iter()
+                .rposition(|answer| owned(round) && same_prompt(prompt, &answer.instruction))?;
+            Some((index, answer))
+        })
     }
 }
 
@@ -332,7 +382,7 @@ impl Workspace {
     }
 
     /// necoder が頼んだ AI Review が終わった。`round` が `None`（判定の行が無い返事）なら経緯には足さない。
-    /// どちらでも担当の次の返事はこの結果へのものなので、前の回への書き足しはここで終える。
+    /// どちらでも、この後に人間が書く指示は前の回へは足さない（前の回に送った文の報告は、後から届いても足す）。
     pub(crate) fn record_ai_review_round(
         &mut self,
         space: &SpaceId,
@@ -340,18 +390,19 @@ impl Workspace {
         handoff: String,
     ) {
         let history = self.ai_review_history_mut(space);
-        history.handoff = Some(handoff);
-        history.queued.clear(); // この結果が出る前に書かれた文は、この結果への返事ではない
         let position = match round {
             Some(round) => {
-                history.rounds.push(round);
+                history.rounds.push(ReviewRound {
+                    handoff: Some(handoff),
+                    ..round
+                });
                 history.rounds.len() - 1
             }
             None => {
                 let Some(last) = history.rounds.last_mut() else {
                     return;
                 };
-                last.owner_thread = None;
+                last.closed = true;
                 history.rounds.len() - 1
             }
         };
@@ -376,13 +427,10 @@ impl Workspace {
             return;
         };
         if queued {
-            history.queued.push(text.to_string());
+            history.rounds[index].queued.push(text.to_string());
             return;
         }
-        history.rounds[index].answers.push(ReviewAnswer {
-            instruction: text.to_string(),
-            report: None,
-        });
+        history.rounds[index].answers.push(ReviewAnswer::running(text));
         self.save_ai_review_round(&space, index);
     }
 
@@ -501,15 +549,32 @@ mod tests {
         }
     }
 
+    fn round(findings: &str, handoff: &str) -> ReviewRound {
+        ReviewRound {
+            handoff: Some(handoff.to_string()),
+            ..ReviewRound::changes("AI Review（Codex）", findings, Some(OWNER.to_string()))
+        }
+    }
+
+    fn notice(reply: &str) -> agent_panel::TurnExchange {
+        agent_panel::TurnExchange {
+            automatic: true,
+            ..exchange("ジョブが終わった", reply)
+        }
+    }
+
+    fn reports(round: &ReviewRound) -> Vec<(&str, Option<&str>)> {
+        round
+            .answers
+            .iter()
+            .map(|answer| (answer.instruction.as_str(), answer.report.as_deref()))
+            .collect()
+    }
+
     fn history(findings: &str) -> ReviewHistory {
         ReviewHistory {
-            rounds: vec![ReviewRound::changes(
-                "AI Review（Codex）",
-                findings,
-                Some(OWNER.to_string()),
-            )],
-            handoff: Some("渡した文".to_string()),
-            queued: Vec::new(),
+            rounds: vec![round(findings, "渡した文")],
+            reporting: None,
         }
     }
 
@@ -517,8 +582,8 @@ mod tests {
         ReviewRound {
             judgement: Some(format!("{findings} の判定")),
             answers: vec![ReviewAnswer {
-                instruction: instruction.to_string(),
                 report: Some(report.to_string()),
+                ..ReviewAnswer::running(instruction)
             }],
             ..ReviewRound::changes("AI Review（Codex）", findings, None)
         }
@@ -549,7 +614,7 @@ mod tests {
     #[test]
     fn queued_and_steered_instructions_are_kept_when_they_are_delivered() {
         let mut history = history("- 指摘");
-        history.queued = vec!["1 だけ直して".to_string(), "取り消した".to_string()];
+        history.rounds[0].queued = vec!["1 だけ直して".to_string(), "取り消した".to_string()];
         history.absorb(
             OWNER,
             &[
@@ -559,22 +624,53 @@ mod tests {
             true,
         );
         assert_eq!(history.rounds[0].judgement.as_deref(), Some("2 は不要"));
-        assert_eq!(
-            history.rounds[0].answers,
-            [ReviewAnswer {
-                instruction: "1 だけ直して".to_string(),
-                report: Some("1 を直した".to_string()),
-            }]
-        );
+        assert_eq!(reports(&history.rounds[0]), [("1 だけ直して", Some("1 を直した"))]);
         // 背景のジョブの知らせへの返事は、頼まれた作業の続きの報告。
-        let notice = agent_panel::TurnExchange {
-            automatic: true,
-            ..exchange("ジョブが終わった", "試験も通った")
-        };
-        history.absorb(OWNER, &[notice], true);
+        history.absorb(OWNER, &[notice("試験も通った")], true);
+        let report = "1 を直した\n\n試験も通った";
+        assert_eq!(reports(&history.rounds[0]), [("1 だけ直して", Some(report))]);
+        // 別の頼みごと（競合を直させる など）の後の知らせは、指示の報告に混ぜない。
+        history.absorb(OWNER, &[exchange("競合を直して", "直した")], true);
+        assert!(history.absorb(OWNER, &[notice("競合の試験が通った")], true).is_empty());
+        assert_eq!(reports(&history.rounds[0]), [("1 だけ直して", Some(report))]);
+    }
+
+    /// 次のレビューが先に終わっても、前の回に渡した文への判定と、送信待ちだった指示は前の回に残る。
+    #[test]
+    fn late_replies_go_back_to_the_round_they_belong_to() {
+        let mut history = history("- 指摘 1");
+        history.rounds[0].queued.push("1 を直して".to_string());
+        history.rounds.push(round("- 指摘 2", "2 回目に渡した文"));
+        history.absorb(OWNER, &[exchange("渡した文", "判定 1")], true);
+        history.absorb(OWNER, &[exchange("1 を直して", "直した")], true);
+        history.absorb(OWNER, &[exchange("2 回目に渡した文", "判定 2")], true);
+        assert_eq!(history.rounds[0].judgement.as_deref(), Some("判定 1"));
+        assert_eq!(reports(&history.rounds[0]), [("1 を直して", Some("直した"))]);
+        assert_eq!(history.rounds[1].judgement.as_deref(), Some("判定 2"));
+        assert!(history.rounds[1].answers.is_empty());
+    }
+
+    /// 同じ文を続けて送っても、報告はそれぞれの文に付く。届く前に取り消した 2 通目は残らない。
+    #[test]
+    fn repeated_instructions_keep_their_own_reports() {
+        let mut history = history("- 指摘");
+        history.rounds[0].answers.push(ReviewAnswer::running("続けて"));
+        history.rounds[0].queued.push("続けて".to_string());
+        history.absorb(OWNER, &[exchange("続けて", "報告 1")], true);
+        assert_eq!(reports(&history.rounds[0]), [("続けて", Some("報告 1"))], "2 通目はまだ");
+        history.absorb(OWNER, &[exchange("続けて", "報告 2")], true);
+        let both = [("続けて", Some("報告 1")), ("続けて", Some("報告 2"))];
+        assert_eq!(reports(&history.rounds[0]), both);
+
+        // 1 通目が中断で終わっていれば、次の同じ文の報告を 1 通目に付けない。
+        let mut history = self::history("- 指摘");
+        history.rounds[0].answers.push(ReviewAnswer::running("続けて"));
+        history.absorb(OWNER, &[exchange("続けて", "途中")], false);
+        history.rounds[0].answers.push(ReviewAnswer::running("続けて"));
+        history.absorb(OWNER, &[exchange("続けて", "報告")], true);
         assert_eq!(
-            history.rounds[0].answers[0].report.as_deref(),
-            Some("1 を直した\n\n試験も通った")
+            reports(&history.rounds[0]),
+            [("続けて", None), ("続けて", Some("報告"))]
         );
     }
 
@@ -585,10 +681,7 @@ mod tests {
         let pending = history_section(&[round.clone()], REVIEW_HISTORY_LIMIT).expect("経緯");
         assert!(says(&pending, "fleet.ai_review_history_undecided"), "{pending}");
         assert!(says(&pending, "fleet.ai_review_history_no_judgement"), "{pending}");
-        round.answers.push(ReviewAnswer {
-            instruction: "OK です".to_string(),
-            report: None,
-        });
+        round.answers.push(ReviewAnswer::running("OK です"));
         let replied = history_section(&[round], REVIEW_HISTORY_LIMIT).expect("経緯");
         assert!(!says(&replied, "fleet.ai_review_history_undecided"), "{replied}");
         assert!(says(&replied, "fleet.ai_review_history_no_report"), "{replied}");

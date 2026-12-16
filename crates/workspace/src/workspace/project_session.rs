@@ -922,6 +922,7 @@ impl Workspace {
                 ai_reviewed: HashMap::new(),
                 ai_review_handoff_turns: std::collections::HashSet::new(),
                 ai_review_handoffs: std::collections::HashSet::new(),
+                ai_review_replies: HashMap::new(),
                 ai_review_history: HashMap::new(),
                 ai_review_unrelated_prompts: std::collections::HashSet::new(),
                 ai_review_popover: None,

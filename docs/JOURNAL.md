@@ -4837,8 +4837,10 @@
   - 保存先を `task_events` にしない。`fleet events` と Captain が読む台帳に、指摘や報告の全文が流れ込む
   - `VERDICT:` の行の無い返事は残さない（「見終えた」と数えないのと同じ線引き・モデルが使えない警告だけの返事がある）
 - 学び/罠:
-  - **`PanelEvent::TurnEnded` を受けた時点で transcript を読むと、次のターンの文を読むことがある**。emit した物が届くのは update を抜けた後で、その前に送信待ちの次の文がもう積まれている。返事が要る受け手は `TurnExchanges` を使う。レビュー担当の返事を読む `finish_ai_review`（`last_agent_reply`）は前からこの形のままで、レビュー中にレビュー担当へ文を積むと空の返事になりうる（今回は直していない）
+  - **`PanelEvent::TurnEnded` を受けた時点で transcript を読むと、次のターンの文を読むことがある**。emit した物が届くのは update を抜けた後で、その前に送信待ちの次の文がもう積まれている。返事が要る受け手は `TurnExchanges` を使う。レビュー担当の返事を読む `finish_ai_review` も前からこの形で、レビュー中に聞き返しを積むと空の返事になっていた（下の AI Review の指摘で直した）
   - `persist_new_task_space` は新規作成以外（`update_repository_id`）からも呼ばれる。「新しい Task の時だけ」の処理をそこに置かない
   - スマホからの送信は `HumanSend` を出さない（台帳にも載らない）。経緯には `remote_control.rs` から直接足した
 - 検証: `cargo test -p workspace -p agent_panel -p storage -p i18n` は、既知の不安定な試験 `approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it` を除いて失敗 0（この試験だけを交互に 40 回ずつ走らせて、変更前 3 回・変更後 2 回落ちた。文面は同じ `Detected activity on thread "blocking-N"`）。実エージェント・実画面・スマホ実機・mac / Windows では確かめていない
 - 次: 実際の Task で 2 回以上レビューし、見送った指摘が繰り返されないかを見る
+- AI Review（Codex）の指摘 4 件を全部直した: (1) レビュー担当の返事を transcript からではなく `TurnExchanges` から取る（聞き返しが送信待ちにあるとレビュー 1 回分が落ちていた）。(2) 渡した文と送信待ちの指示を回ごとに持つ（次のレビューが先に終わると、前の回の判定と送信待ちの指示が消えていた）。(3) 同じ文を続けて送った時、走っていた物 → 送信待ち → 終わった物の順に照合する。(4) 背景のジョブの知らせへの返事は、直前に届いた文が人間の指示だった時だけ報告に足す
+  - 見送り（人間の了承済み）: 送信ごとの ID を送信待ち・差し込みまで通す案と、ジョブを起動元の指示に紐づける案。送信待ちと背景ジョブの作りまで変わる。残る端: 前の作業から走っていたジョブの報告が、後の指示の報告に混ざりうる

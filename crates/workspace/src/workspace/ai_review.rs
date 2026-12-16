@@ -511,6 +511,35 @@ impl Workspace {
         cx.notify();
     }
 
+    /// レビュー担当のターンが終わった時の返事を控える（すぐ後に [`Self::finish_ai_review`] が取り出す）。
+    /// 途中で文が差し込まれていたら、その前後の返事をつなぐ。
+    pub(crate) fn note_ai_review_reply(
+        &mut self,
+        session_index: usize,
+        panel: &Entity<AgentPanel>,
+        thread_id: &str,
+        exchanges: &[agent_panel::TurnExchange],
+        cx: &App,
+    ) {
+        let read = panel.read(cx);
+        let is_reviewer = read
+            .thread_position(thread_id)
+            .is_some_and(|thread| read.seat_thread(AI_REVIEW_SEAT) == Some(thread));
+        let Some(slot) = self.project_sessions.projects.get(session_index) else {
+            return;
+        };
+        if is_reviewer {
+            let replies: Vec<&str> = exchanges
+                .iter()
+                .map(|exchange| exchange.reply.as_str())
+                .filter(|reply| !reply.is_empty())
+                .collect();
+            self.chrome
+                .ai_review_replies
+                .insert(slot.task_space.id.clone(), replies.join("\n\n"));
+        }
+    }
+
     /// レビュー担当のターンが終わった / 失敗した（`notifications.rs` から）。Task の phase は動かさない。
     /// `failure` = 失敗の文（`None` = ターンが終わった・`completed` が偽なら止められた）。
     pub(crate) fn finish_ai_review(
@@ -529,6 +558,7 @@ impl Workspace {
         else {
             return;
         };
+        let noted_reply = self.chrome.ai_review_replies.remove(&space);
         let accent = self.accent();
         // necoder が頼んだレビューのターンか、人が指摘を開いて聞き返したターンか。聞き返しは今の指摘を消さない
         // （`VERDICT:` の行で答え直した時だけ差し替える）。
@@ -561,8 +591,8 @@ impl Workspace {
                     .and_then(|thread| read.thread_name(thread))
                     .map(|name| name.to_string())
                     .unwrap_or_else(|| i18n::t!("fleet.ai_review_thread")),
-                thread
-                    .and_then(|thread| read.last_agent_reply(thread))
+                noted_reply
+                    .or_else(|| read.last_agent_reply(thread?))
                     .unwrap_or_default(),
             )
         };
@@ -1773,6 +1803,42 @@ mod tests {
         assert!(!fourth.contains("model is not supported"), "{fourth}");
         let other = request(&workspace, &two, cx);
         assert!(!matches_template(&other, "fleet.ai_review_history_heading"), "{other}");
+
+        // レビュー担当への聞き返しが送信待ちにあると、ターンの終わりが届く時には次の文が transcript に
+        // 積まれている。それでもレビューの返事を取り損ねない。
+        workspace.update(cx, |workspace, cx| {
+            workspace.chrome.ai_reviews.insert(one.clone(), AiReviewState::Running);
+            let index = workspace.session_index_for_space(&one).expect("Task");
+            let panel = workspace.project_sessions.sessions[index].fleet_agents[0].clone();
+            panel.update(cx, |panel, cx| {
+                let thread = panel.seat_thread(AI_REVIEW_SEAT).expect("レビュー担当");
+                let name = panel.thread_name(thread).expect("名前");
+                let thread_id = panel.thread_id(thread).expect("id");
+                panel.debug_push_agent_reply(thread, "- 取り損ねない指摘\nVERDICT: CHANGES", cx);
+                cx.emit(agent_panel::PanelEvent::TurnExchanges {
+                    thread_id: thread_id.clone(),
+                    exchanges: vec![agent_panel::TurnExchange {
+                        prompt: "レビューの依頼".into(),
+                        automatic: false,
+                        reply: "- 取り損ねない指摘\nVERDICT: CHANGES".to_string(),
+                    }],
+                    completed: true,
+                });
+                cx.emit(agent_panel::PanelEvent::TurnEnded {
+                    thread: name,
+                    thread_id,
+                    color: gpui::black(),
+                    summary: "完了".into(),
+                    digest: None,
+                    outcome: agent_panel::TurnOutcome::Completed,
+                    muted: true,
+                });
+                panel.send_user_prompt_to(thread, "1 はなぜ?".to_string(), cx);
+            });
+        });
+        cx.run_until_parked();
+        let after = request(&workspace, &one, cx);
+        assert!(after.contains("- 取り損ねない指摘"), "{after}");
 
         // 同じフォルダに新しい Task を作ったら、前の Task の経緯は引き継がない。
         workspace.update(cx, |workspace, _| workspace.forget_ai_review_history(&one));

@@ -132,7 +132,10 @@ impl Workspace {
                 thread_id,
                 exchanges,
                 completed,
-            } => self.note_ai_review_exchanges(session_index, thread_id, exchanges, *completed),
+            } => {
+                self.note_ai_review_reply(session_index, &panel, thread_id, exchanges, cx);
+                self.note_ai_review_exchanges(session_index, thread_id, exchanges, *completed);
+            }
             // レビュー担当のターンは Task の phase を動かさない（review_ready のまま・FLEET-V2 §4.5）。
             agent_panel::PanelEvent::TurnStarted { thread, .. }
                 if super::ai_review::is_reviewer_thread_name(thread.as_ref()) => {}

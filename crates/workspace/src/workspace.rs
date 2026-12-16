@@ -1653,6 +1653,9 @@ struct ChromeState {
     /// AI Review の結果を Task の担当へ自動で送った本文（`HumanSend` が来たら外す）。人の発話ではないので
     /// 台帳の `human_send` にしない（結果は `ai_review` の 1 行で残す）。
     ai_review_handoffs: std::collections::HashSet<String>,
+    /// レビュー担当の、終わったばかりのターンの返事（Task ごと）。`TurnExchanges` で入れ、すぐ後のターンの
+    /// 終わりで取り出す。transcript から読むと、送信待ちの次の文がもう積まれていて空になることがある。
+    ai_review_replies: HashMap<SpaceId, String>,
     /// 終わった AI Review の経緯（次の AI Review の依頼に入れる・§4.5）。正は DB の `ai_review_rounds` で、
     /// Task ごとに最初に要る時に読む。
     ai_review_history: HashMap<SpaceId, ai_review_history::ReviewHistory>,
