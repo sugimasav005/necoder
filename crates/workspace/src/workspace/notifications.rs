@@ -425,6 +425,10 @@ impl Workspace {
                 cx.notify();
             }
             agent_panel::PanelEvent::ChatRowsChanged => {}
+            // 会話の最後のボタン: 見出しと同じ入口へ（どの Task かは渡しておいた id で決まる）。
+            agent_panel::PanelEvent::TurnActionPressed { target, press } => {
+                self.press_turn_action(SpaceId(target.to_string()), *press, cx);
+            }
             agent_panel::PanelEvent::SettingsSaveFailed { message } => {
                 self.push_failure_toast(message.clone(), None, cx);
             }

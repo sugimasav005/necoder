@@ -7,6 +7,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ### Added
 
+- **AI Review and Check conflicts at the end of a Task's conversation**: when a Task is ready for review, the same buttons as in the Task card header also appear right below the last message, so you can choose the next step where you finished reading. On a merge-ready Task the second button is Integrate, or “Have the agent fix conflicts” if the last attempt found conflicts. They show the same state as the header (running, the number of findings, the orange highlight) and always act on the Task of that conversation, also when several cards are side by side. They are hidden while the agent is working or waiting for a permission or an answer, and never appear in the AI Review reviewer's thread, the Captain's, the integration branch's conversations or Chat. The buttons are only drawn on screen: they are not part of the conversation and are not sent to the agent. Pressing Check conflicts twice no longer runs the check twice.
+
 - **AI Review now reads uncommitted changes, and is also offered on merge-ready Tasks**: the review covers everything since the branch point with the base, including commits, staged and unstaged edits, and new files that git doesn't track yet (ignored files are left out). Before, it only read commits, and once you committed, the Task usually moved on to merge-ready and the button disappeared. The AI Review button now also appears on merge-ready Task cards, without the orange highlight. When there is nothing to review, a message says that there are no committed or uncommitted changes.
 
 - **Mermaid diagrams in the Markdown preview**: fenced `mermaid` code blocks are drawn as diagrams in the rendered preview (⌘⇧V) and the side preview (⌘K V), including flowcharts, sequence diagrams, git graphs, class, state, ER, pie and Gantt charts. The colors follow the current theme, so diagrams stay readable in dark and light themes. Diagrams are redrawn as you type, and only the diagram you changed is redrawn. If a diagram can't be drawn (for example a `subgraph` without `end`), the preview shows the error and the original code instead. The ⧉ button at the top right copies the diagram's source. Diagrams are rendered in Rust, without a browser or Node.js.
@@ -44,6 +46,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 ### 日本語
 
 ### 追加
+
+- **Task の会話の最後に、AI Review と「衝突を確かめる」のボタンを出す**: Task がレビュー待ちになると、カードの見出しと同じボタンが最後のメッセージのすぐ下にも並び、読み終えた場所で次の操作を選べます。merge_ready の Task では 2 つ目のボタンが「統合」に（前の統合で競合していれば「競合の解消を依頼」に）なります。実行中・指摘の件数・オレンジの強調は見出しと同じ状態を映し、カードを並べていても必ずその会話の Task に働きます。担当が作業中・承認待ち・質問待ちの間は出ません。AI Review のレビュー担当・Captain・統合先の会話・Chat にも出ません。画面に描くだけで、会話の記録やエージェントへ送る文には入りません。「衝突を確かめる」を二度押ししても、確認が二重に走らないようにしました。
 
 - **AI Review が未コミットの変更も読み、統合待ちの Task にも出るようにしました**: 統合先との分岐点からの変更を全部（コミット済み・ステージ済み・未ステージ・git がまだ追跡していない新規ファイル。無視するファイルは除く）レビューします。これまではコミット済みの物しか読まず、コミットすると Task が統合待ちに進んでボタンが消えていました。統合待ちの Task カードにも AI Review ボタンを出します（オレンジにはしません）。レビューするものが何も無いときは、コミット済みも未コミットの変更も無いと案内します。
 

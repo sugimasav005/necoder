@@ -38,6 +38,7 @@ mod search;
 mod seat;
 mod shell;
 pub mod sound;
+mod turn_actions;
 pub mod usage;
 
 pub use attention::{thread_state_layers, wants_attention, AttentionCounts, StateEdge};
@@ -56,6 +57,9 @@ const SELECTOR_LABEL_TOOLTIP_CHARS: usize = 36;
 pub use chat::{snippet_around, ChatRow};
 pub use history::fresh_agent_sessions;
 pub use seat::{seat_permission_mode, SeatClaim, SeatPolicy, SeatResolution};
+pub use turn_actions::{
+    NextButton, ReviewButton, TurnActionPress, TurnActions, TurnActionsPlace,
+};
 // 履歴ビュー（O15）が一覧の会話を扱うための再輸出（workspace は acp_client の型を直接持たない）。
 pub use acp_client::history::{AgentSessionSummary, SessionListing};
 // 管制（P3）が許可ボタンの種類を見分けるための再輸出（workspace は acp_client を直接知らない）。
@@ -996,6 +1000,11 @@ pub enum PanelEvent {
     /// ファイルを**プレビュー表示で**開きたい（ツールカードの `▣ プレビュー`・成果物の一覧）。
     OpenPreviewRequest {
         path: PathBuf,
+    },
+    /// 会話の最後のボタン（`turn_actions.rs`）を押した。`target` は workspace が渡した [`TurnActions::target`]。
+    TurnActionPressed {
+        target: SharedString,
+        press: TurnActionPress,
     },
     /// チャットの一覧が変わった（Chat モード。workspace の左の列が描き直す）。
     ChatRowsChanged,
@@ -2479,6 +2488,10 @@ pub struct AgentPanel {
     live_ticker: bool,
     /// 実行中の末尾本文が最後に描画された時刻。非表示になったら reveal を即完了させる（打ち切り）。
     live_rendered_at: Option<std::time::Instant>,
+    /// 会話の最後に出すボタン（workspace が渡す・`turn_actions.rs`）。
+    turn_actions: Option<TurnActions>,
+    /// 最後に並べたボタン（中身が変わったら末尾の項目の高さを測り直す）。
+    laid_out_turn_actions: Option<TurnActions>,
     /// スレッド名モーダルの (対象 index, 入力欄)。ダブルクリックで開く・IME 正しい EditorView::plain（#4）。
     renaming: Option<(usize, Entity<EditorView>)>,
     /// transcript のスクロール（M13 UX: ホイールで遡れる。ストリーミング中は底に居る時だけ追従）。
@@ -3141,6 +3154,8 @@ PYEOF"#;
             live_key: None,
             live_ticker: false,
             live_rendered_at: None,
+            turn_actions: None,
+            laid_out_turn_actions: None,
             renaming: None,
             transcript_list,
             transcript_font_sizes: settings::get(cx).agent_font_sizes(),
@@ -5519,7 +5534,8 @@ PYEOF"#;
     }
 
     /// transcript の仮想リスト項目数。Entry に加え、送信直後など本文がまだ無い間だけ
-    /// generating 行を末尾の仮想項目として数える。スレッドが無い空状態も 1 項目で描く。
+    /// generating 行を、止まっている間は会話の最後のボタン（`turn_actions.rs`）を末尾の仮想項目として
+    /// 数える（どちらかだけ）。スレッドが無い空状態も 1 項目で描く。
     fn transcript_item_count(&self) -> usize {
         let Some(thread) = self.threads.get(self.active) else {
             return 1;
@@ -5528,7 +5544,10 @@ PYEOF"#;
             .entries
             .last()
             .is_some_and(|entry| matches!(entry, Entry::Agent(_) | Entry::Thinking(_)));
-        thread.entries.len() + usize::from(thread.running && !tail_is_streaming)
+        thread.entries.len()
+            + usize::from(
+                (thread.running && !tail_is_streaming) || self.visible_turn_actions().is_some(),
+            )
     }
 
     fn reset_transcript_list(&self, scroll_to_end: bool) {
@@ -10993,6 +11012,16 @@ PYEOF"#;
             let last = item_count.saturating_sub(1);
             self.transcript_list.remeasure_items(last..item_count);
         }
+        // ボタンの行は文言で高さが変わる（狭い幅で折り返す）。「考え中」の行と入れ替わった時も件数が
+        // 同じなので、ここで測り直す。
+        let turn_actions = self.visible_turn_actions().cloned();
+        if turn_actions != self.laid_out_turn_actions {
+            if turn_actions.is_some() {
+                self.transcript_list
+                    .remeasure_items(item_count.saturating_sub(1)..item_count);
+            }
+            self.laid_out_turn_actions = turn_actions;
+        }
         // 選択リージョンは可視 Entry だけをフレーム毎に作り直す。巨大 transcript でも offscreen の
         // StyledText/TextLayout を構築しない（ドラッグ選択は現在のビューポート内を対象にする）。
         self.transcript_regions.borrow_mut().clear();
@@ -11072,6 +11101,9 @@ PYEOF"#;
         };
         let entry_count = thread.entries.len();
         if index >= entry_count {
+            if let Some(actions) = self.render_turn_actions(cx) {
+                return actions;
+            }
             let digest = thread
                 .live_digest()
                 .unwrap_or_else(|| SharedString::from(i18n::t!("agent.running_thinking")));

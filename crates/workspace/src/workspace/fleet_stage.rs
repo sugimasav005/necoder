@@ -1,6 +1,12 @@
 //! Fleet の舞台。配置とタブの選択だけを持ち、会話・PTY の所有権は Session に残す。
 use crate::workspace::*;
 use super::fleet_view::pane_space;
+use agent_panel::{NextButton, TurnActionPress, TurnActions, TurnActionsPlace};
+
+/// 「次へ」の操作（[`NextButton::action`]）。見出しと会話の最後のボタンが同じ語で呼ぶ。
+const NEXT_CHECK_CONFLICTS: &str = "check_conflicts";
+const NEXT_INTEGRATE: &str = "integrate";
+const NEXT_RESOLVE_CONFLICTS: &str = "resolve_conflicts";
 
 impl Workspace {
     pub(super) fn stage_cards(&self) -> Vec<(usize, FleetPane)> {
@@ -529,6 +535,84 @@ impl Workspace {
 }
 
 impl Workspace {
+    /// review_ready / merge_ready の Task のボタン（AI Review・指摘・次へ）の今の内容。見出しと会話の最後が
+    /// 同じ物を描き、押した時もこれと突き合わせる。統合先とほかの phase は `None`。
+    /// `thread_id` は出す会話（見出しでは使わない）。
+    pub(super) fn task_turn_actions(&self, index: usize, thread_id: SharedString) -> Option<TurnActions> {
+        let slot = self.project_sessions.projects.get(index)?;
+        if slot.task_space.is_integration() { return None; }
+        let space = &slot.task_space.id;
+        let phase = slot.task_space.phase;
+        let (label, action) = match phase {
+            TaskPhase::ReviewReady => ("fleet.next_check_conflicts", NEXT_CHECK_CONFLICTS),
+            // 統合の下見で競合した Task の「次へ」は、エージェントに直させる（O19）。
+            TaskPhase::MergeReady if self.task_conflicts(space).is_some() => ("fleet.next_resolve", NEXT_RESOLVE_CONFLICTS),
+            TaskPhase::MergeReady => ("control.integrate", NEXT_INTEGRATE),
+            _ => return None,
+        };
+        Some(TurnActions {
+            thread_id,
+            target: SharedString::from(space.0.clone()),
+            review: self.ai_review_button(space, phase),
+            next: NextButton {
+                label: i18n::t!(label).into(),
+                action,
+                busy: action == NEXT_CHECK_CONFLICTS && self.chrome.task_conflict_checks.contains(space),
+            },
+        })
+    }
+
+    /// 上のボタンを押した（見出し・会話の最後）。描いた後に状態が変わっていたら（二度押し・phase が進んだ）何もしない —
+    /// 「衝突を確かめる」の二度押しが、同じ場所に出た「統合」を押したことにならないように操作の語も突き合わせる。
+    pub(crate) fn press_turn_action(&mut self, space: SpaceId, press: TurnActionPress, cx: &mut Context<Self>) {
+        let Some(current) = self.session_index_for_space(&space)
+            .and_then(|index| self.task_turn_actions(index, SharedString::default())) else { return; };
+        match press {
+            TurnActionPress::StartReview if !current.review.running => self.start_ai_review(space, cx),
+            TurnActionPress::ReviewMenu(position) => self.open_ai_review_popover(space, position, cx),
+            TurnActionPress::OpenFindings if current.review.findings.is_some() => self.open_ai_review_thread(space, cx),
+            TurnActionPress::Next(action) if action == current.next.action && !current.next.busy => match action {
+                NEXT_INTEGRATE => self.integrate_task(space, cx),
+                NEXT_RESOLVE_CONFLICTS => self.ask_task_to_resolve_conflicts(space, cx),
+                _ => self.check_task_conflicts(space, cx),
+            },
+            _ => {}
+        }
+    }
+
+    /// 会話の最後のボタンが今の状態と食い違うパネルと、渡す内容。Task の担当の会話（席に座っていない・レビュー担当で
+    /// ない、選択中のスレッド）にだけ渡す。作業中・承認待ち・質問待ちで隠すのはパネル側（`turn_actions.rs`）。
+    fn stale_turn_actions(&self, cx: &App) -> Vec<(Entity<AgentPanel>, Option<TurnActions>)> {
+        self.project_sessions.sessions.iter().enumerate()
+            .flat_map(|(index, session)| session.fleet_agents.iter().map(move |panel| (index, panel)))
+            .filter_map(|(index, panel)| {
+                let read = panel.read(cx);
+                let thread = read.active_thread();
+                let actions = super::ai_review::is_owner_thread(read, thread)
+                    .then(|| read.thread_id(thread))
+                    .flatten()
+                    .and_then(|thread_id| self.task_turn_actions(index, thread_id));
+                (read.turn_actions() != actions.as_ref()).then(|| (panel.clone(), actions))
+            })
+            .collect()
+    }
+
+    /// 会話の最後のボタンを今の状態に合わせる。**毎 render で呼ぶ**（見出しが描き直される時に必ず一緒に変わる）。
+    /// パネルの描画はキャッシュされ、描いている最中の `notify` はこのフレームにも次のフレームにも効かないので、
+    /// 違いがある時だけ描き終えてから渡す（同じなら何も予約しない）。
+    pub(crate) fn sync_turn_actions(&self, window: &Window, cx: &mut Context<Self>) {
+        if self.stale_turn_actions(cx).is_empty() { return; }
+        let workspace = cx.entity().downgrade();
+        window.defer(cx, move |_, cx| {
+            // Err = 描いた直後に窓が閉じた（渡す先が無い）。
+            workspace.update(cx, |workspace, cx| {
+                for (panel, actions) in workspace.stale_turn_actions(cx) {
+                    panel.update(cx, |panel, cx| panel.set_turn_actions(actions, cx));
+                }
+            }).ok();
+        });
+    }
+
     pub(super) fn render_task_header(&self, cell: usize, space: &SpaceId, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(index) = self.session_index_for_space(space) else { return div().into_any_element(); };
         let slot = &self.project_sessions.projects[index];
@@ -536,16 +620,13 @@ impl Workspace {
         // 質問だけで止まっている Task の「次へ」は許可ではなく、質問のスレッドを開いて答える（O12）。
         let question_only =
             phase == TaskPhase::Blocked && self.question_only_thread(index, cx).is_some();
-        // 統合の下見で競合した Task の「次へ」は、エージェントに直させる（O19）。
-        let conflicted = phase == TaskPhase::MergeReady && self.task_conflicts(space).is_some();
         // ブリッジ（統合先）は Task の phase を持たない — 役割（統合先 · 保護）を出す。
         let (phase_key, action_key) = if slot.task_space.is_integration() { ("fleet.integration_row", "fleet.next_check_conflicts") } else { match phase {
-            TaskPhase::MergeReady if conflicted => ("fleet.phase_review", "fleet.next_resolve"),
             TaskPhase::Blocked if question_only => ("fleet.phase_blocked", "fleet.next_answer"),
             TaskPhase::Blocked => ("fleet.phase_blocked", "fleet.next_allow"),
             TaskPhase::Failed | TaskPhase::ChangesRequested => ("fleet.phase_failed", "fleet.next_fix"),
-            TaskPhase::ReviewReady => ("fleet.phase_review", "fleet.next_check_conflicts"),
-            TaskPhase::MergeReady => ("fleet.phase_review", "control.integrate"),
+            // 次へは下の `task_turn_actions`（会話の最後のボタンと同じ物）が描く。
+            TaskPhase::ReviewReady | TaskPhase::MergeReady => ("fleet.phase_review", "fleet.next_check_conflicts"),
             TaskPhase::Integrating | TaskPhase::Integrated => ("fleet.phase_integrated", "fleet.cleanup_tip"),
             _ => ("fleet.phase_working", "fleet.next_check_conflicts"),
         } };
@@ -562,17 +643,24 @@ impl Workspace {
         let focused_task = index == self.project_sessions.active && !slot.task_space.is_integration();
         // review_ready / merge_ready は次へ（衝突を確かめる / 統合）の左に `AI Review │ ▾`（+ 指摘があれば 指摘 N 件 · 開く）を
         // 並べる（FLEET-V2 §4.5）。integrated 以降は出さない。オレンジの強調は Self::ai_review_emphasized。
-        let review_buttons = (focused_task && matches!(phase, TaskPhase::ReviewReady | TaskPhase::MergeReady))
-            .then(|| self.render_ai_review_buttons(index, self.ai_review_emphasized(&slot.task_space.id, phase), cx));
+        // 会話の最後にも同じボタンが出る（`sync_turn_actions`）。
+        let turn_buttons = focused_task.then(|| self.task_turn_actions(index, SharedString::default())).flatten().map(|buttons| {
+            let space = space.clone();
+            let workspace = cx.entity().downgrade();
+            buttons.render(TurnActionsPlace::Header, index, &self.theme, move |press, _, cx| {
+                // Err = 押した直後に窓が閉じた。
+                workspace.update(cx, |this, cx| this.press_turn_action(space.clone(), press, cx)).ok();
+            })
+        });
+        let plain_next = focused_task && turn_buttons.is_none();
         let actions = div().ml_auto().min_w_0().max_w_full().flex().flex_wrap().justify_end().items_center().gap(px(7.))
-            .when(focused_task, |actions| actions.child(div().flex_none().flex().items_center().gap(px(7.)).children(review_buttons).child(
+            .children(turn_buttons)
+            .when(plain_next, |actions| actions.child(
                 div().id(("task-next", index)).cursor_pointer().whitespace_nowrap().text_size(px(10.)).text_color(self.theme.fg1).child(SharedString::from(i18n::t!(action_key)))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         let space = this.project_sessions.projects[index].task_space.id.clone();
                         match phase {
-                            TaskPhase::MergeReady if conflicted => this.ask_task_to_resolve_conflicts(space, cx),
-                            TaskPhase::MergeReady => this.integrate_task(space, cx),
                             TaskPhase::Integrated | TaskPhase::Integrating => this.open_fleet_cell_menu(cell, event.position, cx),
                             TaskPhase::Failed | TaskPhase::ChangesRequested => {
                                 let panel = this.project_sessions.sessions[index].agent_panel.clone();
@@ -594,7 +682,7 @@ impl Workspace {
                             },
                             _ => this.check_task_conflicts(space, cx),
                         }
-                    })))))
+                    }))))
             .child(self.render_side_toggles(index, cx))
             .child(div().id(("task-expand", index)).cursor_pointer().text_color(self.theme.fg2).child("⤢")
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
@@ -610,5 +698,304 @@ impl Workspace {
             .child(div().flex_none().text_size(px(9.)).text_color(self.theme.fg2).child(SharedString::from(i18n::t!(phase_key))))
             .child(actions)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHECK: TurnActionPress = TurnActionPress::Next(NEXT_CHECK_CONFLICTS);
+
+    /// main と、衝突しない変更をコミットした Task の worktree `count` 本を Fleet に並べた窓。
+    struct Stage {
+        base: PathBuf,
+        repo: PathBuf,
+        storage: storage::Storage,
+        workspace: Entity<Workspace>,
+        /// Task（レールの並び順）と、その会話のパネル。
+        tasks: Vec<(SpaceId, Entity<AgentPanel>)>,
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = child_process::command("git")
+            .current_dir(dir)
+            .args(["-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.autocrlf=false"])
+            .args(args)
+            .output()
+            .expect("git を起動できる");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn stage<'a>(label: &str, count: usize, cx: &'a mut gpui::TestAppContext) -> (Stage, &'a mut gpui::VisualTestContext) {
+        let base = std::env::temp_dir().join(format!("necoder_turn_actions_{label}_{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(base.join("repo")).expect("作業フォルダを作れる");
+        let base = paths::canonicalize(&base).expect("正規化できる");
+        let repo = base.join("repo");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        // 統合は necoder が git を起動する（-c を渡せない）ので、名前はリポジトリに書いておく。
+        git(&repo, &["config", "user.email", "t@t"]);
+        git(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("base.txt"), "base\n").expect("書ける");
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let mut roots = vec![repo.clone()];
+        for index in 0..count {
+            let root = base.join("repo-worktrees").join(format!("t{index}"));
+            git(&repo, &["worktree", "add", "-q", "-b", &format!("task/t{index}"), root.to_str().expect("パス")]);
+            std::fs::write(root.join(format!("t{index}.txt")), "task\n").expect("書ける");
+            git(&root, &["add", "-A"]);
+            git(&root, &["commit", "-qm", "task"]);
+            roots.push(root);
+        }
+        let settings_path = base.join("settings.json");
+        std::fs::write(&settings_path, r#"{"onboarded":true,"agent_prewarm":false}"#).expect("設定を書ける");
+        cx.update(|cx| settings::init(Some(settings_path), None, cx));
+        let storage = storage::Storage::open(&base.join("necoder.db")).expect("台帳を開ける");
+        let persistence = crate::persistence::WindowPersistence {
+            storage: Some(storage.clone()),
+            window_id: Some(label.to_string()),
+        };
+        let (workspace, cx) = cx.add_window_view(|_, cx| Workspace::new(roots, Theme::dark(), Some(persistence), cx));
+        cx.simulate_resize(gpui::size(px(1900.), px(1000.)));
+        cx.run_until_parked();
+        let tasks = workspace.update_in(cx, |workspace, window, cx| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            workspace.chrome.fleet_mode = true;
+            workspace.seed_fleet_cells(cx);
+            let spaces: Vec<(usize, SpaceId)> = workspace.project_sessions.projects.iter().enumerate()
+                .filter(|(_, slot)| !slot.task_space.is_integration())
+                .map(|(index, slot)| (index, slot.task_space.id.clone()))
+                .collect();
+            assert_eq!(spaces.len(), count);
+            workspace.chrome.stage_pinned = spaces.iter().map(|(_, space)| space.clone()).collect();
+            workspace.chrome.stage_columns = count;
+            workspace.switch_project(spaces[0].0, window, cx);
+            spaces.into_iter().map(|(index, space)| {
+                let panel = workspace.project_sessions.sessions[index].fleet_agents[0].clone();
+                panel.update(cx, |panel, cx| {
+                    let thread = if panel.thread_count() == 0 { panel.new_thread_index(cx) } else { panel.active_thread() };
+                    panel.debug_push_agent_reply(thread, "できました", cx);
+                });
+                (space, panel)
+            }).collect()
+        });
+        (Stage { base, repo, storage, workspace, tasks }, cx)
+    }
+
+    impl Stage {
+        fn set_phase(&self, task: usize, phase: TaskPhase, cx: &mut gpui::VisualTestContext) {
+            self.workspace.update(cx, |workspace, cx| {
+                let index = workspace.session_index_for_space(&self.tasks[task].0).expect("Task");
+                workspace.project_sessions.projects[index].task_space.phase = phase;
+                cx.notify();
+            });
+        }
+
+        fn phase(&self, task: usize, cx: &mut gpui::VisualTestContext) -> TaskPhase {
+            self.workspace.read_with(cx, |workspace, _| {
+                let index = workspace.session_index_for_space(&self.tasks[task].0).expect("Task");
+                workspace.project_sessions.projects[index].task_space.phase
+            })
+        }
+
+        /// Task の会話の最後に出ているボタン（AI Review の文言, 次への操作）。
+        fn shown(&self, task: usize, cx: &mut gpui::VisualTestContext) -> Option<(bool, &'static str)> {
+            cx.run_until_parked();
+            self.tasks[task].1.read_with(cx, |panel, _| {
+                panel.visible_turn_actions().map(|actions| (actions.review.emphasized, actions.next.action))
+            })
+        }
+
+        /// 会話の最後のボタンの位置（描かれていなければ `None`）。描き直しは足さない — 状態の変化だけで描かれること。
+        fn button(&self, task: usize, part: &str, cx: &mut gpui::VisualTestContext) -> Option<gpui::Bounds<gpui::Pixels>> {
+            cx.run_until_parked();
+            let key = self.tasks[task].1.entity_id().as_u64();
+            cx.debug_bounds(Box::leak(format!("turn-conversation-{part}-{key}").into_boxed_str()))
+        }
+
+        fn events(&self, task: usize, text: &str) -> usize {
+            self.storage.load_task_events(&self.tasks[task].0 .0).expect("台帳を読める").iter()
+                .filter(|event| event.payload.contains(text)).count()
+        }
+    }
+
+    /// review_ready と merge_ready の担当の会話にだけ出る。ほかの phase・レビュー担当・Captain・統合先には出ない。
+    #[gpui::test]
+    fn the_conversation_offers_the_next_step_only_to_the_task_owner(cx: &mut gpui::TestAppContext) {
+        let (stage, cx) = stage("where", 1, cx);
+        for phase in [
+            TaskPhase::Planned, TaskPhase::Working, TaskPhase::Blocked, TaskPhase::Failed, TaskPhase::ChangesRequested,
+            TaskPhase::Integrating, TaskPhase::Integrated,
+        ] {
+            stage.set_phase(0, phase, cx);
+            assert_eq!(stage.shown(0, cx), None, "{phase:?}");
+            assert!(stage.button(0, "next", cx).is_none(), "{phase:?}");
+        }
+        stage.set_phase(0, TaskPhase::ReviewReady, cx);
+        assert_eq!(stage.shown(0, cx), Some((true, NEXT_CHECK_CONFLICTS)));
+        assert!(stage.button(0, "review", cx).is_some() && stage.button(0, "next", cx).is_some(), "phase が変わればすぐ描かれる");
+        stage.set_phase(0, TaskPhase::MergeReady, cx);
+        assert_eq!(stage.shown(0, cx), Some((true, NEXT_INTEGRATE)));
+        assert!(stage.button(0, "review", cx).is_some() && stage.button(0, "next", cx).is_some());
+
+        // 統合の下見で競合した: 見出しの「次へ」と同じく、担当に直させる。
+        let (space, panel) = stage.tasks[0].clone();
+        stage.workspace.update(cx, |workspace, cx| {
+            workspace.chrome.task_conflicts.insert(space.clone(), vec!["a.rs".into()]);
+            cx.notify();
+        });
+        assert_eq!(stage.shown(0, cx), Some((true, NEXT_RESOLVE_CONFLICTS)));
+        stage.workspace.update(cx, |workspace, _| { workspace.chrome.task_conflicts.clear(); });
+
+        // AI Review の状態を映す（見出しと同じ `ai_review_button`）。
+        for (state, running, findings) in [
+            (Some(super::super::ai_review::AiReviewState::Running), true, false),
+            (Some(super::super::ai_review::AiReviewState::Findings("- a\n- b\nVERDICT: CHANGES".into())), false, true),
+            (None, false, false),
+        ] {
+            stage.workspace.update(cx, |workspace, cx| {
+                match state {
+                    Some(state) => workspace.chrome.ai_reviews.insert(space.clone(), state),
+                    None => workspace.chrome.ai_reviews.remove(&space),
+                };
+                cx.notify();
+            });
+            assert_eq!(stage.button(0, "findings", cx).is_some(), findings);
+            panel.read_with(cx, |panel, _| {
+                let review = &panel.visible_turn_actions().expect("ボタン").review;
+                assert_eq!((review.running, review.findings.is_some()), (running, findings));
+            });
+        }
+
+        // レビュー担当の会話（席が無くても名前で見分ける）には出ない。担当へ戻ればまた出る。
+        let owner = panel.read_with(cx, |panel, _| panel.active_thread());
+        panel.update(cx, |panel, cx| {
+            let name = super::super::ai_review::reviewer_thread_name("Codex", "");
+            let reviewer = panel.ensure_named_thread_quietly(&name, &[], "Codex", cx);
+            panel.debug_push_agent_reply(reviewer, "VERDICT: LGTM", cx);
+            panel.focus_thread(reviewer, cx);
+        });
+        assert_eq!(stage.shown(0, cx), None, "レビュー担当");
+        panel.update(cx, |panel, cx| panel.focus_thread(owner, cx));
+        assert!(stage.shown(0, cx).is_some());
+
+        // 統合先（Captain もここに座る）は、phase が何であっても出ない。
+        let bridge = stage.workspace.update_in(cx, |workspace, window, cx| {
+            let key = workspace.active_repository_key().expect("リポジトリ").to_string();
+            let index = workspace.integration_slot_for(&key).expect("統合先");
+            workspace.project_sessions.projects[index].task_space.phase = TaskPhase::ReviewReady;
+            workspace.switch_project(index, window, cx);
+            let panel = workspace.project_sessions.sessions[index].fleet_agents[0].clone();
+            panel.update(cx, |panel, cx| {
+                let thread = panel.ensure_named_thread_quietly("Captain", &[], "Claude Code", cx);
+                panel.debug_push_agent_reply(thread, "采配", cx);
+                panel.focus_thread(thread, cx);
+            });
+            cx.notify();
+            panel
+        });
+        cx.run_until_parked();
+        assert!(bridge.read_with(cx, |panel, _| panel.turn_actions().is_none()), "統合先・Captain");
+        std::fs::remove_dir_all(&stage.base).ok();
+    }
+
+    /// カードを 2 枚並べて、フォーカスの無い方の会話のボタンを押す: その Task だけが進む。確かめると会話のボタンも
+    /// 「統合」に変わり、そこから統合できる。▾ は窓の下の端でも中に収まる。
+    #[gpui::test]
+    fn a_button_acts_on_the_task_of_its_own_card(cx: &mut gpui::TestAppContext) {
+        let (stage, cx) = stage("cards", 2, cx);
+        stage.set_phase(0, TaskPhase::ReviewReady, cx);
+        stage.set_phase(1, TaskPhase::ReviewReady, cx);
+        let (first, second) = (stage.button(0, "next", cx).expect("1 枚目"), stage.button(1, "next", cx).expect("2 枚目"));
+        assert!(first.right() < second.left(), "並んだカードにそれぞれ出る: {first:?} {second:?}");
+
+        let menu = stage.button(1, "review-menu", cx).expect("▾");
+        cx.simulate_click(menu.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let popover = cx.debug_bounds("ai-review-popover").expect("設定が開く");
+        assert!(popover.bottom() <= px(1000.) && popover.top() >= px(0.), "窓の中: {popover:?}");
+        stage.workspace.update(cx, |workspace, cx| workspace.close_ai_review_popover(cx));
+
+        let second = stage.button(1, "next", cx).expect("2 枚目");
+        cx.simulate_click(second.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!((stage.phase(0, cx), stage.phase(1, cx)), (TaskPhase::ReviewReady, TaskPhase::MergeReady));
+        assert_eq!(stage.shown(0, cx), Some((true, NEXT_CHECK_CONFLICTS)));
+        assert_eq!(stage.shown(1, cx), Some((true, NEXT_INTEGRATE)), "確かめた後は統合に変わる");
+
+        let integrate = stage.button(1, "next", cx).expect("統合");
+        cx.simulate_click(integrate.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!((stage.phase(0, cx), stage.phase(1, cx)), (TaskPhase::ReviewReady, TaskPhase::Integrated));
+        assert_eq!(stage.shown(1, cx), None, "統合したら消える");
+        assert!(stage.repo.join("t1.txt").exists() && !stage.repo.join("t0.txt").exists(), "押した Task だけが入る");
+
+        // 見出しのボタンも同じ入口。
+        stage.workspace.update_in(cx, |workspace, window, cx| {
+            let index = workspace.session_index_for_space(&stage.tasks[0].0).expect("Task");
+            workspace.switch_project(index, window, cx);
+        });
+        cx.run_until_parked();
+        let index = stage.workspace.read_with(cx, |workspace, _| workspace.session_index_for_space(&stage.tasks[0].0).expect("Task"));
+        let header = cx.debug_bounds(Box::leak(format!("turn-header-next-{index}").into_boxed_str())).expect("見出しの次へ");
+        cx.simulate_click(header.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(stage.phase(0, cx), TaskPhase::MergeReady);
+        assert_eq!(stage.shown(0, cx), Some((true, NEXT_INTEGRATE)));
+        std::fs::remove_dir_all(&stage.base).ok();
+    }
+
+    /// 二度押し: 下見もレビューも 1 回だけ始まる。描いた時と操作が変わっていれば押さなかったことにする
+    /// （「衝突を確かめる」の遅い 2 回目が「統合」にならない）。
+    #[gpui::test]
+    fn pressing_twice_starts_only_once(cx: &mut gpui::TestAppContext) {
+        let (stage, cx) = stage("twice", 1, cx);
+        let space = stage.tasks[0].0.clone();
+        stage.set_phase(0, TaskPhase::ReviewReady, cx);
+        cx.run_until_parked();
+        stage.workspace.update(cx, |workspace, cx| {
+            workspace.press_turn_action(space.clone(), CHECK, cx);
+            assert!(workspace.chrome.task_conflict_checks.contains(&space));
+            workspace.press_turn_action(space.clone(), CHECK, cx);
+            // 要対応カードのボタンなど、直に呼ぶ入口でも重ならない。
+            workspace.check_task_conflicts(space.clone(), cx);
+        });
+        cx.run_until_parked();
+        // 台帳は別スレッドで書くので、書かれるまで待つ。
+        for _ in 0..200 {
+            if stage.events(0, "merge_preview_clean") > 0 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(stage.events(0, "merge_preview_clean"), 1);
+        assert_eq!(stage.phase(0, cx), TaskPhase::MergeReady);
+        stage.workspace.update(cx, |workspace, cx| {
+            assert!(workspace.chrome.task_conflict_checks.is_empty(), "終わったらまた押せる");
+            workspace.press_turn_action(space.clone(), CHECK, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(stage.phase(0, cx), TaskPhase::MergeReady, "遅れた 2 回目は捨てる");
+        assert!(!stage.repo.join("t0.txt").exists(), "統合していない");
+
+        // 差分の無い Task にして（レビュー担当のエージェントを起こさない）、AI Review を二度押す。
+        git(&stage.repo, &["merge", "-q", "--ff-only", "task/t0"]);
+        stage.workspace.update(cx, |workspace, cx| {
+            let toasts = workspace.notifications.toasts.len();
+            workspace.press_turn_action(space.clone(), TurnActionPress::StartReview, cx);
+            workspace.press_turn_action(space.clone(), TurnActionPress::StartReview, cx);
+            assert_eq!(
+                workspace.chrome.ai_reviews.get(&space),
+                Some(&super::super::ai_review::AiReviewState::Preparing)
+            );
+            assert_eq!(workspace.notifications.toasts.len(), toasts, "2 回目は何も起こさない");
+        });
+        cx.run_until_parked();
+        std::fs::remove_dir_all(&stage.base).ok();
     }
 }

@@ -349,45 +349,58 @@ impl Workspace {
         };
         let host = integration.worktree.host().clone();
         let root = integration.worktree.root().to_path_buf();
+        // 確かめている間の二度押しで、もう一つ下見を走らせない。
+        if !self.chrome.task_conflict_checks.insert(space.clone()) {
+            return;
+        }
+        cx.notify();
         cx.spawn(async move |workspace, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { project::preview_merge_on(host.as_ref(), &root, &branch) })
                 .await;
-            let _ = workspace.update(cx, |workspace, cx| match result {
-                Ok(preview) if preview.clean => {
-                    workspace.transition_task_space(
-                        task_index,
-                        TaskPhase::MergeReady,
-                        "merge_preview_clean",
-                        Some("Conflict Radar: clean"),
-                        cx,
-                    );
-                    workspace.push_toast(
-                        i18n::t!("fleet.toast_radar_clean").into(),
+            let _ = workspace.update(cx, |workspace, cx| {
+                workspace.chrome.task_conflict_checks.remove(&space);
+                cx.notify();
+                // 待っている間にレールの並びが変わっていても、別の Task に結果を付けない。
+                let Some(task_index) = workspace.session_index_for_space(&space) else {
+                    return;
+                };
+                match result {
+                    Ok(preview) if preview.clean => {
+                        workspace.transition_task_space(
+                            task_index,
+                            TaskPhase::MergeReady,
+                            "merge_preview_clean",
+                            Some("Conflict Radar: clean"),
+                            cx,
+                        );
+                        workspace.push_toast(
+                            i18n::t!("fleet.toast_radar_clean").into(),
+                            workspace.accent(),
+                            cx,
+                        );
+                    }
+                    Ok(preview) => {
+                        workspace.transition_task_space(
+                            task_index,
+                            TaskPhase::ChangesRequested,
+                            "merge_preview_conflict",
+                            Some(&preview.detail),
+                            cx,
+                        );
+                        workspace.push_toast(
+                            SharedString::from(format!("Conflict Radar: {}", preview.detail)),
+                            workspace.accent(),
+                            cx,
+                        );
+                    }
+                    Err(error) => workspace.push_toast(
+                        SharedString::from(i18n::t!("fleet.toast_merge_preview_failed", "error" => format!("{error:#}"))),
                         workspace.accent(),
                         cx,
-                    );
+                    ),
                 }
-                Ok(preview) => {
-                    workspace.transition_task_space(
-                        task_index,
-                        TaskPhase::ChangesRequested,
-                        "merge_preview_conflict",
-                        Some(&preview.detail),
-                        cx,
-                    );
-                    workspace.push_toast(
-                        SharedString::from(format!("Conflict Radar: {}", preview.detail)),
-                        workspace.accent(),
-                        cx,
-                    );
-                }
-                Err(error) => workspace.push_toast(
-                    SharedString::from(i18n::t!("fleet.toast_merge_preview_failed", "error" => format!("{error:#}"))),
-                    workspace.accent(),
-                    cx,
-                ),
             });
         })
         .detach();

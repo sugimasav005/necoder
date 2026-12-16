@@ -330,6 +330,19 @@ ThreadActivity（Working / Blocked / Done / Idle）は状態グリフ、Git heal
 
 ### 4.3 次へ（唯一の主操作ボタン）
 
+**会話の最後にも出す**（2026-12-16）: review_ready / merge_ready の間は、AI Review（§4.5）と次へを、Task の担当の会話の最後の
+メッセージのすぐ下にも並べる。見出しは会話を読み終えた位置から遠く、確かめた後にまた見出しまで戻る必要があったため。見出しのボタンは残す。
+
+- **1 つの判定・1 つの入口**: 何を出すかは `task_turn_actions`（workspace）、押した時は `press_turn_action`。見出しも会話もこの 2 つを使う
+- **依存の向き**: `agent_panel` は Task を知らない。workspace が内容（`TurnActions`・文言と状態と `target` = Task の id）を渡し、押したことは
+  `PanelEvent::TurnActionPressed { target, press }` で返る。Task は `target` で決める（表示中・フォーカス中の Task からは決めない）
+- **出す会話**: 席に座っていない・レビュー担当でないスレッド（`is_owner_thread`）だけ。作業中・承認待ち・質問待ちはパネルが自分の状態で隠す
+- **更新**: workspace の描画のたびに突き合わせ（`sync_turn_actions`）、違う時だけ描き終えてから渡す。会話の描画はキャッシュされ、描いている最中の
+  `notify` はそのフレームに効かないため
+- **二度押し**: 押した時に今の状態と突き合わせ、描いた時と操作が変わっていれば捨てる（「衝突を確かめる」の 2 回目が「統合」にならない）。
+  下見は Task ごとに 1 本（`task_conflict_checks`）
+- 会話の記録（`entries`）には入れない = 保存・検索・コピー・エージェントへ送る文に出ない
+
 | 表示 phase | ボタン | 実装 |
 |---|---|---|
 | 稼働中 / レビュー待ち | 衝突を確かめる（quiet・旧「レビューへ」） | `check_task_conflicts`（`git merge-tree` の下見。clean → merge_ready / 競合 → changes_requested・動作は旧 `review_task_for_merge` のまま） |
@@ -377,7 +390,7 @@ main からは一度も統合できず、どのファイルのせいかも出な
 「衝突を確かめる」は統合先との衝突しか見ない。コードの中身は誰も読んでいない。AI Review は review_ready / merge_ready の Task を、
 統合の前に**別のモデル**の AI にコードレビューさせる。人の Integrate の前の判断材料で、ゲートではない（phase を動かさない）。
 
-- **入口**: Task カード見出しの split button `AI Review | ▾`（review_ready と merge_ready のフォーカス中のカード・integrated 以降は出さない。
+- **入口**: Task カード見出しと、Task の担当の会話の最後（§4.3）の split button `AI Review | ▾`（見出しは review_ready と merge_ready のフォーカス中のカード・integrated 以降は出さない。
   2026-12-14: コミットすると担当や radar で merge_ready に進んでボタンが消え、使える時が無かったため merge_ready にも出す。
   オレンジの強調は review_ready と、AI Review がまだ判定を返していない merge_ready。見終えた merge_ready はテーマの枠の控えめなボタン。
   2026-12-16: 「衝突を確かめる」で merge_ready に進むと、まだ見ていないのに黒に戻っていたため。担当のターンが始まると「見ていない」に戻る — 結果を担当へ渡しただけのターンは除く）。左 = 設定のまま今すぐ始める。

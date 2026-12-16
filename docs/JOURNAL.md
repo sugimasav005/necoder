@@ -4825,3 +4825,17 @@
   - `enabled_agents` は表示名ではなく id（`"claude"`）。Xwayland は `gnome-shell --headless --wayland-display=…` の中で動かせば、使用中の画面に窓を出さずに済む
 - AI Review（Codex）の指摘 2 件を直した（試験 2 本は修正前に失敗）: (1) 通知の Captain 判定を名前から `thread_id` に変え、`PanelEvent::HumanSend` にも `thread_id` を足した。席の名前は固定なので「会話名のままの Captain」は起きないが、普通のスレッドが「Captain」という名前だと、その完了・失敗を Captain の物として扱っていた（以前の版から）。(2) 交代で退いた Captain も旧版では印が DB に無く、現役を閉じて元のエージェントを任命し直すと、復元が退いた会話を席へ戻していた → 退役名（全ロケール・エージェント名は問わない）を候補から外した。退いた後に会話名へ変わった物は名前で見分けられず、残る
 - AI Review（Codex・3 回目）の指摘 2 件のうち 1 件を直した: 席の持ち主を名前で探していたので、再起動の後や予約の付け直し・セッションの開始で、同じ名前（「Captain」）の普通のスレッドへ席が移っていた（足した試験 2 本は修正前に失敗）。持ち主のスレッド id を `seat_threads` に残し、`seat_holder`（座っている物 → 記録の id → 記録が無い旧 DB だけ名前）に 1 本化した。見送り: 退いた後に会話名へ変わった旧版の Captain の自動復帰をやめて選ばせる案 — 現役か退役かは残っている記録で見分けられず、やめると改名された Captain の自動の復帰そのものが失われる（wake では選ぶ画面も出せない）
+
+## 2026-12-16 — Task の会話の最後に AI Review と「衝突を確かめる」
+- やったこと:
+  - `agent_panel/src/turn_actions.rs`（新規）: ボタンの内容 `TurnActions` と描画 `TurnActions::render`（見出し / 会話の 2 つの大きさ）。会話では仮想リストの**末尾の 1 項目**として描く（`entries` には入れない）。押すと `PanelEvent::TurnActionPressed { target, press }`
+  - `fleet_stage.rs`: 判定を `task_turn_actions`、操作を `press_turn_action` に 1 本化し、見出しの review_ready / merge_ready もこれを使う。`ai_review.rs` の `render_ai_review_buttons` は内容だけを返す `ai_review_button` に替え、オレンジの色は `turn_actions.rs` へ移した
+  - `check_task_conflicts`: 走っている間は次を始めない（以前は二度押しで下見が 2 本走った）。結果は session の番号でなく Task の id で付ける（待つ間にレールを並べ替えても取り違えない）
+  - AI Review の設定のポップオーバーは、窓の下の方から開いても収まるように `anchored` に。パネルのイベントには窓が無いので、入力欄へのフォーカスは `focus_next_frame` で渡す
+- 学び/罠:
+  - 描画の途中の `cx.notify()` は「次のフレームを予約しない・このフレームにも効かない」（gpui の `invalidate_view` は描画中だと印だけ付けて終わる）。`cached` の子へ描画中に状態を渡すと古いまま残るので、`window.defer` で描き終えてから渡す
+  - 「考え中」の行とボタンの行は同じ場所で入れ替わり、件数が変わらない。件数の差だけを見る splice では高さが古いまま残るので、ボタンの中身が変わったら末尾を `remeasure_items` する
+  - `NECODER_THEME` の明るいテーマの名前は `necoder-light`（`light` は黙ってダークになる）
+- 検証: `cargo test -p workspace -p agent_panel -p i18n`（変更前 225 / 374 / 10・変更後 230 / 377 / 10、失敗なし）・`cargo check -p necoder`。足した試験は、出す / 出さない条件・末尾の追従と遡り中の位置・検索と記録に入らないこと・狭い幅・2 枚並べた時の対象・二度押し。目視はヘッドレスの gnome-shell + 専用の Xwayland + 使い捨ての `HOME` / `NECODER_HOME` / GUI ソケットで、明暗 × 2 列・3 列（最小幅に近いカード）・日英。XTEST で本物の git の下見（二度押し）・競合 →「競合の解消を依頼」への切り替わり・▾・「指摘 N 件 · 開く」を押した。dev probe に `reply` と `ai-review-state:running|seen` を足した
+- 見ていない: 本物のエージェントのターンが終わってボタンが出る所・本物の AI Review の実行中（見た目は probe で作った）・Captain の会話と Chat の実画面（試験では確認）・mac / Windows
+- 次: なし（`integrate_task` の結果は今も session の番号で付けている。統合の途中でレールを並べ替えると別の Task に付きうるが、以前からで今回は触っていない）

@@ -13,17 +13,6 @@
 //! レビュー担当のターンは Task の phase を動かさない（`notifications.rs` が名前で見分けて素通しする）。
 use crate::workspace::*;
 
-/// review_ready の `AI Review │ ▾` の面（オレンジ・UI-SPEC §1.3）。両テーマ共通。
-const AI_REVIEW_FACE: u32 = 0xf0a24b;
-/// 押した側の hover の面（明るいオレンジ）。
-const AI_REVIEW_FACE_HOVER: u32 = 0xf6b973;
-/// 押している間の面（少し濃いオレンジ）。
-const AI_REVIEW_FACE_ACTIVE: u32 = 0xe08e35;
-/// 枠と左右の区切り（濃いオレンジ）。
-const AI_REVIEW_EDGE: u32 = 0xc27a2c;
-/// オレンジの面の上の文字と ▾（濃い茶。面との比 8:1 前後）。
-const AI_REVIEW_INK: u32 = 0x1f1a14;
-
 /// レビュー担当の席の名前（[`agent_panel::SeatPolicy::id`]）。
 pub(crate) const AI_REVIEW_SEAT: &str = "ai-review";
 /// プロンプトに入れるパッチの上限（バイト）。超えたらファイルの切れ目で切り、残りは stat で見せる。
@@ -286,6 +275,14 @@ fn reviewer_seat() -> agent_panel::SeatPolicy {
     }
 }
 
+/// Task の担当のスレッドか（席に座っていない・レビュー担当の名前でもない）。
+pub(super) fn is_owner_thread(panel: &AgentPanel, thread: usize) -> bool {
+    panel.thread_seat(thread).is_none()
+        && panel
+            .thread_name(thread)
+            .is_some_and(|name| !is_reviewer_thread_name(&name))
+}
+
 impl Workspace {
     /// リポジトリの AI Review の設定（無ければ既定）。
     fn ai_review_setting(repository_id: &str, cx: &App) -> settings::AiReviewSetting {
@@ -304,12 +301,7 @@ impl Workspace {
         panels.extend(session.fleet_agents.iter().cloned());
         panels.into_iter().find_map(|panel| {
             let read = panel.read(cx);
-            let is_owner = |thread: usize| {
-                read.thread_seat(thread).is_none()
-                    && read
-                        .thread_name(thread)
-                        .is_some_and(|name| !is_reviewer_thread_name(&name))
-            };
+            let is_owner = |thread: usize| is_owner_thread(read, thread);
             let active = read.active_thread();
             let thread = if is_owner(active) {
                 Some(active)
@@ -728,12 +720,12 @@ impl Workspace {
         cx.notify();
     }
 
-    /// ▾: 設定のポップオーバーを開く（今の設定で埋める）。
+    /// ▾: 設定のポップオーバーを開く（今の設定で埋める）。会話の最後の ▾ はパネルのイベントで来て窓が無いので、
+    /// 入力欄へのフォーカスは次の描画で渡す。
     pub(crate) fn open_ai_review_popover(
         &mut self,
         space: SpaceId,
         position: Point<gpui::Pixels>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(index) = self.session_index_for_space(&space) else {
@@ -752,7 +744,7 @@ impl Workspace {
             cx.notify();
         })
         .detach();
-        window.focus(&prompt.read(cx).focus_handle(cx), cx);
+        self.chrome.focus_next_frame = Some(prompt.read(cx).focus_handle(cx));
         self.chrome.ai_review_popover = Some(AiReviewPopover {
             space,
             repository_id,
@@ -823,8 +815,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// カード見出しの `AI Review │ ▾`（+ 指摘があれば「指摘 N 件 · 開く」）。review_ready / merge_ready のフォーカス中のカードだけが呼ぶ。
-    /// オレンジの面で目立たせるのは review_ready（`emphasized`）だけ。merge_ready は控えめな枠のボタン。
     /// カードの AI Review をオレンジで目立たせるか。review_ready は常に（ターンが終わった直後の次の一手）。
     /// merge_ready は AI Review がまだ判定を返していない時だけ — 「衝突を確かめる」で review_ready から
     /// merge_ready に進んでも、まだ見ていなければ目立ったまま。見終えたら控えめに戻す（次へ = 統合が主役）。
@@ -863,147 +853,36 @@ impl Workspace {
         self.chrome.task_work_epochs.get(space).copied().unwrap_or(0)
     }
 
-    pub(super) fn render_ai_review_buttons(
+    /// `AI Review │ ▾`（+ 指摘があれば「指摘 N 件 · 開く」）の今の内容。カードの見出しと会話の最後が同じ物を描く。
+    /// 目立たせる（オレンジの面）かは [`Self::ai_review_emphasized`]。
+    pub(super) fn ai_review_button(
         &self,
-        index: usize,
-        emphasized: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let theme = &self.theme;
-        let space = self.project_sessions.projects[index].task_space.id.clone();
-        let state = self.chrome.ai_reviews.get(&space);
+        space: &SpaceId,
+        phase: TaskPhase,
+    ) -> agent_panel::ReviewButton {
+        let state = self.chrome.ai_reviews.get(space);
         let running = matches!(
             state,
             Some(AiReviewState::Preparing | AiReviewState::Running)
         );
-        let findings = match state {
-            Some(AiReviewState::Findings(reply)) => Some(count_findings(reply)),
-            _ => None,
-        };
-        let (bg2, border, fg0, fg1) = (theme.bg2, theme.border, theme.fg0, theme.fg1);
-        // split button だけはオレンジの面で目立たせる（UI-SPEC §1.3 の許可リスト・両テーマ共通の固定色）。
-        // 走っている間は面を薄め、文字はテーマの fg1 に戻す（押せないことが分かるように）。
-        // 強調しない時（merge_ready で AI Review を見終えた後）はテーマの枠・面・文字の控えめなボタン
-        // （どちらにするかは ai_review_emphasized）。
-        let (face, face_hover, face_active, edge, ink) = if emphasized {
-            (
-                theme_core::color_from_hex(AI_REVIEW_FACE),
-                theme_core::color_from_hex(AI_REVIEW_FACE_HOVER),
-                theme_core::color_from_hex(AI_REVIEW_FACE_ACTIVE),
-                theme_core::color_from_hex(AI_REVIEW_EDGE),
-                theme_core::color_from_hex(AI_REVIEW_INK),
-            )
-        } else {
-            (theme.bg1, bg2, theme.bg3, border, fg0)
-        };
-        let (split_face, split_ink) = if running {
-            (face.opacity(0.35), fg1)
-        } else {
-            (face, ink)
-        };
         let label = if running {
             i18n::t!("fleet.ai_review_running")
         } else {
             i18n::t!("fleet.ai_review")
         };
-        let start_space = space.clone();
-        let menu_space = space.clone();
-        let open_space = space;
-        let split = div()
-            .id(("ai-review-split", index))
-            .flex_none()
-            .flex()
-            .items_center()
-            .h(px(18.))
-            .border_1()
-            .border_color(edge)
-            .rounded(px(4.))
-            .overflow_hidden()
-            .bg(split_face)
-            .text_size(px(10.))
-            .child(
-                div()
-                    .id(("ai-review-start", index))
-                    .h_full()
-                    .px(px(6.))
-                    .flex()
-                    .items_center()
-                    .whitespace_nowrap()
-                    .text_color(split_ink)
-                    .child(SharedString::from(label))
-                    .when(!running, |button| {
-                        button
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(face_hover))
-                            .active(move |style| style.bg(face_active))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.start_ai_review(start_space.clone(), cx);
-                                }),
-                            )
-                    }),
-            )
-            .child(div().flex_none().w(px(1.)).h_full().bg(edge))
-            .child(
-                div()
-                    .id(("ai-review-menu", index))
-                    .h_full()
-                    .px(px(5.))
-                    .flex()
-                    .items_center()
-                    .text_color(split_ink)
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(face_hover).text_color(ink))
-                    .active(move |style| style.bg(face_active).text_color(ink))
-                    .tooltip(Tooltip::text(
-                        i18n::t!("fleet.ai_review_settings_title"),
-                        self.theme.clone(),
-                    ))
-                    .child("▾")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.open_ai_review_popover(
-                                menu_space.clone(),
-                                event.position,
-                                window,
-                                cx,
-                            );
-                        }),
-                    ),
-            );
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .child(split)
-            .when_some(findings, |group, count| {
-                group
-                    .child(
-                        div()
-                            .id(("ai-review-open", index))
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .text_size(px(10.))
-                            .text_color(fg1)
-                            .cursor_pointer()
-                            .hover(move |style| style.text_color(fg0))
-                            .child(SharedString::from(
-                                i18n::t!("fleet.ai_review_open", "count" => count),
-                            ))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_ai_review_thread(open_space.clone(), cx);
-                                }),
-                            ),
-                    )
-            })
+        let findings = match state {
+            Some(AiReviewState::Findings(reply)) => Some(SharedString::from(
+                i18n::t!("fleet.ai_review_open", "count" => count_findings(reply)),
+            )),
+            _ => None,
+        };
+        agent_panel::ReviewButton {
+            label: label.into(),
+            running,
+            emphasized: self.ai_review_emphasized(space, phase),
+            menu_tip: i18n::t!("fleet.ai_review_settings_title").into(),
+            findings,
+        }
     }
 
     /// ▾ の設定のポップオーバー（UI-SPEC の Task カード・FLEET-V2 §4.5）。外側を押すと保存せずに閉じる。
@@ -1154,9 +1033,7 @@ impl Workspace {
         let left = (popover.position.x - px(290.)).max(px(8.));
         let card = div()
             .id("ai-review-popover")
-            .absolute()
-            .left(left)
-            .top(popover.position.y + px(10.))
+            .debug_selector(|| "ai-review-popover".to_string())
             .w(px(300.))
             .flex()
             .flex_col()
@@ -1244,7 +1121,13 @@ impl Workspace {
                     MouseButton::Right,
                     cx.listener(|this, _, _, cx| this.close_ai_review_popover(cx)),
                 )
-                .child(card)
+                // 会話の最後（窓の下の方）の ▾ から開いても、窓の中に収める。
+                .child(
+                    gpui::anchored()
+                        .position(point(left, popover.position.y + px(10.)))
+                        .snap_to_window_with_margin(px(8.))
+                        .child(card),
+                )
                 .into_any_element(),
         )
     }
@@ -1627,7 +1510,7 @@ mod tests {
             )
         });
         // ▾ で設定を選んで保存する（repo ごと）。
-        let (space, repository_id) = workspace.update_in(cx, |workspace, window, cx| {
+        let (space, repository_id) = workspace.update_in(cx, |workspace, _window, cx| {
             for session in &mut workspace.project_sessions.sessions {
                 session._watch = None;
                 session._watch_pump = None;
@@ -1642,7 +1525,7 @@ mod tests {
             slot.task_space.phase = TaskPhase::ReviewReady;
             let space = slot.task_space.id.clone();
             let repository_id = slot.repository_key().to_string();
-            workspace.open_ai_review_popover(space.clone(), point(px(400.), px(40.)), window, cx);
+            workspace.open_ai_review_popover(space.clone(), point(px(400.), px(40.)), cx);
             workspace.set_ai_review_draft(Some("Codex".to_string()), "gpt-review".to_string(), cx);
             if let Some(popover) = workspace.chrome.ai_review_popover.as_ref() {
                 popover

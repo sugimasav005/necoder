@@ -805,6 +805,19 @@ impl Workspace {
                 let space = slot.task_space.id.clone();
                 self.integrate_task(space, cx);
             }
+            // 選択中の Task の担当の会話に、長めの返事を 1 つ足す（会話の最後のボタンを撮る・エージェントには送らない）。
+            "reply" => {
+                let panel = self.agent_panel.clone();
+                panel.update(cx, |panel, cx| {
+                    let thread = panel.active_thread();
+                    let body = "設定の読み込みを 1 か所にまとめました。\n\n".repeat(argument.parse().unwrap_or(1));
+                    panel.debug_push_agent_reply(
+                        thread,
+                        &format!("{body}- `load_settings` を追加\n- 呼び出し元 3 か所を置き換え\n- `cargo test` は全部通りました"),
+                        cx,
+                    );
+                });
+            }
             // 選択中の Task を review_ready にする（AI Review の split button と「衝突を確かめる」を撮る・FLEET-V2 §4.5）。
             "review-ready" => {
                 let index = self.project_sessions.active;
@@ -849,6 +862,21 @@ impl Workspace {
                 );
                 cx.notify();
             }
+            // 選択中の Task の AI Review を、走っている（`running`）/ 見終えた（`seen`・merge_ready で控えめな枠になる）
+            // ことにする（見た目だけ・エージェントには送らない）。
+            "ai-review-state" => {
+                let index = self.project_sessions.active;
+                let space = self.project_sessions.projects[index].task_space.id.clone();
+                if argument == "running" {
+                    self.chrome
+                        .ai_reviews
+                        .insert(space, super::ai_review::AiReviewState::Running);
+                } else {
+                    let epoch = self.chrome.task_work_epochs.get(&space).copied().unwrap_or(0);
+                    self.chrome.ai_reviewed.insert(space, epoch);
+                }
+                cx.notify();
+            }
             // 「指摘 N 件 · 開く」を押す（レビュー担当のスレッドを前面に）。
             "ai-review-open" => {
                 let index = self.project_sessions.active;
@@ -863,7 +891,7 @@ impl Workspace {
                     .split_once(',')
                     .and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?)))
                     .unwrap_or((900., 90.));
-                self.open_ai_review_popover(space, point(px(x), px(y)), window, cx);
+                self.open_ai_review_popover(space, point(px(x), px(y)), cx);
             }
             // ＋ Task の作成中の行を段ごとに仕込む（O20・worktree は作らない）。
             "creating" => self.debug_seed_task_creations(cx),
