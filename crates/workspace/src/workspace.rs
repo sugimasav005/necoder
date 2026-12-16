@@ -1637,6 +1637,8 @@ struct ChromeState {
     /// 統合先の手元の変更で統合を断った Task と、その理由の 1 行（ファイルの名指し・2026-10-03）。
     /// merge_ready の間、要対応カードに warn の行で出す。もう一度「統合」を押したら外す。起動している間だけ。
     task_integration_blocked: HashMap<SpaceId, SharedString>,
+    /// 「衝突を確かめる」の下見を走らせている Task（終わるまで次を始めない）。起動している間だけ。
+    task_conflict_checks: std::collections::HashSet<SpaceId>,
     /// AI Review の状態（Task ごと・FLEET-V2 §4.5）。指摘があればカードに「指摘 N 件 · 開く」。起動している間だけ。
     ai_reviews: HashMap<SpaceId, ai_review::AiReviewState>,
     /// Task の作業の世代（Task が作業に戻るたびに 1 進む・無ければ 0）。AI Review がどの変更を見たかの目印。
@@ -2661,6 +2663,8 @@ impl Render for Workspace {
         // 作業面の出入りで Agent パネルの chrome を合わせる（面を切り替える入口が複数あるので、
         // 呼び出し側に配らず毎 render で 1 箇所に集める＝上の native view と同じ流儀）。
         self.sync_embedded_panels(cx);
+        // 会話の最後のボタン（AI Review・次へ）を、この描画の見出しと同じ状態にする。
+        self.sync_turn_actions(window, cx);
 
         if self.has_pending_shell_effects() {
             let workspace = cx.entity();

@@ -988,8 +988,12 @@ impl Workspace {
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _, _window, cx| {
+                                    cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
                                         cx.stop_propagation();
+                                        // 二度押しの 2 回目は数えない（1 回目で描き直された別のボタンに落ちる）。
+                                        if event.click_count > 1 {
+                                            return;
+                                        }
                                         this.ask_task_to_resolve_conflicts(
                                             space_for_resolve.clone(),
                                             cx,
@@ -1006,10 +1010,14 @@ impl Workspace {
                                     true,
                                     &theme,
                                 )
+                                .debug_selector(move || format!("control-integrate-{position}"))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _, _window, cx| {
+                                    cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
                                         cx.stop_propagation();
+                                        if event.click_count > 1 {
+                                            return;
+                                        }
                                         this.integrate_task(space_for_integrate.clone(), cx);
                                     }),
                                 ),
@@ -1023,10 +1031,14 @@ impl Workspace {
                                     true,
                                     &theme,
                                 )
+                                .debug_selector(move || format!("control-radar-{position}"))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _, _window, cx| {
+                                    cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
                                         cx.stop_propagation();
+                                        if event.click_count > 1 {
+                                            return;
+                                        }
                                         this.check_task_conflicts(space.clone(), cx);
                                     }),
                                 ),

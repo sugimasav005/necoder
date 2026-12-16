@@ -604,6 +604,7 @@ fleet:
   mode_hint: "並走を Fleet で見る（%{key}）"
   toast_no_integration_space: "統合先が開かれていません"
   toast_radar_clean: "Conflict Radar: 統合可能です"
+  toast_radar_stale: "確かめている間に Task の状態が変わりました。もう一度、衝突を確かめてください"
   toast_merge_preview_failed: "マージのプレビューに失敗: %{error}"
   toast_integrated: "Task を統合先に統合しました"
   toast_integrate_failed: "統合できません: %{error}"

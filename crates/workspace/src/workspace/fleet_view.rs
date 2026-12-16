@@ -349,45 +349,73 @@ impl Workspace {
         };
         let host = integration.worktree.host().clone();
         let root = integration.worktree.root().to_path_buf();
+        // 確かめている間の二度押しで、もう一つ下見を走らせない。
+        if !self.chrome.task_conflict_checks.insert(space.clone()) {
+            return;
+        }
+        // 待っている間に担当が作業へ戻ったら、結果はもう今の変更の物ではない。AI Review の結果を渡しただけの
+        // ターンは世代が進まないので、phase も一緒に覚える。
+        let started = (
+            self.project_sessions.projects[task_index].task_space.phase,
+            self.task_work_epoch(&space),
+        );
+        cx.notify();
         cx.spawn(async move |workspace, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { project::preview_merge_on(host.as_ref(), &root, &branch) })
                 .await;
-            let _ = workspace.update(cx, |workspace, cx| match result {
-                Ok(preview) if preview.clean => {
-                    workspace.transition_task_space(
-                        task_index,
-                        TaskPhase::MergeReady,
-                        "merge_preview_clean",
-                        Some("Conflict Radar: clean"),
-                        cx,
-                    );
-                    workspace.push_toast(
-                        i18n::t!("fleet.toast_radar_clean").into(),
+            let _ = workspace.update(cx, |workspace, cx| {
+                workspace.chrome.task_conflict_checks.remove(&space);
+                cx.notify();
+                // 待っている間にレールの並びが変わっていても、別の Task に結果を付けない。
+                let Some(task_index) = workspace.session_index_for_space(&space) else {
+                    return;
+                };
+                let current = (
+                    workspace.project_sessions.projects[task_index].task_space.phase,
+                    workspace.task_work_epoch(&space),
+                );
+                match result {
+                    Ok(_) if current != started => workspace.push_toast(
+                        i18n::t!("fleet.toast_radar_stale").into(),
                         workspace.accent(),
                         cx,
-                    );
-                }
-                Ok(preview) => {
-                    workspace.transition_task_space(
-                        task_index,
-                        TaskPhase::ChangesRequested,
-                        "merge_preview_conflict",
-                        Some(&preview.detail),
-                        cx,
-                    );
-                    workspace.push_toast(
-                        SharedString::from(format!("Conflict Radar: {}", preview.detail)),
+                    ),
+                    Ok(preview) if preview.clean => {
+                        workspace.transition_task_space(
+                            task_index,
+                            TaskPhase::MergeReady,
+                            "merge_preview_clean",
+                            Some("Conflict Radar: clean"),
+                            cx,
+                        );
+                        workspace.push_toast(
+                            i18n::t!("fleet.toast_radar_clean").into(),
+                            workspace.accent(),
+                            cx,
+                        );
+                    }
+                    Ok(preview) => {
+                        workspace.transition_task_space(
+                            task_index,
+                            TaskPhase::ChangesRequested,
+                            "merge_preview_conflict",
+                            Some(&preview.detail),
+                            cx,
+                        );
+                        workspace.push_toast(
+                            SharedString::from(format!("Conflict Radar: {}", preview.detail)),
+                            workspace.accent(),
+                            cx,
+                        );
+                    }
+                    Err(error) => workspace.push_toast(
+                        SharedString::from(i18n::t!("fleet.toast_merge_preview_failed", "error" => format!("{error:#}"))),
                         workspace.accent(),
                         cx,
-                    );
+                    ),
                 }
-                Err(error) => workspace.push_toast(
-                    SharedString::from(i18n::t!("fleet.toast_merge_preview_failed", "error" => format!("{error:#}"))),
-                    workspace.accent(),
-                    cx,
-                ),
             });
         })
         .detach();
@@ -413,6 +441,7 @@ impl Workspace {
         let integration = &self.project_sessions.projects[integration_index];
         let host = integration.worktree.host().clone();
         let root = integration.worktree.root().to_path_buf();
+        let integration_space = integration.task_space.id.clone();
         // 前に手元の変更で断った理由は、統合し直すので外す（また断れば付け直す）。
         self.chrome.task_integration_blocked.remove(&space);
         self.transition_task_space(
@@ -427,69 +456,77 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move { project::integrate_branch_on(host.as_ref(), &root, &branch) })
                 .await;
-            let _ = workspace.update(cx, |workspace, cx| match result {
-                Ok(head_oid) => {
-                    workspace.chrome.task_conflicts.remove(&space);
-                    if let Some(slot) = workspace
-                        .project_sessions
-                        .projects
-                        .get_mut(integration_index)
-                    {
-                        slot.task_space.head_oid = Some(head_oid);
+            let _ = workspace.update(cx, |workspace, cx| {
+                // 待っている間にレールの並べ替え・取り外しで番号がずれていても、別の枠に結果を付けない。
+                // 外された枠には付けず、残っている方だけ更新する。
+                let task_index = workspace.session_index_for_space(&space);
+                match result {
+                    Ok(head_oid) => {
+                        workspace.chrome.task_conflicts.remove(&space);
+                        let integration_index = workspace.session_index_for_space(&integration_space);
+                        if let Some(index) = integration_index {
+                            workspace.project_sessions.projects[index].task_space.head_oid = Some(head_oid);
+                            workspace.persist_task_space(index, cx);
+                        }
+                        if let Some(task_index) = task_index {
+                            workspace.transition_task_space(
+                                task_index,
+                                TaskPhase::Integrated,
+                                "integration_succeeded",
+                                None,
+                                cx,
+                            );
+                        }
+                        if let Some(index) = integration_index {
+                            workspace.refresh_git_status_for(index, cx);
+                        }
+                        workspace.push_toast(
+                            i18n::t!("fleet.toast_integrated").into(),
+                            workspace.accent(),
+                            cx,
+                        );
                     }
-                    workspace.persist_task_space(integration_index, cx);
-                    workspace.transition_task_space(
-                        task_index,
-                        TaskPhase::Integrated,
-                        "integration_succeeded",
-                        None,
-                        cx,
-                    );
-                    workspace.refresh_git_status_for(integration_index, cx);
-                    workspace.push_toast(
-                        i18n::t!("fleet.toast_integrated").into(),
-                        workspace.accent(),
-                        cx,
-                    );
-                }
-                Err(error) => {
-                    // 統合先の手元の変更で断った時は、ファイルを名指しした自分の言葉で（要対応カードの
-                    // 1 行・ニュース・台帳のイベントにも同じ理由を残す・2026-10-03）。
-                    let blocking = error.downcast_ref::<project::BlockingLocalChanges>();
-                    let summary =
-                        blocking.map_or_else(|| format!("{error:#}"), blocked_integration_summary);
-                    workspace.transition_task_space(
-                        task_index,
-                        TaskPhase::MergeReady,
-                        "integration_failed",
-                        Some(&summary),
-                        cx,
-                    );
-                    if let Some(blocking) = blocking {
-                        workspace
-                            .chrome
-                            .task_integration_blocked
-                            .insert(space.clone(), SharedString::from(summary));
-                        // 名指ししたファイルを読む時間が要るので、失敗の知らせ（長め）で出す。
-                        let (text, details) = blocked_integration_toast(blocking);
-                        workspace.push_failure_toast(SharedString::from(text), details, cx);
-                        return;
-                    }
-                    // 競合なら覚えて、「次へ」を「競合を直させる」にする（O19）。
-                    let text = match error.downcast_ref::<project::MergeConflicts>() {
-                        Some(conflicts) => {
+                    Err(error) => {
+                        // 統合先の手元の変更で断った時は、ファイルを名指しした自分の言葉で（要対応カードの
+                        // 1 行・ニュース・台帳のイベントにも同じ理由を残す・2026-10-03）。
+                        let blocking = error.downcast_ref::<project::BlockingLocalChanges>();
+                        let summary =
+                            blocking.map_or_else(|| format!("{error:#}"), blocked_integration_summary);
+                        if let Some(task_index) = task_index {
+                            workspace.transition_task_space(
+                                task_index,
+                                TaskPhase::MergeReady,
+                                "integration_failed",
+                                Some(&summary),
+                                cx,
+                            );
+                        }
+                        if let Some(blocking) = blocking {
                             workspace
                                 .chrome
-                                .task_conflicts
-                                .insert(space.clone(), conflicts.paths.clone());
-                            i18n::t!(
-                                "fleet.toast_integrate_conflicts",
-                                "count" => conflicts.paths.len()
-                            )
+                                .task_integration_blocked
+                                .insert(space.clone(), SharedString::from(summary));
+                            // 名指ししたファイルを読む時間が要るので、失敗の知らせ（長め）で出す。
+                            let (text, details) = blocked_integration_toast(blocking);
+                            workspace.push_failure_toast(SharedString::from(text), details, cx);
+                            return;
                         }
-                        None => i18n::t!("fleet.toast_integrate_failed", "error" => format!("{error:#}")),
-                    };
-                    workspace.push_toast(SharedString::from(text), workspace.accent(), cx);
+                        // 競合なら覚えて、「次へ」を「競合を直させる」にする（O19）。
+                        let text = match error.downcast_ref::<project::MergeConflicts>() {
+                            Some(conflicts) => {
+                                workspace
+                                    .chrome
+                                    .task_conflicts
+                                    .insert(space.clone(), conflicts.paths.clone());
+                                i18n::t!(
+                                    "fleet.toast_integrate_conflicts",
+                                    "count" => conflicts.paths.len()
+                                )
+                            }
+                            None => i18n::t!("fleet.toast_integrate_failed", "error" => format!("{error:#}")),
+                        };
+                        workspace.push_toast(SharedString::from(text), workspace.accent(), cx);
+                    }
                 }
             });
         })

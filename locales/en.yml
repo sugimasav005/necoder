@@ -603,6 +603,7 @@ fleet:
   mode_hint: "See them run side by side in Fleet (%{key})"
   toast_no_integration_space: IntegrationSpace is not open
   toast_radar_clean: "Conflict Radar: ready to integrate"
+  toast_radar_stale: "The Task changed while checking. Check conflicts again"
   toast_merge_preview_failed: "Merge preview failed: %{error}"
   toast_integrated: Task integrated into the IntegrationSpace
   toast_integrate_failed: "Cannot integrate: %{error}"

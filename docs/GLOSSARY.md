@@ -53,6 +53,7 @@
 | ↳ **ピン**（舞台に並べる Task を選ぶ） | `pinned` | 並べる | Pin |
 | **系譜の帯**（舞台の上の 1 行の系譜・押すとその Task へ。4 表示の編隊図はブリッジのサイドペイン） | `lineage_strip` | 系譜 | Lineage |
 | **次へ**（phase に応じた唯一の主操作ボタン） | `next_action` | （phase 別の語） | （phase 別） |
+| **会話の最後のボタン**（review_ready / merge_ready の Task の担当の会話で、最後のメッセージのすぐ下に出す AI Review と次へ。見出しと同じ操作・画面だけで会話の記録には入らない） | `TurnActions` / `task_turn_actions` / `press_turn_action` | （ボタンの文言は見出しと同じ） | （同左） |
 | **衝突を確かめる**（統合先との `git merge-tree` の下見だけ。人や AI のコードレビューではない。きれいなら merge_ready・競合なら changes_requested。← レビューへ / Radar 実行） | `check_task_conflicts` / `fleet.next_check_conflicts` | 衝突を確かめる | Check conflicts |
 | **AI Review**（review_ready / merge_ready の Task を、統合の前に別のモデルの AI にコードレビューさせる。カード見出しの split button `AI Review \| ▾`。左で設定のまま始め、▾ で設定のポップオーバー） | `start_ai_review` / `fleet.ai_review` | AI Review | AI Review |
 | ↳ **レビュアー**（役割名・エージェント・モデル・追加プロンプトの組。設定は repo ごとの一覧 `ai_review.<repository_id>.reviewers`。UI は今 1 つ分） | `settings_core::{AiReviewSetting, ReviewerSetting}` | レビュアー | Reviewer |

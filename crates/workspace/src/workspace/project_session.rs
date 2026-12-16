@@ -916,6 +916,7 @@ impl Workspace {
                 held_proposal_rows: HashMap::new(),
                 task_conflicts: HashMap::new(),
                 task_integration_blocked: HashMap::new(),
+                task_conflict_checks: std::collections::HashSet::new(),
                 ai_reviews: HashMap::new(),
                 task_work_epochs: HashMap::new(),
                 ai_review_epochs: HashMap::new(),
