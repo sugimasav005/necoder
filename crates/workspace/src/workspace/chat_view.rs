@@ -1354,9 +1354,7 @@ impl Workspace {
                 item("chat-ctx-reveal", i18n::t!("chat.reveal_folder")).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _window, cx| {
-                        if let Err(error) = project::reveal_in_finder_local(&dir) {
-                            eprintln!("フォルダを表示できない: {error:#}");
-                        }
+                        this.reveal_chat_folder(&dir, cx);
                         this.close_chat_menu(cx);
                     }),
                 ),
@@ -1588,6 +1586,19 @@ impl Workspace {
             )
     }
 
+    /// チャットのフォルダを Finder で表示する（Linux は「フォルダーを開く」）。Linux は開けなければ
+    /// 理由を画面に出す。macOS / Windows は従来どおり標準エラーだけ。
+    fn reveal_chat_folder(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        match project::reveal_in_finder_local(dir) {
+            Ok(Some(opening)) => self.report_folder_opening(opening, cx),
+            Ok(None) => {}
+            Err(error) if cfg!(any(windows, target_os = "macos")) => {
+                eprintln!("フォルダを表示できない: {error:#}");
+            }
+            Err(error) => self.push_reveal_failure(&error, cx),
+        }
+    }
+
     /// statusbar の左: いま見ているチャットのフォルダ（押すと Finder で開く）。
     pub(crate) fn render_chat_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
@@ -1619,11 +1630,7 @@ impl Workspace {
             .when_some(dir, |element, dir| {
                 element.cursor_pointer().on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |_this, _, _window, _cx| {
-                        if let Err(error) = project::reveal_in_finder_local(&dir) {
-                            eprintln!("フォルダを表示できない: {error:#}");
-                        }
-                    }),
+                    cx.listener(move |this, _, _window, cx| this.reveal_chat_folder(&dir, cx)),
                 )
             })
     }

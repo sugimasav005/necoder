@@ -1357,8 +1357,10 @@ explorer:
   ctx_open_web_tab: Open in Web tab (Design mode)
   ctx_reveal: Reveal in Finder
   ctx_reveal_windows: Show in File Explorer
+  ctx_reveal_linux: Open Folder
   trash_failed: "Couldn't move to the Trash: %{error}"
   reveal_failed: "Couldn't show it: %{error}"
+  reveal_failed_linux: "Couldn't open the folder: %{error}"
   open_default_failed: "Couldn't open with the default app: %{error}"
   file_operation_failed: "The file operation failed: %{error}"
   ctx_new_file: New file
@@ -2125,6 +2127,7 @@ chat:
   pin: Pin
   unpin: Unpin
   reveal_folder: Reveal folder
+  reveal_folder_linux: Open Folder
   export_markdown: Export conversation as Markdown
   export_file_name: conversation.md
   export_you: You

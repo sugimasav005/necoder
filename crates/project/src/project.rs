@@ -3018,16 +3018,88 @@ fn parse_trash_destination(printed: &str, original: &Path) -> Option<PathBuf> {
 }
 
 /// Finder で対象を表示（親フォルダを開いて選択状態にする）。macOS の `open -R`・Windows は
-/// エクスプローラーの `/select`。
-pub fn reveal_in_finder_local(path: &Path) -> Result<()> {
+/// エクスプローラーの `/select`。どちらも終わっているので `None` を返す。
+///
+/// Linux は「フォルダーを開く」: フォルダはそれ自体を、ファイルは親フォルダを既定のファイルマネージャーで
+/// 開く（[`folder_to_open`]・`xdg-open`）。起動の結果はまだ分からないので、[`FolderOpening`] を返す。
+/// 呼び出し側は [`FolderOpening::wait_in_background`] で失敗を受け取って知らせる。
+pub fn reveal_in_finder_local(path: &Path) -> Result<Option<FolderOpening>> {
     #[cfg(windows)]
-    let revealed = windows_shell::reveal_in_explorer(path);
-    #[cfg(not(windows))]
-    let revealed = reveal_in_finder_macos(path);
+    let revealed = windows_shell::reveal_in_explorer(path).map(|()| None);
+    #[cfg(target_os = "macos")]
+    let revealed = reveal_in_finder_macos(path).map(|()| None);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let revealed = folder_to_open(path)
+        .and_then(|folder| FolderOpening::start(child_process::command("xdg-open"), &folder))
+        .map(Some);
     revealed
 }
 
-#[cfg(not(windows))]
+/// 「フォルダーを開く」で開くフォルダ。フォルダ（フォルダへのリンクも）はそれ自体、ファイルは入っている
+/// 親フォルダ。リンク切れのリンクも、在るものなので親を開く。
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+fn folder_to_open(path: &Path) -> Result<PathBuf> {
+    if path.is_dir() {
+        return Ok(path.to_path_buf());
+    }
+    anyhow::ensure!(
+        path.symlink_metadata().is_ok(),
+        "存在しない: {}",
+        path.display()
+    );
+    path.parent()
+        .map(Path::to_path_buf)
+        .with_context(|| format!("親フォルダが無い: {}", path.display()))
+}
+
+/// 起動したばかりの「フォルダーを開く」（Linux）。開けたかどうかは `xdg-open` の終わり方で分かる。
+#[must_use = "待たないと、開けなかったことに気づけない"]
+pub struct FolderOpening {
+    child: std::process::Child,
+    folder: PathBuf,
+}
+
+impl FolderOpening {
+    /// `opener`（`xdg-open`）に `folder` を渡して起動する。シェルは通さないので、空白や日本語もそのまま渡る。
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+    fn start(mut opener: std::process::Command, folder: &Path) -> Result<Self> {
+        let program = opener.get_program().to_string_lossy().into_owned();
+        let child = opener
+            .arg(folder)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .with_context(|| format!("{program} の起動に失敗"))?;
+        Ok(Self {
+            child,
+            folder: folder.to_path_buf(),
+        })
+    }
+
+    /// 終わるのを専用のスレッドで待ち、結果を `finished` に渡す。デスクトップ環境によっては `xdg-open` が
+    /// ファイルマネージャーを閉じるまで終わらないので、共用のスレッドプールを塞がない。
+    pub fn wait_in_background(self, finished: impl FnOnce(Result<()>) + Send + 'static) -> Result<()> {
+        std::thread::Builder::new()
+            .name("necoder-open-folder".to_string())
+            .spawn(move || finished(self.wait()))
+            .context("フォルダーを開いた結果を待つスレッドを作れない")?;
+        Ok(())
+    }
+
+    fn wait(mut self) -> Result<()> {
+        let status = self.child.wait().context("xdg-open の終了を待てない")?;
+        // 終了コードの意味は xdg-open(1)。
+        let reason = match status.code() {
+            Some(0) => return Ok(()),
+            Some(2) => "フォルダーが見つからない".to_string(),
+            Some(3) => "フォルダーを開くアプリが見つからない".to_string(),
+            Some(4) => "ファイルマネージャーを起動できない".to_string(),
+            _ => format!("xdg-open が失敗（{status}）"),
+        };
+        anyhow::bail!("{reason}: {}", self.folder.display())
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn reveal_in_finder_macos(path: &Path) -> Result<()> {
     anyhow::ensure!(path.exists(), "存在しない: {}", path.display());
     let status = child_process::command("/usr/bin/open")
@@ -3182,6 +3254,67 @@ impl imara_diff::Sink for HunkCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 「フォルダーを開く」が開くもの: フォルダはそれ自体・ファイルは親・無いものは理由を返す。
+    #[test]
+    fn opening_a_folder_picks_the_folder_itself_or_the_parent_of_a_file() {
+        let root = std::env::temp_dir().join(format!("necoder_folder_to_open_{}", std::process::id()));
+        let _removed = std::fs::remove_dir_all(&root);
+        let folder = root.join("空白 と 日本語");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("メモ 1.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        assert_eq!(folder_to_open(&root).unwrap(), root);
+        assert_eq!(folder_to_open(&folder).unwrap(), folder);
+        assert_eq!(folder_to_open(&file).unwrap(), folder);
+        let missing = folder_to_open(&root.join("無い")).unwrap_err();
+        assert!(missing.to_string().contains("存在しない"), "{missing:#}");
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&folder, &link).unwrap();
+            assert_eq!(folder_to_open(&link).unwrap(), link, "フォルダへのリンクは中を開く");
+            let broken = folder.join("broken");
+            std::os::unix::fs::symlink(root.join("無い"), &broken).unwrap();
+            assert_eq!(folder_to_open(&broken).unwrap(), folder);
+        }
+        let _removed = std::fs::remove_dir_all(&root);
+    }
+
+    /// パスは 1 つの引数のまま渡り、起動できない・開けないは理由つきの失敗になる。終わりは別スレッドで待つ。
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_folder_reports_how_it_ended() {
+        let folder = Path::new("/tmp/空白 と 日本語");
+        let shell = |script: &str| {
+            let mut command = child_process::command("sh");
+            command.args(["-c", script, "sh"]);
+            FolderOpening::start(command, folder).unwrap()
+        };
+        shell(r#"[ "$#" = 1 ] && [ "$1" = "/tmp/空白 と 日本語" ]"#)
+            .wait()
+            .unwrap();
+        let no_application = shell("exit 3").wait().unwrap_err().to_string();
+        assert!(no_application.contains("アプリが見つからない"), "{no_application}");
+        assert!(no_application.contains("空白 と 日本語"), "{no_application}");
+        assert!(shell("exit 4").wait().is_err());
+        assert!(FolderOpening::start(
+            child_process::command("necoder-no-such-opener"),
+            folder
+        )
+        .is_err());
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        shell("sleep 0.2; exit 4")
+            .wait_in_background(move |result| sender.send(result.is_err()).unwrap())
+            .unwrap();
+        assert!(receiver.try_recv().is_err(), "呼び出し側は終わりを待たない");
+        assert!(receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap());
+    }
 
     /// watch イベントは無視ディレクトリ**配下のファイル**のパスで来る（`target/debug/x.d` 等）。
     /// ディレクトリ規則 `/target/` はそのパス自体には当たらないので、親を辿って判定する。

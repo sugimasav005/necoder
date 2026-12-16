@@ -1358,8 +1358,10 @@ explorer:
   ctx_open_web_tab: Web タブで開く（Design モード）
   ctx_reveal: Finder で表示
   ctx_reveal_windows: エクスプローラーで表示
+  ctx_reveal_linux: フォルダーを開く
   trash_failed: "ゴミ箱に入れられませんでした: %{error}"
   reveal_failed: "表示できませんでした: %{error}"
+  reveal_failed_linux: "フォルダーを開けませんでした: %{error}"
   open_default_failed: "既定のアプリで開けませんでした: %{error}"
   file_operation_failed: "ファイル操作に失敗しました: %{error}"
   ctx_new_file: 新規ファイル
@@ -2126,6 +2128,7 @@ chat:
   pin: ピン留め
   unpin: ピン留めを外す
   reveal_folder: フォルダを表示
+  reveal_folder_linux: フォルダーを開く
   export_markdown: 会話を Markdown で書き出す
   export_file_name: 会話.md
   export_you: あなた

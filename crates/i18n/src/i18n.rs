@@ -36,20 +36,33 @@ static CURRENT_LOCALE: LazyLock<RwLock<String>> =
 /// Windows で先に探す、キーの後ろに付ける印（`explorer.ctx_reveal` → `explorer.ctx_reveal_windows`）。
 pub const WINDOWS_KEY_SUFFIX: &str = "_windows";
 
+/// Linux で先に探す、キーの後ろに付ける印（`explorer.ctx_reveal` → `explorer.ctx_reveal_linux`）。
+pub const LINUX_KEY_SUFFIX: &str = "_linux";
+
+/// この OS で先に探す印。macOS は元のキーが自分の文なので無い。
+const PLATFORM_KEY_SUFFIX: Option<&str> = if cfg!(windows) {
+    Some(WINDOWS_KEY_SUFFIX)
+} else if cfg!(target_os = "macos") {
+    None
+} else {
+    Some(LINUX_KEY_SUFFIX)
+};
+
 /// キーを現在ロケールで翻訳する。無ければ en、それも無ければキー自身を返す（画面が空にならない）。
 ///
-/// Windows では先に `<キー>_windows` を探す（「Finder で表示」→「エクスプローラーで表示」のように、
-/// OS で呼び名が違う文言を呼び出し側の分岐なしで出し分ける）。無ければ元のキー（mac / Linux と同じ文）。
+/// Windows では先に `<キー>_windows`、Linux では `<キー>_linux` を探す（「Finder で表示」→
+/// 「エクスプローラーで表示」「フォルダーを開く」のように、OS で呼び名が違う文言を呼び出し側の分岐なしで
+/// 出し分ける）。無ければ元のキー（mac と同じ文）。
 pub fn translate(key: &str) -> String {
-    translate_on(&current_locale(), key, cfg!(windows))
+    translate_on(&current_locale(), key, PLATFORM_KEY_SUFFIX)
 }
 
 /// [`translate`] の中身（ロケールと OS を引数で受ける＝共有のロケールに触れずに試せる）。
-/// `windows` なら `<キー>_windows` を先に探す（ロケール → en の順）。無ければ元のキー。
-fn translate_on(locale: &str, key: &str, windows: bool) -> String {
+/// `suffix` があれば `<キー><suffix>` を先に探す（ロケール → en の順）。無ければ元のキー。
+fn translate_on(locale: &str, key: &str, suffix: Option<&str>) -> String {
     let in_locale = |key: &str| lookup(locale, key).or_else(|| lookup(FALLBACK_LOCALE, key));
-    if windows {
-        if let Some(text) = in_locale(&format!("{key}{WINDOWS_KEY_SUFFIX}")) {
+    if let Some(suffix) = suffix {
+        if let Some(text) = in_locale(&format!("{key}{suffix}")) {
             return text;
         }
     }
@@ -226,15 +239,50 @@ mod tests {
             let windows =
                 translate_in(locale, "explorer.ctx_reveal_windows").expect("Windows の文");
             assert_ne!(common, windows);
-            assert_eq!(translate_on(locale, "explorer.ctx_reveal", true), windows);
-            assert_eq!(translate_on(locale, "explorer.ctx_reveal", false), common);
+            assert_eq!(translate_on(locale, "explorer.ctx_reveal", Some(WINDOWS_KEY_SUFFIX)), windows);
+            assert_eq!(translate_on(locale, "explorer.ctx_reveal", None), common);
             // Windows 版の無いキーは、どちらの OS でも元の文。
             let new_file = translate_in(locale, "explorer.ctx_new_file").expect("共通の文");
-            assert_eq!(translate_on(locale, "explorer.ctx_new_file", true), new_file);
-            assert_eq!(translate_on(locale, "explorer.ctx_new_file", false), new_file);
+            assert_eq!(translate_on(locale, "explorer.ctx_new_file", Some(WINDOWS_KEY_SUFFIX)), new_file);
+            assert_eq!(translate_on(locale, "explorer.ctx_new_file", None), new_file);
         }
         // 無いキーはキーそのもの（画面が空にならない）。
-        assert_eq!(translate_on("ja", "no.such_key", true), "no.such_key");
+        assert_eq!(
+            translate_on("ja", "no.such_key", Some(WINDOWS_KEY_SUFFIX)),
+            "no.such_key"
+        );
+    }
+
+    /// 「Finder で表示」は Linux では「フォルダーを開く」。macOS と Windows の文はそのまま。
+    #[test]
+    fn linux_says_open_folder_where_mac_says_finder() {
+        for (locale, linux, mac, windows) in [
+            ("ja", "フォルダーを開く", "Finder で表示", "エクスプローラーで表示"),
+            ("en", "Open Folder", "Reveal in Finder", "Show in File Explorer"),
+        ] {
+            let reveal = |suffix| translate_on(locale, "explorer.ctx_reveal", suffix);
+            assert_eq!(reveal(Some(LINUX_KEY_SUFFIX)), linux);
+            assert_eq!(reveal(None), mac);
+            assert_eq!(reveal(Some(WINDOWS_KEY_SUFFIX)), windows);
+            // Chat の一覧のメニューも同じ文。
+            assert_eq!(
+                translate_on(locale, "chat.reveal_folder", Some(LINUX_KEY_SUFFIX)),
+                linux
+            );
+            // Linux 版の無いキーは元の文。
+            assert_eq!(
+                translate_on(locale, "explorer.ctx_new_file", Some(LINUX_KEY_SUFFIX)),
+                translate_on(locale, "explorer.ctx_new_file", None)
+            );
+        }
+        let expected = if cfg!(windows) {
+            Some(WINDOWS_KEY_SUFFIX)
+        } else if cfg!(target_os = "macos") {
+            None
+        } else {
+            Some(LINUX_KEY_SUFFIX)
+        };
+        assert_eq!(PLATFORM_KEY_SUFFIX, expected);
     }
 
     #[test]
