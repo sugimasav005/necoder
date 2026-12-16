@@ -130,7 +130,7 @@ pub use captain_recommendations::{
     MAX_RECOMMENDATION_REASON_CHARS,
 };
 mod chat_view;
-pub(crate) use captain::is_captain_thread_name;
+pub(crate) use captain::is_captain_thread;
 mod fleet_sidebar;
 mod task_creation;
 mod task_details;
@@ -6322,6 +6322,163 @@ mod tests {
             storage.load_captain_cursor(&repository).unwrap(),
             Some(review)
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 会話名に変わってしまった Captain（2026-12-16）: ⚑ タブは名前でなく席で見分け、押すと Captain の会話が
+    /// 選択中になり、名前も戻って保存される。普通のタブには二重に並ばない。会話はそのまま。
+    #[gpui::test]
+    fn the_captain_tab_follows_the_seat_and_restores_its_name(cx: &mut gpui::TestAppContext) {
+        let (root, settings_path) = captain_test_home("renamed");
+        let project = root.join("repo");
+        std::fs::create_dir_all(&project).unwrap();
+        cx.update(|cx| settings::init(Some(settings_path.clone()), None, cx));
+        let storage = storage::Storage::open(&root.join("necoder.db")).unwrap();
+        let persistence = WindowPersistence {
+            storage: Some(storage.clone()),
+            window_id: Some("w1".to_string()),
+        };
+        let (workspace, cx) = cx.add_window_view(|_window, cx| {
+            Workspace::new(vec![project.clone()], Theme::dark(), Some(persistence), cx)
+        });
+        cx.simulate_resize(gpui::size(px(1600.), px(1000.)));
+        cx.run_until_parked();
+        const RENAMED: &str = "For-me release ビルドと .deb 作成";
+        let (panel, captain, other) = workspace.update_in(cx, |workspace, window, cx| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            workspace.focus_captain(&FocusCaptain, window, cx);
+            let panel = workspace.project_sessions.sessions[0].fleet_agents[0].clone();
+            let (captain, other) = panel.update(cx, |panel, cx| {
+                let captain = panel.seat_thread(captain::CAPTAIN_SEAT).expect("席がある");
+                panel.debug_push_agent_reply(captain, "前の采配", cx);
+                panel.set_thread_name(captain, RENAMED, cx);
+                (captain, panel.new_thread_index(cx))
+            });
+            (panel, captain, other)
+        });
+        let tab = |selector: String, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.debug_bounds(Box::leak(selector.into_boxed_str()))
+        };
+        let thread_tab = |thread: usize| format!("task-tab-thread-{thread}");
+        assert!(tab("task-tab-captain-selected".into(), cx).is_none());
+        assert!(
+            tab(thread_tab(other), cx).is_some(),
+            "普通のスレッドは並ぶ"
+        );
+        assert!(
+            tab(thread_tab(captain), cx).is_none(),
+            "席に座っているスレッドは、名前が違っても普通のタブに並べない"
+        );
+
+        // ⚑ タブを押す。
+        let captain_tab = tab("task-tab-captain".into(), cx).expect("⚑ タブ");
+        cx.simulate_click(captain_tab.center(), gpui::Modifiers::none());
+        assert!(
+            tab("task-tab-captain-selected".into(), cx).is_some(),
+            "⚑ タブが選択中の見た目になる"
+        );
+        assert!(tab(thread_tab(captain), cx).is_none(), "二重に並ばない");
+        let captain_id = panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.active_thread(), captain);
+            assert_eq!(
+                panel.thread_name(captain).as_deref(),
+                Some(captain::captain_thread_name().as_str())
+            );
+            assert!(
+                panel
+                    .transcript_lines(captain, usize::MAX)
+                    .iter()
+                    .any(|(_, text)| text.contains("前の采配")),
+                "会話は失わない"
+            );
+            panel.thread_id(captain).unwrap().to_string()
+        });
+        assert!(
+            storage
+                .load_threads()
+                .unwrap()
+                .iter()
+                .any(|row| row.0 == captain_id && row.1 == captain::captain_thread_name()),
+            "戻した名前を保存する"
+        );
+        assert!(storage
+            .load_custom_named_threads()
+            .unwrap()
+            .contains(&captain_id));
+
+        // 別のスレッドを見ている所から ⌘0 でも同じ。
+        panel.update(cx, |panel, cx| panel.focus_thread(other, cx));
+        assert!(tab("task-tab-captain-selected".into(), cx).is_none());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus_captain(&FocusCaptain, window, cx)
+        });
+        assert!(tab("task-tab-captain-selected".into(), cx).is_some());
+        assert_eq!(panel.read_with(cx, |panel, _| panel.active_thread()), captain);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 会話名に変わったまま再起動した Captain は、席（メモリだけ）も名前も失っている。台帳の知らせ（Captain だけに
+    /// 届く）を受けた会話を手がかりに、新しい Captain を作らずに元の会話を席へ戻す。人が改名した会話と、
+    /// 手がかりの無い普通の会話は取らない。
+    #[gpui::test]
+    fn a_captain_renamed_before_the_restart_gets_its_seat_back(cx: &mut gpui::TestAppContext) {
+        let (root, settings_path) = captain_test_home("renamed_restart");
+        let project = root.join("repo");
+        std::fs::create_dir_all(&project).unwrap();
+        cx.update(|cx| settings::init(Some(settings_path.clone()), None, cx));
+        let storage = storage::Storage::open(&root.join("necoder.db")).unwrap();
+        let (workspace, cx) = cx.add_window_view(|_window, cx| {
+            Workspace::new(vec![project.clone()], Theme::dark(), None, cx)
+        });
+        cx.run_until_parked();
+        workspace.update(cx, |workspace, cx| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            let notice = |clock: &str| {
+                format!(
+                    "<necoder-event source=\"台帳\" time=\"2026-12-{clock}\">\n出来事\n</necoder-event>"
+                )
+            };
+            for (id, name, turn) in [
+                ("plain", "普通の会話", None),
+                ("older", "前の前の会話", Some(notice("10 10:00"))),
+                ("renamed", "For-me release", Some(notice("15 10:00"))),
+                ("human", "人が付けた名前", Some(notice("16 10:00"))),
+            ] {
+                storage
+                    .upsert_thread(id, name, 0, "main", None, Some("Claude Code"), None, 0, 0)
+                    .unwrap();
+                if let Some(turn) = turn {
+                    storage.insert_turn(id, "auto_prompt", &turn).unwrap();
+                }
+            }
+            storage.set_thread_name_custom("human", true).unwrap();
+            let panel = workspace.project_sessions.sessions[0].fleet_agents[0].clone();
+            panel.update(cx, |panel, cx| {
+                panel.set_storage_for_scope(storage.clone(), "main".into(), "", cx)
+            });
+            let (_, captain) = workspace.ensure_captain_thread(0, cx).expect("Captain");
+            let panel = panel.read(cx);
+            assert_eq!(panel.thread_count(), 4, "新しい Captain を作らない");
+            assert_eq!(panel.thread_id(captain).as_deref(), Some("renamed"));
+            assert_eq!(
+                panel.thread_name(captain).as_deref(),
+                Some(captain::captain_thread_name().as_str())
+            );
+            assert!(panel.thread_index_named("人が付けた名前").is_some());
+        });
+        assert!(storage
+            .load_threads()
+            .unwrap()
+            .iter()
+            .any(|row| row.0 == "renamed" && row.1 == captain::captain_thread_name()));
         let _ = std::fs::remove_dir_all(&root);
     }
 

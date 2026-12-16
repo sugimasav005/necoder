@@ -4811,3 +4811,15 @@
 - 次: 「既定のアプリで開く」（`open_with_default_app_local`）は直していない。`-R` が無いので Ubuntu では `/usr/bin/open` = `xdg-open` として動く（ファイルのパスが `gio open` へ渡ることまで確認）が、`/usr/bin/open` の無い Linux では失敗し、終わりを UI スレッドで待つ。ファイルのダブルクリック・会話のフォルダのリンク・ダウンロード後の「保存先のフォルダを開く」も同じ関数を使う
 - AI Review（Codex）の指摘 4 件のうち 3 件を直した: (1) `is_dir` などの判定と起動が UI スレッドに残っていて、応答しない NFS / FUSE で固まりえた → 全部ワーカーの中へ。(2) 権限エラーを捨てていて、在るのに「存在しない」・権限で見えないフォルダへのリンクは黙って親を開いていた → `NotFound` だけを「無い / リンク切れ」と読み、他は「調べられない」と理由を返す。(3) `sleep 0.2` に頼る試験 → 呼び出しが戻ってから子を終わらせる合図のファイルに変更し、起動後の失敗がエクスプローラのトーストに届く試験も足した（CPU を埋めて 30 回ずつ・失敗 0）。直した後に行・余白・ファイルから開き直して確認した
 - 2 回目の AI Review の指摘 3 件のうち 1 件を直した: `xdg-open` の終了コード 3 を「フォルダーを開くアプリが見つからない」→「フォルダーを開くためのコマンドか関連付けが見つからない」に（LXQt では補助の `qtxdg-mat` が無いだけで 3 になり、ファイルマネージャーが在っても出る）。見送り: (a) `FileManager1.ShowFolders` への置き換え — 応答するアプリが OS の既定と一致する保証が無く、無い環境では結局 `xdg-open` に戻る。`xdg-open` の汎用処理が、関連付けで開けない時にブラウザーを試すことは残る。(b) 待機スレッドの上限 — 増えるのは人が押した回数だけで、上限を設けると応答しないマウントで枠が埋まり正常なフォルダも開けなくなる
+
+## 2026-12-16 — Captain の名前が再起動後に会話名で上書きされ、⚑ タブが効かなくなる件
+- 原因: `ensure_named_thread_quietly` / `set_thread_name` / `retire_seat_thread` が `name_is_custom` をメモリに立てるだけで、`thread_custom_names` に印を残していなかった。再起動後は印が無いので `TitleChanged` が「Captain」を会話名へ変える。⚑ タブは名前だけで探し、押した時（`ensure_captain_thread`）は席を先に探すので、席に座ったまま名前の違う Captain では「未選択のまま・押しても同じ会話・普通のタブにも並ぶ」になる
+- やったこと:
+  - `agent_panel`: 名前の固定を `pin_thread_name`（印 + DB）1 つにまとめ、席を付ける時（`assign_seat`）・席を予約する時（`set_seat_claim`。席をまだ付けられない remote でも名前は守る）・名前で引き当てる時・`set_thread_name`・`retire_seat_thread` が通る。印の無い古い「Captain」は予約の時に守られる。`set_thread_name` の保存はメタだけにした（wake はターンの途中にも来るので、生成中の本文を書かない）
+  - `workspace`: 「どれが Captain か」を `captain_thread_index`（席 → 名前）に 1 本化し、⚑ タブ・普通のタブからの除外・`ensure_captain_thread`・トークン・`notifications.rs` の 4 か所が使う。`ensure_captain_thread` は名前が違えば Captain に戻して保存する
+  - 再起動をまたいで改名されたままの Captain: 席はメモリだけなので、新しい版に入れ替えた時点で席も名前も無い。席だけを見る修正では実際には直らないので、台帳の知らせ（`AutoPrompt` の出所が「台帳」）を最後に受けた、印の無い・同じエージェントの会話を Captain とみなす（`unpinned_thread_notified_by`）
+- 検証: 足した試験 3 本は修正前に失敗し、修正後に通る。ヘッドレスの gnome-shell + 専用の Xwayland + 使い捨ての `HOME` / `NECODER_HOME` / GUI ソケットで、会話名を送る偽の ACP エージェントを相手に本物の necoder を XTEST で操作した。旧版で症状を再現 → 新版で、印の無い Captain に会話名が届いても名前が変わらない / 改名済みの DB（知らせの行は手で足した）から ⚑ で名前と会話が戻り二重に並ばない / 別のスレッドから ⚑ と Ctrl+0 で切り替わり選択中になる / 普通のスレッドには会話名が付く、を目視。本物の Claude Code・mac / Windows・remote の統合先・レビュー担当の実画面は見ていない
+- 学び/罠:
+  - 知らせを 1 度も受けていない（人と話しただけの）改名済み Captain は、再起動後は普通の会話と見分けられない。新しい Captain ができ、前の会話は普通のタブに残る
+  - 既知の不安定な試験 `approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it` は、この機械では変更前・変更後のどちらも、交互に 24 回ずつ走らせて 6 回落ちた（`Detected activity on thread "blocking-N"`）
+  - `enabled_agents` は表示名ではなく id（`"claude"`）。Xwayland は `gnome-shell --headless --wayland-display=…` の中で動かせば、使用中の画面に窓を出さずに済む

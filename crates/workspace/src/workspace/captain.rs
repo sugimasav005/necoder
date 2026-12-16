@@ -53,6 +53,34 @@ pub(crate) fn is_captain_thread_name(name: &str) -> bool {
     captain_thread_names().iter().any(|known| known == name)
 }
 
+/// panel の中の Captain のスレッド。席を先に、無ければ（再起動の後・まだ席が付いていない）名前で探す。
+/// 「どれが Captain か」を決める所は全部これを通す（名前だけで見ると、席の名前が違う時に ⚑ タブと ⌘0 が
+/// 食い違う・2026-12-16）。探すだけで作らない。
+pub(crate) fn captain_thread_index(panel: &AgentPanel) -> Option<usize> {
+    panel.seat_thread(CAPTAIN_SEAT).or_else(|| {
+        captain_thread_names()
+            .iter()
+            .find_map(|name| panel.thread_index_named(name))
+    })
+}
+
+/// 出来事（`PanelEvent`）の `thread`（スレッド名）が Captain のものか。
+pub(crate) fn is_captain_thread(panel: &AgentPanel, thread: &str) -> bool {
+    captain_thread_index(panel)
+        .and_then(|index| panel.thread_name(index))
+        .is_some_and(|name| name.as_ref() == thread)
+}
+
+/// 会話名に変わったまま再起動して、席（メモリだけ）も名前も失った Captain の会話（2026-12-16 より前の版の DB）。
+/// 台帳の知らせは Captain にしか届かないので、それを最後に受けた会話を Captain とみなす。人が改名した会話は取らない。
+fn lost_captain_thread(panel: &AgentPanel, agent: &str) -> Option<usize> {
+    let sources: Vec<String> = i18n::available_locales()
+        .into_iter()
+        .filter_map(|locale| i18n::translate_in(locale, "captain.ledger_source"))
+        .collect();
+    panel.unpinned_thread_notified_by(&sources, agent)
+}
+
 /// Captain へ渡す出来事か（§5.3）。working / planned などの途中経過と、Captain 自身の記録（`captain` /
 /// `captain_proposed`）・`tier2` は渡さない（現況表と digest で足りる）。作られた Task は渡す（id が要る）。
 /// AI Review の結果（`ai_review`・FLEET-V2 §4.5）も渡す（担当が判定して人間に説明する段に入ったことを知らせる）。
@@ -365,7 +393,8 @@ impl Workspace {
         })
     }
 
-    /// Captain の席のスレッドを用意する（席 → 名前の順で探し、無ければ作る）。席の決まりと前置きを付ける。
+    /// Captain の席のスレッドを用意する（席 → 名前 → 台帳の知らせを受けた会話の順で探し、無ければ作る）。
+    /// 席の決まりと前置きを付け、名前が変わっていたら Captain に戻して保存する（会話はそのまま）。
     /// Captain のエージェントを替えていたら、前の Captain は名前を変えて普通のスレッドに退かせ、新しい席を作る
     /// （前の会話は残る・§5.7 の交代）。未任命・統合先の panel が無い・席を付けられない（中継できない remote の統合先）なら `None`。
     ///
@@ -394,23 +423,29 @@ impl Workspace {
         let context = self.captain_context(&repository, cx);
         let names = captain_thread_names();
         let index = panel.update(cx, |panel, cx| {
-            let existing = panel
-                .seat_thread(CAPTAIN_SEAT)
-                .or_else(|| names.iter().find_map(|name| panel.thread_index_named(name)));
-            if let Some(existing) = existing {
-                let current = panel.thread_agent(existing).unwrap_or_default();
+            let mut existing =
+                captain_thread_index(panel).or_else(|| lost_captain_thread(panel, &agent));
+            if let Some(thread) = existing {
+                let current = panel.thread_agent(thread).unwrap_or_default();
                 if current.as_ref() != agent.as_str() {
                     panel.retire_seat_thread(
-                        existing,
+                        thread,
                         i18n::t!("captain.retired_name", "agent" => current.as_ref()),
                         cx,
                     );
+                    existing = None;
                 }
             }
             // 表示中のタブは変えない（wake が人間の見ている会話を奪わない）。前面に出すのは ⌘0 の側。
-            let index = panel.seat_thread(CAPTAIN_SEAT).unwrap_or_else(|| {
+            let index = existing.unwrap_or_else(|| {
                 panel.ensure_named_thread_quietly(&captain_thread_name(), &names, &agent, cx)
             });
+            let renamed = panel
+                .thread_name(index)
+                .is_some_and(|name| !is_captain_thread_name(&name));
+            if renamed {
+                panel.set_thread_name(index, &captain_thread_name(), cx);
+            }
             panel.assign_seat(index, seat, cx);
             panel.set_prompt_context(index, context);
             index
@@ -789,11 +824,7 @@ impl Workspace {
             .fleet_agents
             .first()?
             .read(cx);
-        let thread = panel.seat_thread(CAPTAIN_SEAT).or_else(|| {
-            captain_thread_names()
-                .iter()
-                .find_map(|name| panel.thread_index_named(name))
-        })?;
+        let thread = captain_thread_index(panel)?;
         Some(panel.thread_tokens(thread).0)
     }
 }

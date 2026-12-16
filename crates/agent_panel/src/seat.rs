@@ -10,7 +10,8 @@
 //! 3. **見張り** — 編集・削除・移動の道具が**完了した**ら（許可を求めずに実行された＝決まりの漏れ）、
 //!    ターンを止めて知らせる。shell は安全な読み取りコマンドを聞かずに通すエージェントがあるので
 //!    見張りに入れない（止めすぎる）。shell の危険は権限の問いで断る
-//! 4. **付け替え** — 同じ名前の席はパネルに 1 つ。改名したら席を外す
+//! 4. **付け替え** — 同じ名前の席はパネルに 1 つ。人が改名したら席を外す。席のスレッドの名前は固定で、エージェントの
+//!    会話名や自動の名付けでは変わらない（印は DB に残り、再起動の後も守る）
 //! 5. **交代** — 会話を捨て、次の送信で新しいセッションを始める（席の持ち主は状態を台帳に置くので失うものが無い）
 //!
 //! 実験（JOURNAL 2026-09-24）: MCP だけを持たせた Captain は 3 回とも道具だけで采配し、編集も shell も
@@ -454,7 +455,9 @@ fn is_writing_tool(kind: ToolCallKind) -> bool {
 impl AgentPanel {
     /// スレッドを席にする。同じ名前の席を持つ他のスレッドからは外す（前置きも一緒に）。
     /// 権限モードの表示も席のモードへ寄せる（ピルが Bypass のままだと決まりと食い違って見える）。
+    /// 名前も固定する（[`Self::pin_thread_name`]）。
     pub fn assign_seat(&mut self, index: usize, policy: SeatPolicy, cx: &mut Context<Self>) {
+        self.pin_thread_name(index);
         if self
             .threads
             .get(index)
@@ -491,8 +494,16 @@ impl AgentPanel {
     /// 名前で席を予約する（[`SeatClaim`]）。予約した時点で、その名前の席の無いスレッドに席を付ける
     /// （もう立っているセッションは、次の送信で席の決まりで立て直る）。`None` で予約を外す
     /// （付いている席はそのまま）。
+    ///
+    /// 予約の名前のスレッドは、席をまだ付けられなくても名前を固定する。印を残していなかった版の DB から戻った
+    /// Captain も、ここで守られる（席が付く前に会話名が届くと、名前で引き当てられなくなる）。
     pub fn set_seat_claim(&mut self, claim: Option<SeatClaim>, cx: &mut Context<Self>) {
         self.seat_claim = claim;
+        for index in 0..self.threads.len() {
+            if self.claims_thread_name(&self.threads[index].name) {
+                self.pin_thread_name(index);
+            }
+        }
         let unseated: Vec<usize> = self
             .threads
             .iter()
@@ -506,6 +517,17 @@ impl AgentPanel {
             if self.claim_seat_before_session(index, cx).is_err() {
                 continue;
             }
+        }
+    }
+
+    /// スレッドの名前を固定する（エージェントの会話名・自動の名付けで上書きしない）。印は DB にも残し、再起動の後も守る。
+    pub(crate) fn pin_thread_name(&mut self, index: usize) {
+        let newly_pinned = self
+            .threads
+            .get_mut(index)
+            .is_some_and(|thread| !std::mem::replace(&mut thread.name_is_custom, true));
+        if newly_pinned {
+            self.persist_custom_name(index);
         }
     }
 
@@ -580,6 +602,7 @@ impl AgentPanel {
             thread.name.as_ref() == name
                 || aliases.iter().any(|alias| alias == thread.name.as_ref())
         }) {
+            self.pin_thread_name(index);
             return index;
         }
         let index = self.threads.len();
@@ -587,10 +610,35 @@ impl AgentPanel {
         apply_thread_defaults(&mut thread, cx);
         thread.agent = SharedString::from(agent.to_string());
         apply_agent_sticky(&mut thread, cx);
-        thread.name_is_custom = true;
         self.threads.push(thread);
+        self.pin_thread_name(index);
         cx.notify();
         index
+    }
+
+    /// 名前を固定していない会話のうち、`sources` のどれかから necoder の知らせ（[`Entry::AutoPrompt`]）を最後に
+    /// 受けたもの。席も名前も失った席のスレッドを、知らせの履歴から見つけ直すために使う（Captain・FLEET-V2 §5.8）。
+    /// 人が改名した会話・他の席の会話・別のエージェントの会話は返さない。
+    pub fn unpinned_thread_notified_by(&self, sources: &[String], agent: &str) -> Option<usize> {
+        self.threads
+            .iter()
+            .enumerate()
+            .filter(|(_, thread)| {
+                !thread.name_is_custom && thread.seat.is_none() && thread.agent.as_ref() == agent
+            })
+            .filter_map(|(index, thread)| {
+                let last = thread.entries.iter().rev().find_map(|entry| match entry {
+                    Entry::AutoPrompt(auto)
+                        if sources.iter().any(|source| source == auto.source.as_ref()) =>
+                    {
+                        Some(auto.sent_at.clone())
+                    }
+                    _ => None,
+                })?;
+                Some((last, index))
+            })
+            .max()
+            .map(|(_, index)| index)
     }
 
     /// スレッドが話すエージェントの表示名。
@@ -613,8 +661,9 @@ impl AgentPanel {
         self.threads.len()
     }
 
-    /// スレッドの名前を付け直す（AI Review のレビュー担当の `AI Review（Codex）`・FLEET-V2 §4.5）。手で付けた名前と
-    /// 同じ扱い（自動の名付けで上書きしない）で、保存もする。
+    /// スレッドの名前を付け直す（AI Review のレビュー担当の `AI Review（Codex）`・FLEET-V2 §4.5、会話名に変わって
+    /// いた Captain を元の名前へ戻す時・§5.8）。手で付けた名前と同じ扱い（自動の名付けで上書きしない）で、保存もする。
+    /// 席はそのまま（降りるのは人が改名した時だけ）。
     pub fn set_thread_name(&mut self, index: usize, name: &str, cx: &mut Context<Self>) {
         let Some(thread) = self.threads.get_mut(index) else {
             return;
@@ -623,8 +672,10 @@ impl AgentPanel {
             return;
         }
         thread.name = SharedString::from(name.to_string());
-        thread.name_is_custom = true;
-        self.persist_thread(index);
+        self.pin_thread_name(index);
+        // メタだけ（ターンの途中に呼ばれても、生成中の途切れた本文を DB に書かない）。
+        self.persist_thread_meta(index);
+        self.sync_running_registry(cx);
         cx.notify();
     }
 
@@ -685,12 +736,12 @@ impl AgentPanel {
             return;
         };
         thread.name = SharedString::from(name);
-        thread.name_is_custom = true;
         let unseated = thread.seat.take().is_some();
         let id = thread.id.clone();
         if unseated {
             self.prompt_context.remove(&id);
         }
+        self.pin_thread_name(index);
         self.persist_thread(index);
         cx.notify();
     }
