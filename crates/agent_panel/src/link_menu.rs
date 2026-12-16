@@ -113,7 +113,7 @@ impl AgentPanel {
             (LinkMenuAction::Open, _) => self.activate_link(destination, cx),
             (LinkMenuAction::Reveal, LinkDestination::File { path, .. }) => {
                 match project::reveal_in_finder_local(path) {
-                    Ok(Some(opening)) => Self::report_folder_opening(opening, cx),
+                    Ok(Some(opening)) => Self::run_folder_opening(opening, cx),
                     Ok(None) => {}
                     Err(error) if cfg!(any(windows, target_os = "macos")) => {
                         eprintln!("Finder 表示に失敗: {error:#}");
@@ -145,15 +145,15 @@ impl AgentPanel {
         cx.notify();
     }
 
-    /// 起動した「フォルダーを開く」（Linux）の終わりを画面を止めずに待ち、開けなければ理由を知らせる。
-    fn report_folder_opening(opening: project::FolderOpening, cx: &mut Context<Self>) {
+    /// 「フォルダーを開く」（Linux）を画面を止めずに行い、開けなければ理由を知らせる。
+    fn run_folder_opening(opening: project::FolderOpening, cx: &mut Context<Self>) {
         let (sender, receiver) = futures::channel::oneshot::channel();
-        let waiting = opening.wait_in_background(move |result| {
+        let started = opening.run_in_background(move |result| {
             if sender.send(result).is_err() {
                 eprintln!("フォルダーを開いた結果を受け取るパネルがもう無い");
             }
         });
-        if let Err(error) = waiting {
+        if let Err(error) = started {
             Self::emit_reveal_failure(&error, cx);
             return;
         }

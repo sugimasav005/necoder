@@ -1981,26 +1981,26 @@ impl Workspace {
     /// 失敗は画面で知らせる（以前はコンソールだけで、Windows では押しても何も起きなかった）。
     pub(crate) fn reveal_in_finder(&mut self, path: &Path, cx: &mut Context<Self>) {
         match project::reveal_in_finder_local(path) {
-            Ok(Some(opening)) => self.report_folder_opening(opening, cx),
+            Ok(Some(opening)) => self.run_folder_opening(opening, cx),
             Ok(None) => {}
             Err(error) => self.push_reveal_failure(&error, cx),
         }
         self.hide_context_menu(cx);
     }
 
-    /// 起動した「フォルダーを開く」（Linux）の終わりを画面を止めずに待ち、開けなければ理由を知らせる。
-    pub(crate) fn report_folder_opening(
+    /// 「フォルダーを開く」（Linux）を画面を止めずに行い、開けなければ理由を知らせる。
+    pub(crate) fn run_folder_opening(
         &mut self,
         opening: project::FolderOpening,
         cx: &mut Context<Self>,
     ) {
         let (sender, receiver) = futures::channel::oneshot::channel();
-        let waiting = opening.wait_in_background(move |result| {
+        let started = opening.run_in_background(move |result| {
             if sender.send(result).is_err() {
                 eprintln!("フォルダーを開いた結果を受け取る窓がもう無い");
             }
         });
-        if let Err(error) = waiting {
+        if let Err(error) = started {
             self.push_reveal_failure(&error, cx);
             return;
         }
@@ -2804,17 +2804,41 @@ mod tests {
         draw_explorer(cx);
     }
 
-    /// 開けなかった「フォルダーを開く」は、押して何も起きないのではなく理由を画面に出す。起動できない物
-    /// （その場で分かる）の道。`xdg-open` の終わり方は `project` の試験が見る。
+    /// 開けなかった「フォルダーを開く」は、押して何も起きないのではなく理由を画面に出す。無いものを開こうと
+    /// した時と、起動した後に `xdg-open` が失敗で終わった時の両方。
     #[gpui::test]
-    fn a_folder_that_cannot_be_opened_says_why(cx: &mut gpui::TestAppContext) {
+    async fn a_folder_that_cannot_be_opened_says_why(cx: &mut gpui::TestAppContext) {
+        // 開く処理は本物のスレッドと子プロセスで動く。
+        cx.executor().allow_parking();
         let (root, canonical_root, workspace, cx) =
             open_empty_project("necoder_reveal_missing", cx);
         workspace.update(cx, |workspace, cx| {
             workspace.reveal_in_finder(&canonical_root.join("消えた メモ.txt"), cx);
-            let toast = workspace.notifications.toasts.last().expect("知らせが出る");
-            assert!(toast.text.contains("消えた メモ.txt"), "{}", toast.text);
         });
+        cx.condition(&workspace, |workspace, _cx| {
+            workspace
+                .notifications
+                .toasts
+                .iter()
+                .any(|toast| toast.text.contains("消えた メモ.txt"))
+        })
+        .await;
+
+        #[cfg(unix)]
+        {
+            let mut opener = std::process::Command::new("sh");
+            opener.args(["-c", "exit 4", "sh"]);
+            let opening = project::FolderOpening::new(opener, &canonical_root);
+            workspace.update(cx, |workspace, cx| workspace.run_folder_opening(opening, cx));
+            cx.condition(&workspace, |workspace, _cx| {
+                workspace
+                    .notifications
+                    .toasts
+                    .iter()
+                    .any(|toast| toast.text.contains("起動できない"))
+            })
+            .await;
+        }
         let _removed = std::fs::remove_dir_all(&root);
     }
 

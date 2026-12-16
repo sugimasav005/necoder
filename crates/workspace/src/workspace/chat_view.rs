@@ -1590,7 +1590,7 @@ impl Workspace {
     /// 理由を画面に出す。macOS / Windows は従来どおり標準エラーだけ。
     fn reveal_chat_folder(&mut self, dir: &Path, cx: &mut Context<Self>) {
         match project::reveal_in_finder_local(dir) {
-            Ok(Some(opening)) => self.report_folder_opening(opening, cx),
+            Ok(Some(opening)) => self.run_folder_opening(opening, cx),
             Ok(None) => {}
             Err(error) if cfg!(any(windows, target_os = "macos")) => {
                 eprintln!("フォルダを表示できない: {error:#}");
