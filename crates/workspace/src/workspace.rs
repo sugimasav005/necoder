@@ -6597,6 +6597,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 再起動で席（メモリ）が消えても、席の持ち主は保存した id で見分ける。同じ名前の普通のスレッドが、どちらの
+    /// 並びで戻っても席を取らない。Captain を閉じた後も、同じ名前のスレッドを座らせずに新しい席を作る。
+    #[gpui::test]
+    fn a_restored_captain_is_found_by_its_id_not_its_name(cx: &mut gpui::TestAppContext) {
+        let (root, settings_path) = captain_test_home("same_name_restart");
+        let project = root.join("repo");
+        std::fs::create_dir_all(&project).unwrap();
+        cx.update(|cx| settings::init(Some(settings_path.clone()), None, cx));
+        let storage = storage::Storage::open(&root.join("necoder.db")).unwrap();
+        // 起動 1 回分: 同じ DB から復元した窓。
+        let start = |cx: &mut gpui::TestAppContext| {
+            let (workspace, window) = cx.add_window_view(|_window, cx| {
+                Workspace::new(vec![project.clone()], Theme::dark(), None, cx)
+            });
+            window.run_until_parked();
+            workspace.update(window, |workspace, cx| {
+                for session in &mut workspace.project_sessions.sessions {
+                    session._watch = None;
+                    session._watch_pump = None;
+                }
+                let panel = workspace.project_sessions.sessions[0].fleet_agents[0].clone();
+                panel.update(cx, |panel, cx| {
+                    panel.set_storage_for_scope(storage.clone(), "main".into(), "", cx)
+                });
+                workspace.sync_captain_seat_claims(cx);
+            });
+            workspace
+        };
+        let save = |id: &str, name: &str| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            storage
+                .upsert_thread(id, name, 0, "main", None, Some("Claude Code"), None, 0, 0)
+                .unwrap();
+        };
+        let name = captain::captain_thread_name();
+
+        let captain_id = start(cx).update(cx, |workspace, cx| {
+            let (panel, captain) = workspace.ensure_captain_thread(0, cx).expect("Captain");
+            panel.read(cx).thread_id(captain).unwrap().to_string()
+        });
+        // 復元の並びは更新の新しい順。どちらが先でも Captain は同じ会話。
+        for order in [[captain_id.as_str(), "namesake"], ["namesake", captain_id.as_str()]] {
+            for id in order {
+                save(id, &name);
+            }
+            start(cx).update(cx, |workspace, cx| {
+                let panel = workspace.project_sessions.sessions[0].fleet_agents[0].clone();
+                let shown = captain::captain_thread_index(panel.read(cx)).unwrap();
+                assert_eq!(panel.read(cx).thread_id(shown).as_deref(), Some(captain_id.as_str()));
+                assert_eq!(panel.read(cx).seat_thread(captain::CAPTAIN_SEAT), Some(shown));
+                let (_, ensured) = workspace.ensure_captain_thread(0, cx).expect("Captain");
+                assert_eq!(ensured, shown);
+            });
+        }
+
+        storage.archive_thread(&captain_id).unwrap();
+        start(cx).update(cx, |workspace, cx| {
+            let (panel, captain) = workspace.ensure_captain_thread(0, cx).expect("Captain");
+            let id = panel.read(cx).thread_id(captain).unwrap();
+            assert_ne!(id.as_ref(), "namesake", "普通のスレッドを座らせない");
+            assert_ne!(id.as_ref(), captain_id);
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 分解案の承認（FLEET-V2 §5.5）: 印を付けた行だけが本物の worktree とブランチになり、`⚑` 帰属が付く。
     /// 裁いた案は DB の pending から消え、台帳に `proposal_approved` と `captain_task` が積まれる。
     #[gpui::test]

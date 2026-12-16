@@ -2614,6 +2614,8 @@ pub struct AgentPanel {
     /// 名前で予約された席（[`seat::SeatClaim`]）。席はメモリにだけあるので、再起動で戻ったスレッドは
     /// セッションを立てる前にここで席へ戻す。
     seat_claim: Option<SeatClaim>,
+    /// 席の持ち主（席の名前 → スレッド id）。DB の `seat_threads` の写しで、再起動の後も席を同じ会話へ付け直す。
+    seat_records: HashMap<String, String>,
     /// このパネルで先張りしてよいか。Fleet の Task セルは **false** — 画面に N 枚並べただけで
     /// エージェントのプロセスが N 本立つのを避ける（あちらは送信で立てる）。
     prewarm_allowed: bool,
@@ -3200,6 +3202,7 @@ PYEOF"#;
             job_watcher: Rc::new(background_jobs::SystemJobWatcher),
             prewarm_order: Vec::new(),
             seat_claim: None,
+            seat_records: HashMap::new(),
             prewarm_allowed: true,
             prewarm_on_screen: true,
             chat_mode: false,
@@ -3407,6 +3410,7 @@ PYEOF"#;
         }
         self.storage = Some(storage);
         self.storage_scope = scope;
+        self.restore_seat_records();
         if std::env::var_os("NECODER_SCROLL_TOP").is_none() {
             self.reset_transcript_list(true); // 復元直後も末尾（最新）を見せる
         }
@@ -5879,6 +5883,7 @@ PYEOF"#;
             if let Some(id) = unseated {
                 self.prompt_context.remove(&id);
             }
+            self.forget_seat_record(index);
             // 名前（メタ）だけ保存する。生成中に改名しても、途中の本文を DB に書かない。
             self.persist_thread_meta(index);
             self.persist_custom_name(index);
@@ -17918,7 +17923,8 @@ PYEOF"#;
             // 中継口がまだ無い: 予約しても席は付かず、セッションも立てない（理由を返す）。
             panel.set_seat_claim(
                 Some(SeatClaim {
-                    names: vec!["Captain".into()],
+                    seat_id: "captain",
+                names: vec!["Captain".into()],
                     resolve: Rc::new(|_| SeatResolution::Unavailable("まだ中継できない".into())),
                 }),
                 cx,
@@ -17934,6 +17940,7 @@ PYEOF"#;
             let seat = test_seat(vec![necoder.clone()]);
             let resolved = seat.clone();
             panel.seat_claim = Some(SeatClaim {
+                seat_id: "captain",
                 names: vec!["Captain".into()],
                 resolve: Rc::new(move |_| SeatResolution::Seat(resolved.clone())),
             });
@@ -17975,7 +17982,8 @@ PYEOF"#;
             let resolved = seat.clone();
             panel.set_seat_claim(
                 Some(SeatClaim {
-                    names: vec!["Captain".into()],
+                    seat_id: "captain",
+                names: vec!["Captain".into()],
                     resolve: Rc::new(move |_| SeatResolution::Seat(resolved.clone())),
                 }),
                 cx,
@@ -18040,7 +18048,8 @@ PYEOF"#;
             // まだ席を付けられない（remote の中継口が無い）間も、名前は守る。
             panel.set_seat_claim(
                 Some(SeatClaim {
-                    names: vec!["Captain".into()],
+                    seat_id: "captain",
+                names: vec!["Captain".into()],
                     resolve: Rc::new(|_| SeatResolution::Unavailable("まだ".into())),
                 }),
                 cx,
@@ -18058,6 +18067,36 @@ PYEOF"#;
         );
         let _ = std::fs::remove_file(settings_path);
         let _ = std::fs::remove_file(db_path);
+    }
+
+    /// 席が埋まっていれば、予約と同じ名前の別のスレッドがセッションを始めても席は移らない。
+    #[gpui::test]
+    fn a_namesake_does_not_take_the_seat_when_its_session_starts(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "seat_namesake");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        panel.update(cx, |panel, cx| {
+            let captain = panel.ensure_named_thread_quietly("Captain", &[], "Claude Code", cx);
+            panel.assign_seat(captain, test_seat(Vec::new()), cx);
+            let namesake = panel.new_thread_index(cx);
+            panel.threads[namesake].name = "Captain".into();
+            panel.set_seat_claim(
+                Some(SeatClaim {
+                    seat_id: "captain",
+                names: vec!["Captain".into()],
+                    resolve: Rc::new(|_| SeatResolution::Seat(test_seat(Vec::new()))),
+                }),
+                cx,
+            );
+            assert_eq!(panel.seat_thread("captain"), Some(captain), "予約した時");
+            // 試験ではエージェントを起こさない（席を付けた後で断る）。
+            assert!(panel.start_session(namesake, std::env::temp_dir(), cx).is_err());
+            assert_eq!(panel.seat_thread("captain"), Some(captain), "セッションを始めた時");
+            assert!(
+                !panel.threads[namesake].name_is_custom,
+                "席の持ち主でないスレッドの名前は固定しない"
+            );
+        });
+        let _ = std::fs::remove_file(settings_path);
     }
 
     /// 席は 1 つ（付け替えると前のスレッドは席と前置きを失う）。改名した席のスレッドは普通に戻る（§5.8-5）。

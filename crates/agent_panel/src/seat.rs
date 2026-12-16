@@ -45,7 +45,10 @@ pub struct SeatPolicy {
 /// 手段を予約しておき、パネルは**セッションを立てる前に**解決して席を付ける。
 #[derive(Clone)]
 pub struct SeatClaim {
-    /// 席に座るスレッドの名前（表示言語を切り替えた後の前の言語の名前も含める）。
+    /// 席の名前（[`SeatPolicy::id`]）。
+    pub seat_id: &'static str,
+    /// 席に座るスレッドの名前（表示言語を切り替えた後の前の言語の名前も含める）。席の持ち主の記録が無い時
+    /// （記録する前の版の DB）だけ、これで探す（[`AgentPanel::seat_holder`]）。
     pub names: Vec<String>,
     /// 今の席の決まり。通信しない・他の Entity を読まない（パネルの update の中で呼ぶ）。
     pub resolve: Rc<dyn Fn(&App) -> SeatResolution>,
@@ -458,6 +461,7 @@ impl AgentPanel {
     /// 名前も固定する（[`Self::pin_thread_name`]）。
     pub fn assign_seat(&mut self, index: usize, policy: SeatPolicy, cx: &mut Context<Self>) {
         self.pin_thread_name(index);
+        self.record_seat(index, policy.id);
         if self
             .threads
             .get(index)
@@ -491,33 +495,21 @@ impl AgentPanel {
         cx.notify();
     }
 
-    /// 名前で席を予約する（[`SeatClaim`]）。予約した時点で、その名前の席の無いスレッドに席を付ける
+    /// 名前で席を予約する（[`SeatClaim`]）。予約した時点で、席の持ち主（[`Self::seat_holder`]）に席が無ければ付ける
     /// （もう立っているセッションは、次の送信で席の決まりで立て直る）。`None` で予約を外す
     /// （付いている席はそのまま）。
     ///
-    /// 予約の名前のスレッドは、席をまだ付けられなくても名前を固定する。印を残していなかった版の DB から戻った
+    /// 席の持ち主は、席をまだ付けられなくても名前を固定する。印を残していなかった版の DB から戻った
     /// Captain も、ここで守られる（席が付く前に会話名が届くと、名前で引き当てられなくなる）。
     pub fn set_seat_claim(&mut self, claim: Option<SeatClaim>, cx: &mut Context<Self>) {
         self.seat_claim = claim;
-        for index in 0..self.threads.len() {
-            if self.claims_thread_name(&self.threads[index].name) {
-                self.pin_thread_name(index);
-            }
-        }
-        let unseated: Vec<usize> = self
-            .threads
-            .iter()
-            .enumerate()
-            .filter(|(_, thread)| thread.seat.is_none() && self.claims_thread_name(&thread.name))
-            .map(|(index, _)| index)
-            .collect();
-        for index in unseated {
-            // 今は付けられない予約（中継口がまだ無い等）はここでは黙る。セッションを立てる時に
-            // もう一度解決し、付けられなければ送信の失敗として理由を出す。
-            if self.claim_seat_before_session(index, cx).is_err() {
-                continue;
-            }
-        }
+        let Some(index) = self.claimed_thread() else {
+            return;
+        };
+        self.pin_thread_name(index);
+        // 今は付けられない予約（中継口がまだ無い等）はここでは黙る。セッションを立てる時に
+        // もう一度解決し、付けられなければ送信の失敗として理由を出す。
+        self.claim_seat_before_session(index, cx).ok();
     }
 
     /// スレッドの名前を固定する（エージェントの会話名・自動の名付けで上書きしない）。印は DB にも残し、再起動の後も守る。
@@ -531,13 +523,94 @@ impl AgentPanel {
         }
     }
 
-    fn claims_thread_name(&self, name: &str) -> bool {
-        self.seat_claim
-            .as_ref()
-            .is_some_and(|claim| claim.names.iter().any(|known| known == name))
+    /// 予約された席の持ち主。
+    fn claimed_thread(&self) -> Option<usize> {
+        let claim = self.seat_claim.as_ref()?;
+        self.seat_holder(claim.seat_id, &claim.names)
     }
 
-    /// セッションを立てる前に、予約された席を付ける（`start_session` から）。付けられない予約の名前なら
+    /// 席の持ち主のスレッド: 今座っている物 → 記録した id の物 → 記録が無い時だけ `names` の物（探すだけ）。
+    /// 記録のスレッドがパネルに無ければ（閉じた）`None` — 同じ名前の普通のスレッドを持ち主にしない。
+    pub fn seat_holder(&self, seat_id: &str, names: &[String]) -> Option<usize> {
+        self.seat_thread(seat_id)
+            .or_else(|| match self.seat_records.get(seat_id) {
+                Some(id) => self.thread_index_by_id(id),
+                None => names.iter().find_map(|name| self.thread_index_named(name)),
+            })
+    }
+
+    /// 席の持ち主の記録があるか（そのスレッドを閉じた後も真）。
+    pub fn has_seat_record(&self, seat_id: &str) -> bool {
+        self.seat_records.contains_key(seat_id)
+    }
+
+    fn record_seat(&mut self, index: usize, seat_id: &str) {
+        let Some(id) = self.threads.get(index).map(|thread| thread.id.clone()) else {
+            return;
+        };
+        if self.seat_records.get(seat_id) == Some(&id) {
+            return;
+        }
+        self.seat_records.insert(seat_id.to_string(), id);
+        self.persist_seat_record(seat_id);
+    }
+
+    /// このスレッドが持ち主の席の記録を消す（席から降りた・退いた）。
+    pub(crate) fn forget_seat_record(&mut self, index: usize) {
+        let Some(thread) = self.threads.get(index) else {
+            return;
+        };
+        let seats: Vec<String> = self
+            .seat_records
+            .iter()
+            .filter(|(_, id)| **id == thread.id)
+            .map(|(seat, _)| seat.clone())
+            .collect();
+        for seat in seats {
+            self.seat_records.remove(&seat);
+            self.persist_seat_record(&seat);
+        }
+    }
+
+    fn persist_seat_record(&self, seat_id: &str) {
+        let Some(storage) = self.storage.as_ref() else {
+            return;
+        };
+        let thread_id = self.seat_records.get(seat_id).map(String::as_str);
+        if let Err(error) = storage.set_seat_thread(&self.seat_scope(), seat_id, thread_id) {
+            eprintln!("席の持ち主を保存できない（再起動後に名前で探す）: {error:#}");
+        }
+    }
+
+    /// 席の記録の作業場所（`threads.project` と同じ値）。
+    fn seat_scope(&self) -> String {
+        self.storage_scope
+            .clone()
+            .unwrap_or_else(|| self.dest_project.to_string())
+    }
+
+    /// DB を受け取った時: 記録を読み、DB より先に付いていた席はここで書く。
+    pub(crate) fn restore_seat_records(&mut self) {
+        let Some(storage) = self.storage.as_ref() else {
+            return;
+        };
+        match storage.load_seat_threads(&self.seat_scope()) {
+            Ok(records) => self.seat_records = records.into_iter().collect(),
+            Err(error) => eprintln!("席の持ち主を読めない（名前で探す）: {error:#}"),
+        }
+        let seated: Vec<(usize, &'static str)> = self
+            .threads
+            .iter()
+            .enumerate()
+            .filter_map(|(index, thread)| Some((index, thread.seat.as_ref()?.id)))
+            .collect();
+        for (index, seat_id) in seated {
+            self.record_seat(index, seat_id);
+        }
+    }
+
+    /// セッションを立てる前に、予約された席を付ける（`start_session` から）。席の持ち主でなければ何もしない
+    /// （同じ名前の別のスレッドへ席を移さない）。持ち主なのに付けられなければ
     /// `Err`（セッションを立てない）。
     pub(crate) fn claim_seat_before_session(
         &mut self,
@@ -547,7 +620,7 @@ impl AgentPanel {
         let Some(thread) = self.threads.get(thread_index) else {
             return Ok(());
         };
-        if thread.seat.is_some() || !self.claims_thread_name(&thread.name) {
+        if thread.seat.is_some() || self.claimed_thread() != Some(thread_index) {
             return Ok(());
         }
         let Some(claim) = self.seat_claim.clone() else {
@@ -573,6 +646,7 @@ impl AgentPanel {
         }
         let id = thread.id.clone();
         self.prompt_context.remove(&id);
+        self.forget_seat_record(index);
         cx.notify();
     }
 
@@ -605,6 +679,16 @@ impl AgentPanel {
             self.pin_thread_name(index);
             return index;
         }
+        self.add_named_thread_quietly(name, agent, cx)
+    }
+
+    /// 表示中のタブを変えずに、名前を固定したスレッドを足す（同じ名前のスレッドが在っても使わない）。
+    pub fn add_named_thread_quietly(
+        &mut self,
+        name: &str,
+        agent: &str,
+        cx: &mut Context<Self>,
+    ) -> usize {
         let index = self.threads.len();
         let mut thread = Thread::empty(name.to_string(), index);
         apply_thread_defaults(&mut thread, cx);
@@ -749,6 +833,7 @@ impl AgentPanel {
         if unseated {
             self.prompt_context.remove(&id);
         }
+        self.forget_seat_record(index);
         self.pin_thread_name(index);
         self.persist_thread(index);
         cx.notify();

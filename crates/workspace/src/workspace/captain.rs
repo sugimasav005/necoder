@@ -53,15 +53,12 @@ pub(crate) fn is_captain_thread_name(name: &str) -> bool {
     captain_thread_names().iter().any(|known| known == name)
 }
 
-/// panel の中の Captain のスレッド。席を先に、無ければ（再起動の後・まだ席が付いていない）名前で探す。
+/// panel の中の Captain のスレッド（[`AgentPanel::seat_holder`]）。座っている物 → 記録した id の物の順で、記録が
+/// 無い（記録する前の版の DB）時だけ名前で探す。
 /// 「どれが Captain か」を決める所は全部これを通す（名前だけで見ると、席の名前が違う時に ⚑ タブと ⌘0 が
 /// 食い違う・2026-12-16）。探すだけで作らない。
 pub(crate) fn captain_thread_index(panel: &AgentPanel) -> Option<usize> {
-    panel.seat_thread(CAPTAIN_SEAT).or_else(|| {
-        captain_thread_names()
-            .iter()
-            .find_map(|name| panel.thread_index_named(name))
-    })
+    panel.seat_holder(CAPTAIN_SEAT, &captain_thread_names())
 }
 
 /// 出来事（`PanelEvent`）の `thread_id` が Captain のものか。名前では見ない（同じ名前の普通のスレッドがありうる）。
@@ -86,7 +83,11 @@ fn is_retired_captain_name(name: &str) -> bool {
 /// 会話名に変わったまま再起動して、席（メモリだけ）も名前も失った Captain の会話（2026-12-16 より前の版の DB）。
 /// 台帳の知らせは Captain にしか届かないので、それを最後に受けた会話を Captain とみなす。人が改名した会話と、
 /// 交代で退いた Captain（同じ版の DB には固定の印が無い）は取らない。
+/// 持ち主の記録があれば（閉じただけ）探さない。
 fn lost_captain_thread(panel: &AgentPanel, agent: &str) -> Option<usize> {
+    if panel.has_seat_record(CAPTAIN_SEAT) {
+        return None;
+    }
     let sources: Vec<String> = i18n::available_locales()
         .into_iter()
         .filter_map(|locale| i18n::translate_in(locale, "captain.ledger_source"))
@@ -391,6 +392,7 @@ impl Workspace {
         let host = slot.worktree.host().clone();
         let root = slot.worktree.root().display().to_string();
         Some(agent_panel::SeatClaim {
+            seat_id: CAPTAIN_SEAT,
             names: captain_thread_names(),
             resolve: std::rc::Rc::new(move |cx: &App| {
                 if settings::get(cx).captain_agent.is_none() {
@@ -406,7 +408,7 @@ impl Workspace {
         })
     }
 
-    /// Captain の席のスレッドを用意する（席 → 名前 → 台帳の知らせを受けた会話の順で探し、無ければ作る）。
+    /// Captain の席のスレッドを用意する（席 → 記録した id → 記録が無ければ名前 → 台帳の知らせを受けた会話の順で探し、無ければ作る）。
     /// 席の決まりと前置きを付け、名前が変わっていたら Captain に戻して保存する（会話はそのまま）。
     /// Captain のエージェントを替えていたら、前の Captain は名前を変えて普通のスレッドに退かせ、新しい席を作る
     /// （前の会話は残る・§5.7 の交代）。未任命・統合先の panel が無い・席を付けられない（中継できない remote の統合先）なら `None`。
@@ -434,7 +436,6 @@ impl Workspace {
             .first()?
             .clone();
         let context = self.captain_context(&repository, cx);
-        let names = captain_thread_names();
         let index = panel.update(cx, |panel, cx| {
             let mut existing =
                 captain_thread_index(panel).or_else(|| lost_captain_thread(panel, &agent));
@@ -451,7 +452,7 @@ impl Workspace {
             }
             // 表示中のタブは変えない（wake が人間の見ている会話を奪わない）。前面に出すのは ⌘0 の側。
             let index = existing.unwrap_or_else(|| {
-                panel.ensure_named_thread_quietly(&captain_thread_name(), &names, &agent, cx)
+                panel.add_named_thread_quietly(&captain_thread_name(), &agent, cx)
             });
             let renamed = panel
                 .thread_name(index)
