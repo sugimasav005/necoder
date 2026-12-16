@@ -896,8 +896,10 @@ pub enum PanelEvent {
         thread_id: SharedString,
         cleared: bool,
     },
+    /// 人がそのスレッドへ送った。`thread_id` はスレッドの永続 id（名前は重なりうる）。
     HumanSend {
         thread: SharedString,
+        thread_id: SharedString,
         text: String,
     },
     /// 席のスレッドで決まりの漏れ（許可を求めずに編集された）を見つけ、ターンを止めた（FLEET-V2 §5.8-4）。
@@ -7327,6 +7329,7 @@ PYEOF"#;
         if let Some(thread) = self.threads.get(self.active) {
             cx.emit(PanelEvent::HumanSend {
                 thread: thread.name.clone(),
+                thread_id: thread.id.clone().into(),
                 text: prompt.clone(),
             });
         }
@@ -7882,6 +7885,7 @@ PYEOF"#;
         };
         cx.emit(PanelEvent::HumanSend {
             thread: thread.name.clone(),
+            thread_id: thread.id.clone().into(),
             text: prompt.clone(),
         });
         if thread.running {

@@ -618,13 +618,21 @@ impl AgentPanel {
 
     /// 名前を固定していない会話のうち、`sources` のどれかから necoder の知らせ（[`Entry::AutoPrompt`]）を最後に
     /// 受けたもの。席も名前も失った席のスレッドを、知らせの履歴から見つけ直すために使う（Captain・FLEET-V2 §5.8）。
-    /// 人が改名した会話・他の席の会話・別のエージェントの会話は返さない。
-    pub fn unpinned_thread_notified_by(&self, sources: &[String], agent: &str) -> Option<usize> {
+    /// 人が改名した会話・他の席の会話・別のエージェントの会話と、`excluded` が真を返す名前の会話は返さない。
+    pub fn unpinned_thread_notified_by(
+        &self,
+        sources: &[String],
+        agent: &str,
+        excluded: impl Fn(&str) -> bool,
+    ) -> Option<usize> {
         self.threads
             .iter()
             .enumerate()
             .filter(|(_, thread)| {
-                !thread.name_is_custom && thread.seat.is_none() && thread.agent.as_ref() == agent
+                !thread.name_is_custom
+                    && thread.seat.is_none()
+                    && thread.agent.as_ref() == agent
+                    && !excluded(&thread.name)
             })
             .filter_map(|(index, thread)| {
                 let last = thread.entries.iter().rev().find_map(|entry| match entry {

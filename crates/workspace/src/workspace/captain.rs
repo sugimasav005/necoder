@@ -64,21 +64,34 @@ pub(crate) fn captain_thread_index(panel: &AgentPanel) -> Option<usize> {
     })
 }
 
-/// 出来事（`PanelEvent`）の `thread`（スレッド名）が Captain のものか。
-pub(crate) fn is_captain_thread(panel: &AgentPanel, thread: &str) -> bool {
+/// 出来事（`PanelEvent`）の `thread_id` が Captain のものか。名前では見ない（同じ名前の普通のスレッドがありうる）。
+pub(crate) fn is_captain_thread(panel: &AgentPanel, thread_id: &str) -> bool {
     captain_thread_index(panel)
-        .and_then(|index| panel.thread_name(index))
-        .is_some_and(|name| name.as_ref() == thread)
+        .and_then(|index| panel.thread_id(index))
+        .is_some_and(|id| id.as_ref() == thread_id)
+}
+
+/// エージェントの交代で退いた Captain の名前か（`captain.retired_name`・ロケールとエージェント名を問わない）。
+fn is_retired_captain_name(name: &str) -> bool {
+    i18n::available_locales()
+        .into_iter()
+        .filter_map(|locale| i18n::translate_in(locale, "captain.retired_name"))
+        .any(|template| {
+            template
+                .split_once("%{agent}")
+                .is_some_and(|(head, tail)| name.starts_with(head) && name.ends_with(tail))
+        })
 }
 
 /// 会話名に変わったまま再起動して、席（メモリだけ）も名前も失った Captain の会話（2026-12-16 より前の版の DB）。
-/// 台帳の知らせは Captain にしか届かないので、それを最後に受けた会話を Captain とみなす。人が改名した会話は取らない。
+/// 台帳の知らせは Captain にしか届かないので、それを最後に受けた会話を Captain とみなす。人が改名した会話と、
+/// 交代で退いた Captain（同じ版の DB には固定の印が無い）は取らない。
 fn lost_captain_thread(panel: &AgentPanel, agent: &str) -> Option<usize> {
     let sources: Vec<String> = i18n::available_locales()
         .into_iter()
         .filter_map(|locale| i18n::translate_in(locale, "captain.ledger_source"))
         .collect();
-    panel.unpinned_thread_notified_by(&sources, agent)
+    panel.unpinned_thread_notified_by(&sources, agent, is_retired_captain_name)
 }
 
 /// Captain へ渡す出来事か（§5.3）。working / planned などの途中経過と、Captain 自身の記録（`captain` /
@@ -701,14 +714,14 @@ impl Workspace {
         &self,
         session_index: usize,
         panel: &Entity<AgentPanel>,
-        thread: &SharedString,
+        thread_id: &SharedString,
         cx: &mut Context<Self>,
     ) {
         let Some(slot) = self.project_sessions.projects.get(session_index) else { return; };
         if !slot.task_space.is_integration() { return; }
         let context = self.captain_context(slot.repository_key(), cx);
         panel.update(cx, |panel, _| {
-            if let Some(index) = panel.thread_index_named(thread) {
+            if let Some(index) = panel.thread_position(thread_id) {
                 panel.set_prompt_context(index, context);
             }
         });

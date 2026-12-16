@@ -4823,3 +4823,4 @@
   - 知らせを 1 度も受けていない（人と話しただけの）改名済み Captain は、再起動後は普通の会話と見分けられない。新しい Captain ができ、前の会話は普通のタブに残る
   - 既知の不安定な試験 `approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it` は、この機械では変更前・変更後のどちらも、交互に 24 回ずつ走らせて 6 回落ちた（`Detected activity on thread "blocking-N"`）
   - `enabled_agents` は表示名ではなく id（`"claude"`）。Xwayland は `gnome-shell --headless --wayland-display=…` の中で動かせば、使用中の画面に窓を出さずに済む
+- AI Review（Codex）の指摘 2 件を直した（試験 2 本は修正前に失敗）: (1) 通知の Captain 判定を名前から `thread_id` に変え、`PanelEvent::HumanSend` にも `thread_id` を足した。席の名前は固定なので「会話名のままの Captain」は起きないが、普通のスレッドが「Captain」という名前だと、その完了・失敗を Captain の物として扱っていた（以前の版から）。(2) 交代で退いた Captain も旧版では印が DB に無く、現役を閉じて元のエージェントを任命し直すと、復元が退いた会話を席へ戻していた → 退役名（全ロケール・エージェント名は問わない）を候補から外した。退いた後に会話名へ変わった物は名前で見分けられず、残る

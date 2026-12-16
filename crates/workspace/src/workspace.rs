@@ -6482,6 +6482,121 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 旧版で交代して退いた Captain（固定の印が DB に無い）は、台帳の知らせを受けていても席へ戻さない。
+    /// 退いた時の表示言語が今と違っても見分ける（交代 = 前の会話は残し、新しい席を作る・FLEET-V2 §5.7）。
+    #[gpui::test]
+    fn a_retired_captain_without_a_pin_is_not_seated_again(cx: &mut gpui::TestAppContext) {
+        let (root, settings_path) = captain_test_home("retired_restart");
+        let project = root.join("repo");
+        std::fs::create_dir_all(&project).unwrap();
+        cx.update(|cx| settings::init(Some(settings_path.clone()), None, cx));
+        let storage = storage::Storage::open(&root.join("necoder.db")).unwrap();
+        let (workspace, cx) = cx.add_window_view(|_window, cx| {
+            Workspace::new(vec![project.clone()], Theme::dark(), None, cx)
+        });
+        cx.run_until_parked();
+        workspace.update(cx, |workspace, cx| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            let locales = i18n::available_locales();
+            for locale in &locales {
+                let name = i18n::translate_in(locale, "captain.retired_name")
+                    .unwrap()
+                    .replace("%{agent}", "Claude Code");
+                storage
+                    .upsert_thread(locale, &name, 0, "main", None, Some("Claude Code"), None, 0, 0)
+                    .unwrap();
+                let notice = "<necoder-event source=\"台帳\" time=\"2026-12-15 10:00\">\n出来事\n</necoder-event>";
+                storage.insert_turn(locale, "auto_prompt", notice).unwrap();
+            }
+            let panel = workspace.project_sessions.sessions[0].fleet_agents[0].clone();
+            panel.update(cx, |panel, cx| {
+                panel.set_storage_for_scope(storage.clone(), "main".into(), "", cx)
+            });
+            let (_, captain) = workspace.ensure_captain_thread(0, cx).expect("Captain");
+            let panel = panel.read(cx);
+            let captain_id = panel.thread_id(captain).unwrap();
+            assert!(
+                !locales.contains(&captain_id.as_ref()),
+                "退いた会話 {captain_id} を席へ戻さない"
+            );
+            assert_eq!(panel.thread_count(), locales.len() + 1, "新しい席を作る");
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Captain と同じ名前の普通のスレッドの完了・失敗を、Captain の物として扱わない（id で見分ける）。
+    #[gpui::test]
+    fn a_thread_that_shares_the_captains_name_is_not_the_captain(cx: &mut gpui::TestAppContext) {
+        let (root, settings_path) = captain_test_home("same_name");
+        let project = root.join("repo");
+        std::fs::create_dir_all(&project).unwrap();
+        cx.update(|cx| settings::init(Some(settings_path.clone()), None, cx));
+        let (workspace, cx) = cx.add_window_view(|_window, cx| {
+            Workspace::new(vec![project.clone()], Theme::dark(), None, cx)
+        });
+        cx.run_until_parked();
+        let (panel, captain, other, repository) = workspace.update(cx, |workspace, cx| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            let (panel, captain) = workspace.ensure_captain_thread(0, cx).expect("Captain");
+            let other = panel.update(cx, |panel, cx| {
+                let other = panel.new_thread_index(cx);
+                panel.set_thread_name(other, &captain::captain_thread_name(), cx);
+                other
+            });
+            let repository = workspace.project_sessions.projects[0]
+                .repository_key()
+                .to_string();
+            (panel, captain, other, repository)
+        });
+        // (采配ログの件数, 渡した 1 通がまだ途中か)
+        let finish = |thread: usize, failed: bool, cx: &mut gpui::VisualTestContext| {
+            workspace.update(cx, |workspace, _| {
+                workspace.chrome.captain_inflight.insert(repository.clone(), 1);
+            });
+            panel.update(cx, |panel, cx| {
+                let name = panel.thread_name(thread).unwrap();
+                let thread_id = panel.thread_id(thread).unwrap();
+                cx.emit(if failed {
+                    agent_panel::PanelEvent::TurnFailed {
+                        thread: name,
+                        thread_id,
+                        color: gpui::black(),
+                        message: "失敗".into(),
+                        muted: false,
+                    }
+                } else {
+                    agent_panel::PanelEvent::TurnEnded {
+                        thread: name,
+                        thread_id,
+                        color: gpui::black(),
+                        summary: "完了".into(),
+                        digest: None,
+                        outcome: agent_panel::TurnOutcome::Completed,
+                        muted: false,
+                    }
+                });
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, _| {
+                (
+                    workspace.captain_log_count(),
+                    workspace.chrome.captain_inflight.contains_key(&repository),
+                )
+            })
+        };
+        assert_eq!(finish(other, false, cx), (0, true), "普通のスレッドの完了");
+        assert_eq!(finish(other, true, cx), (0, true), "普通のスレッドの失敗");
+        assert_eq!(finish(captain, true, cx), (0, false), "Captain の失敗");
+        assert_eq!(finish(captain, false, cx), (1, false), "Captain の完了");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 分解案の承認（FLEET-V2 §5.5）: 印を付けた行だけが本物の worktree とブランチになり、`⚑` 帰属が付く。
     /// 裁いた案は DB の pending から消え、台帳に `proposal_approved` と `captain_task` が積まれる。
     #[gpui::test]

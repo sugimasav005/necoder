@@ -93,9 +93,13 @@ impl Workspace {
             // AI Review の結果を necoder が Task の担当へ送った物も人の発話ではない（結果は `ai_review` の 1 行で残す）。
             agent_panel::PanelEvent::HumanSend { text, .. }
                 if self.chrome.ai_review_handoffs.remove(text.as_str()) => {}
-            agent_panel::PanelEvent::HumanSend { thread, text } => {
-                if is_captain_thread(panel.read(cx), thread.as_ref()) {
-                    self.refresh_captain_context(session_index, &panel, thread, cx);
+            agent_panel::PanelEvent::HumanSend {
+                thread,
+                thread_id,
+                text,
+            } => {
+                if is_captain_thread(panel.read(cx), thread_id) {
+                    self.refresh_captain_context(session_index, &panel, thread_id, cx);
                 }
                 self.record_human_send(session_index, thread, text, cx);
             }
@@ -187,7 +191,7 @@ impl Workspace {
                     .get(session_index)
                     .is_some_and(|slot| slot.task_space.is_integration());
                 // Captain の采配は captain イベントとして監査（FLEET-V2 §5.6・ニュースは丸チップ）。
-                if is_integration_slot && is_captain_thread(panel.read(cx), thread.as_ref()) {
+                if is_integration_slot && is_captain_thread(panel.read(cx), thread_id) {
                     if completed {
                         self.record_captain_decision(
                             session_index,
@@ -238,7 +242,7 @@ impl Workspace {
                 // OS 通知（O12）。Captain の完了は自分で起きて采配した結果なので出さない
                 // （Captain でも失敗・承認待ち・質問待ちは人の手番なので出す）。
                 let captain_done = is_integration_slot
-                    && is_captain_thread(panel.read(cx), thread.as_ref())
+                    && is_captain_thread(panel.read(cx), thread_id)
                     && *outcome == agent_panel::TurnOutcome::Completed;
                 if !captain_done {
                     let place = self.notification_place(session_index);
@@ -290,7 +294,7 @@ impl Workspace {
                 let failed_slot = self.project_sessions.projects.get(session_index);
                 if failed_slot.is_some_and(|slot| !slot.task_space.is_integration()) {
                     self.wake_captain(session_index, cx);
-                } else if is_captain_thread(panel.read(cx), thread.as_ref()) {
+                } else if is_captain_thread(panel.read(cx), thread_id) {
                     self.finish_captain_turn(session_index, false, cx);
                 }
                 if !muted {
