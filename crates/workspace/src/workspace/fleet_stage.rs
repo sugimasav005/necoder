@@ -235,20 +235,24 @@ impl Workspace {
         let bridge = self.is_bridge(session_index);
         let captain_agent = settings::get(cx).captain_agent.clone();
         let appointing = bridge && self.chrome.captain_appointing && captain_agent.is_none();
+        // ⚑ タブが表すスレッド。席を先に、無ければ名前で見分ける（押した時の `ensure_captain_thread` と同じ）。
+        let captain_thread = (bridge && captain_agent.is_some())
+            .then(|| captain::captain_thread_index(session.fleet_agents[0].read(cx)))
+            .flatten();
         if bridge {
             let main_panel = session.fleet_agents[0].clone();
-            let captain_thread = main_panel.read(cx).statuses().iter().position(|status| captain::is_captain_thread_name(&status.name));
             let selected = (wide || side.is_none()) && match (&captain_agent, captain_thread) {
                 (Some(_), Some(thread)) => main_panel == conversation && main_panel.read(cx).active_thread() == thread,
                 _ => appointing,
             };
             let label: SharedString = if captain_agent.is_some() { i18n::t!("captain.title").into() } else { i18n::t!("captain.appoint_tab").into() };
-            bar = bar.child(div().id(("task-tab-captain", session_index)).flex_none().flex().items_center().gap(px(6.)).px(px(10.)).h_full().border_t_2()
+            bar = bar.child(div().id(("task-tab-captain", session_index)).debug_selector(|| "task-tab-captain".to_string()).flex_none().flex().items_center().gap(px(6.)).px(px(10.)).h_full().border_t_2()
                 .border_color(if selected { self.accent() } else { gpui::transparent_black() })
                 .when(selected, |element| element.bg(self.theme.bg1))
                 .text_size(px(11.)).text_color(if selected { self.theme.fg0 } else { self.theme.fg1 })
                 .cursor_pointer()
-                .child(div().flex_none().text_color(if captain_agent.is_some() { self.accent() } else { self.theme.fg2 }).child("⚑"))
+                .child(div().when(selected, |flag| flag.debug_selector(|| "task-tab-captain-selected".to_string()))
+                    .flex_none().text_color(if captain_agent.is_some() { self.accent() } else { self.theme.fg2 }).child("⚑"))
                 .child(label)
                 .tooltip(Tooltip::text(i18n::t!("captain.tab_tip", "key" => keymap_core::keystroke_label("cmd-0")), self.theme.clone()))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_captain(&FocusCaptain, window, cx))));
@@ -256,7 +260,7 @@ impl Workspace {
         for panel in &session.fleet_agents {
             for (thread, status) in panel.read(cx).statuses().into_iter().enumerate() {
                 // 任命中の Captain スレッドは上の ⚑ タブが表す（二重に並べない）。
-                if bridge && captain_agent.is_some() && captain::is_captain_thread_name(&status.name) { continue; }
+                if panel == &session.fleet_agents[0] && captain_thread == Some(thread) { continue; }
                 // 狭いカードでサイドペインが全面に出ている間は、どのスレッドも「選択中」に見せない（押すと会話へ戻る）。
                 let selected = !appointing && panel == &conversation && panel.read(cx).active_thread() == thread && (wide || side.is_none());
                 let panel = panel.clone();
@@ -272,6 +276,7 @@ impl Workspace {
                         }))
                 });
                 bar = bar.child(self.thread_tab(("task-tab", session_index * 10000 + tab_index), format!("task-tab-state-{}", status.thread_id), &status, selected, self.window_active && !cx.reduce_motion())
+                    .debug_selector(move || format!("task-tab-thread-{thread}"))
                     .children(close)
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                         this.switch_project(session_index, window, cx);

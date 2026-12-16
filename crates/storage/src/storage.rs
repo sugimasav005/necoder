@@ -1855,6 +1855,65 @@ impl Storage {
         })
     }
 
+    /// 席（Captain など・FLEET-V2 §5.8）の持ち主のスレッドを書く。作業場所 `scope` の席 1 つに 1 本で、書くと
+    /// 置き換わる。`None` で消す。席そのものはメモリにだけあり、再起動の後に「どのスレッドの席だったか」を
+    /// 名前ではなく id で引くために残す（同じ名前の普通のスレッドがありうる）。
+    pub fn set_seat_thread(&self, scope: &str, seat: &str, thread_id: Option<&str>) -> Result<()> {
+        let (scope, seat) = (scope.to_string(), seat.to_string());
+        let thread_id = thread_id.map(str::to_string);
+        let now = unix_ms();
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                if let Some(thread_id) = thread_id {
+                    conn.execute(
+                        "INSERT INTO seat_threads (scope, seat, thread_id, updated_at)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(scope, seat) DO UPDATE SET thread_id = ?3, updated_at = ?4",
+                        (scope.as_str(), seat.as_str(), thread_id.as_str(), now),
+                    )
+                    .await
+                    .context("seat_threads の upsert に失敗")?;
+                } else {
+                    conn.execute(
+                        "DELETE FROM seat_threads WHERE scope = ?1 AND seat = ?2",
+                        (scope.as_str(), seat.as_str()),
+                    )
+                    .await
+                    .context("seat_threads の削除に失敗")?;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    /// 作業場所 `scope` の席の持ち主 `(席の名前, スレッド id)`。閉じたスレッドを指していることもある。
+    pub fn load_seat_threads(&self, scope: &str) -> Result<Vec<(String, String)>> {
+        let scope = scope.to_string();
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                let mut rows = conn
+                    .query(
+                        "SELECT seat, thread_id FROM seat_threads WHERE scope = ?1",
+                        (scope.as_str(),),
+                    )
+                    .await
+                    .context("seat_threads の読み出しに失敗")?;
+                let mut result = Vec::new();
+                while let Some(row) = rows
+                    .next()
+                    .await
+                    .context("seat_threads 行の取得に失敗")?
+                {
+                    result.push((
+                        row.get_value(0)?.as_text().context("seat")?.clone(),
+                        row.get_value(1)?.as_text().context("thread_id")?.clone(),
+                    ));
+                }
+                Ok(result)
+            })
+        })
+    }
+
     /// 人の手で名前を付けたスレッドの id 一覧（起動時の復元で一括で読む）。
     pub fn load_custom_named_threads(&self) -> Result<Vec<String>> {
         self.run(move |conn| {
@@ -2270,6 +2329,12 @@ impl Storage {
                 )
                 .await
                 .context("thread_custom_names の削除に失敗")?;
+                conn.execute(
+                    "DELETE FROM seat_threads WHERE thread_id = ?1",
+                    (id.as_str(),),
+                )
+                .await
+                .context("seat_threads の削除に失敗")?;
                 conn.execute(
                     "DELETE FROM thread_mutes WHERE thread_id = ?1",
                     (id.as_str(),),
@@ -3355,6 +3420,19 @@ async fn initialize_schema(conn: &turso::Connection) -> Result<()> {
     )
     .await
     .context("thread_custom_names 作成に失敗")?;
+    // 席（Captain など）の持ち主（2026-12-16）。作業場所ごとに席 1 つ = 1 本。行が無い = 記録する前の版の DB。
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS seat_threads (
+            scope TEXT NOT NULL,
+            seat TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (scope, seat)
+        )",
+        (),
+    )
+    .await
+    .context("seat_threads 作成に失敗")?;
     // スレッドのミュート（O12）。ミュート中のスレッドだけが行を持つ。threads 表を広げない理由は
     // thread_sessions と同じ（列を足すと upsert / load の tuple が全部変わる）。
     conn.execute(
@@ -4285,6 +4363,24 @@ mod tests {
             storage.load_custom_named_threads().unwrap().is_empty(),
             "スレッド削除で印も消える"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn seat_threads_keep_one_thread_per_seat_and_scope() {
+        let path = temp_db("seat_threads");
+        let _ = std::fs::remove_file(&path);
+        let storage = Storage::open(&path).unwrap();
+        storage.set_seat_thread("a", "captain", Some("t1")).unwrap();
+        storage.set_seat_thread("a", "captain", Some("t2")).unwrap();
+        storage.set_seat_thread("b", "captain", Some("t3")).unwrap();
+        let seat = |scope: &str| storage.load_seat_threads(scope).unwrap();
+        assert_eq!(seat("a"), vec![("captain".to_string(), "t2".to_string())]);
+        assert_eq!(seat("b"), vec![("captain".to_string(), "t3".to_string())]);
+        storage.set_seat_thread("a", "captain", None).unwrap();
+        assert!(seat("a").is_empty());
+        storage.delete_thread("t3").unwrap();
+        assert!(seat("b").is_empty(), "スレッド削除で記録も消える");
         let _ = std::fs::remove_file(&path);
     }
 

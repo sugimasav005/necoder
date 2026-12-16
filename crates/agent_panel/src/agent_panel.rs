@@ -896,8 +896,10 @@ pub enum PanelEvent {
         thread_id: SharedString,
         cleared: bool,
     },
+    /// 人がそのスレッドへ送った。`thread_id` はスレッドの永続 id（名前は重なりうる）。
     HumanSend {
         thread: SharedString,
+        thread_id: SharedString,
         text: String,
     },
     /// 席のスレッドで決まりの漏れ（許可を求めずに編集された）を見つけ、ターンを止めた（FLEET-V2 §5.8-4）。
@@ -2612,6 +2614,8 @@ pub struct AgentPanel {
     /// 名前で予約された席（[`seat::SeatClaim`]）。席はメモリにだけあるので、再起動で戻ったスレッドは
     /// セッションを立てる前にここで席へ戻す。
     seat_claim: Option<SeatClaim>,
+    /// 席の持ち主（席の名前 → スレッド id）。DB の `seat_threads` の写しで、再起動の後も席を同じ会話へ付け直す。
+    seat_records: HashMap<String, String>,
     /// このパネルで先張りしてよいか。Fleet の Task セルは **false** — 画面に N 枚並べただけで
     /// エージェントのプロセスが N 本立つのを避ける（あちらは送信で立てる）。
     prewarm_allowed: bool,
@@ -3198,6 +3202,7 @@ PYEOF"#;
             job_watcher: Rc::new(background_jobs::SystemJobWatcher),
             prewarm_order: Vec::new(),
             seat_claim: None,
+            seat_records: HashMap::new(),
             prewarm_allowed: true,
             prewarm_on_screen: true,
             chat_mode: false,
@@ -3395,10 +3400,17 @@ PYEOF"#;
                     thread.tokens_used as i64,
                     thread.tokens_max as i64,
                 );
+                // DB を受け取る前に固定した名前の印（席・名前で引き当てるスレッド）も残す。
+                if thread.name_is_custom {
+                    if let Err(error) = storage.set_thread_name_custom(&thread.id, true) {
+                        eprintln!("スレッド名の固定の印を保存できない: {error:#}");
+                    }
+                }
             }
         }
         self.storage = Some(storage);
         self.storage_scope = scope;
+        self.restore_seat_records();
         if std::env::var_os("NECODER_SCROLL_TOP").is_none() {
             self.reset_transcript_list(true); // 復元直後も末尾（最新）を見せる
         }
@@ -5871,6 +5883,7 @@ PYEOF"#;
             if let Some(id) = unseated {
                 self.prompt_context.remove(&id);
             }
+            self.forget_seat_record(index);
             // 名前（メタ）だけ保存する。生成中に改名しても、途中の本文を DB に書かない。
             self.persist_thread_meta(index);
             self.persist_custom_name(index);
@@ -6454,21 +6467,14 @@ PYEOF"#;
             self.switch_thread(index, cx);
             // 名前で引き当てるスレッドの名前は動かしてはいけない（エージェントの会話名で変わると
             // 次から見つからない）。印の無い行（印を残す前の DB から復元した等）には付け直す。
-            let newly_marked = self
-                .threads
-                .get_mut(index)
-                .is_some_and(|thread| !std::mem::replace(&mut thread.name_is_custom, true));
-            if newly_marked {
-                self.persist_custom_name(index);
-            }
+            self.pin_thread_name(index);
             return index;
         }
         let index = self.acquire_thread(Some(agent.to_string()), cx);
         if let Some(thread) = self.threads.get_mut(index) {
             thread.name = SharedString::from(name.to_string());
-            thread.name_is_custom = true;
         }
-        self.persist_custom_name(index);
+        self.pin_thread_name(index);
         index
     }
 
@@ -7328,6 +7334,7 @@ PYEOF"#;
         if let Some(thread) = self.threads.get(self.active) {
             cx.emit(PanelEvent::HumanSend {
                 thread: thread.name.clone(),
+                thread_id: thread.id.clone().into(),
                 text: prompt.clone(),
             });
         }
@@ -7883,6 +7890,7 @@ PYEOF"#;
         };
         cx.emit(PanelEvent::HumanSend {
             thread: thread.name.clone(),
+            thread_id: thread.id.clone().into(),
             text: prompt.clone(),
         });
         if thread.running {
@@ -17915,7 +17923,8 @@ PYEOF"#;
             // 中継口がまだ無い: 予約しても席は付かず、セッションも立てない（理由を返す）。
             panel.set_seat_claim(
                 Some(SeatClaim {
-                    names: vec!["Captain".into()],
+                    seat_id: "captain",
+                names: vec!["Captain".into()],
                     resolve: Rc::new(|_| SeatResolution::Unavailable("まだ中継できない".into())),
                 }),
                 cx,
@@ -17931,6 +17940,7 @@ PYEOF"#;
             let seat = test_seat(vec![necoder.clone()]);
             let resolved = seat.clone();
             panel.seat_claim = Some(SeatClaim {
+                seat_id: "captain",
                 names: vec!["Captain".into()],
                 resolve: Rc::new(move |_| SeatResolution::Seat(resolved.clone())),
             });
@@ -17972,12 +17982,119 @@ PYEOF"#;
             let resolved = seat.clone();
             panel.set_seat_claim(
                 Some(SeatClaim {
-                    names: vec!["Captain".into()],
+                    seat_id: "captain",
+                names: vec!["Captain".into()],
                     resolve: Rc::new(move |_| SeatResolution::Seat(resolved.clone())),
                 }),
                 cx,
             );
             assert_eq!(panel.threads[captain].seat.as_ref(), Some(&seat));
+        });
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    /// 席と名前で引き当てるスレッドの名前は、再起動を越えてエージェントの会話名に上書きされない
+    /// （2026-12-16・印がメモリにしか無く、再起動の後に Captain が会話名へ変わって ⚑ タブから見失われた）。
+    /// 印を残す前の DB から戻った Captain も、予約（[`SeatClaim`]）の名前なら守る。普通のスレッドには今までどおり付く。
+    #[gpui::test]
+    fn fixed_thread_names_survive_restart_and_agent_titles(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "seat_name_restart");
+        let db_path = std::env::temp_dir().join(format!(
+            "necoder_seat_name_restart_{}_{}.db",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let storage = storage::Storage::open(&db_path).expect("DB を開ける");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        panel.update(cx, |panel, cx| {
+            panel.set_storage_for_scope(storage.clone(), "main".into(), "", cx);
+            let captain = panel.ensure_named_thread_quietly("Captain", &[], "Claude Code", cx);
+            panel.assign_seat(captain, test_seat(Vec::new()), cx);
+            let reviewer = panel.ensure_named_thread_quietly("レビュー", &[], "Codex", cx);
+            panel.set_thread_name(reviewer, "AI Review（Codex）", cx);
+            let plain = panel.new_thread_index(cx);
+            for index in [captain, reviewer, plain] {
+                panel.persist_thread(index);
+            }
+        });
+        // 印を残す前の版が書いた Captain（別の作業場所）。
+        storage
+            .upsert_thread("legacy", "Captain", 0, "legacy", None, Some("Claude Code"), None, 0, 0)
+            .expect("スレッド行を書ける");
+
+        // 再起動: 席はメモリにだけあるので付いていない。
+        let (restored, cx) =
+            cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        restored.update(cx, |panel, cx| {
+            panel.set_storage_for_scope(storage.clone(), "main".into(), "", cx);
+            for name in ["Captain", "AI Review（Codex）"] {
+                let index = panel.thread_index_named(name).expect("復元される");
+                assert!(panel.threads[index].seat.is_none());
+                panel.on_event(index, AgentEvent::TitleChanged(Some("会話名".into())), cx);
+                assert_eq!(panel.threads[index].name.as_ref(), name);
+            }
+            let plain = panel
+                .threads
+                .iter()
+                .position(|thread| !thread.name_is_custom)
+                .expect("普通のスレッド");
+            panel.on_event(plain, AgentEvent::TitleChanged(Some("会話名".into())), cx);
+            assert_eq!(panel.threads[plain].name.as_ref(), "会話名", "普通のスレッドには付く");
+        });
+
+        let (legacy, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        legacy.update(cx, |panel, cx| {
+            panel.set_storage_for_scope(storage.clone(), "legacy".into(), "", cx);
+            // まだ席を付けられない（remote の中継口が無い）間も、名前は守る。
+            panel.set_seat_claim(
+                Some(SeatClaim {
+                    seat_id: "captain",
+                names: vec!["Captain".into()],
+                    resolve: Rc::new(|_| SeatResolution::Unavailable("まだ".into())),
+                }),
+                cx,
+            );
+            let captain = panel.thread_index_by_id("legacy").expect("復元される");
+            panel.on_event(captain, AgentEvent::TitleChanged(Some("会話名".into())), cx);
+            assert_eq!(panel.threads[captain].name.as_ref(), "Captain");
+        });
+        assert!(
+            storage
+                .load_custom_named_threads()
+                .expect("印を読める")
+                .contains(&"legacy".to_string()),
+            "次の再起動のために印も残す"
+        );
+        let _ = std::fs::remove_file(settings_path);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    /// 席が埋まっていれば、予約と同じ名前の別のスレッドがセッションを始めても席は移らない。
+    #[gpui::test]
+    fn a_namesake_does_not_take_the_seat_when_its_session_starts(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "seat_namesake");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        panel.update(cx, |panel, cx| {
+            let captain = panel.ensure_named_thread_quietly("Captain", &[], "Claude Code", cx);
+            panel.assign_seat(captain, test_seat(Vec::new()), cx);
+            let namesake = panel.new_thread_index(cx);
+            panel.threads[namesake].name = "Captain".into();
+            panel.set_seat_claim(
+                Some(SeatClaim {
+                    seat_id: "captain",
+                names: vec!["Captain".into()],
+                    resolve: Rc::new(|_| SeatResolution::Seat(test_seat(Vec::new()))),
+                }),
+                cx,
+            );
+            assert_eq!(panel.seat_thread("captain"), Some(captain), "予約した時");
+            // 試験ではエージェントを起こさない（席を付けた後で断る）。
+            assert!(panel.start_session(namesake, std::env::temp_dir(), cx).is_err());
+            assert_eq!(panel.seat_thread("captain"), Some(captain), "セッションを始めた時");
+            assert!(
+                !panel.threads[namesake].name_is_custom,
+                "席の持ち主でないスレッドの名前は固定しない"
+            );
         });
         let _ = std::fs::remove_file(settings_path);
     }
