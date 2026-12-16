@@ -1000,7 +1000,7 @@ mod tests {
     }
 
     /// 1 回目の下見が終わって同じ場所が「統合」に描き直された後に、二度押しの 2 回目が届いても統合しない。
-    /// 会話の最後と見出しの両方。
+    /// 会話の最後・見出し・左の要対応カードのどれでも。
     #[gpui::test]
     fn the_second_press_of_a_double_click_never_integrates(cx: &mut gpui::TestAppContext) {
         let (stage, cx) = stage("double", 1, cx);
@@ -1010,25 +1010,32 @@ mod tests {
             cx.simulate_event(gpui::MouseUpEvent { position, click_count, button: MouseButton::Left, ..Default::default() });
             cx.run_until_parked();
         };
-        for header in [false, true] {
+        for place in ["会話", "見出し", "要対応"] {
             stage.set_phase(0, TaskPhase::ReviewReady, cx);
+            // 要対応カードは左の列が Task 一覧の時だけ描かれる。
+            stage.workspace.update(cx, |workspace, cx| {
+                workspace.chrome.show_herd = place == "要対応";
+                cx.notify();
+            });
             let button = |cx: &mut gpui::VisualTestContext| {
                 cx.run_until_parked();
-                if header {
-                    cx.debug_bounds(Box::leak(format!("turn-header-next-{index}").into_boxed_str())).expect("見出し")
-                } else {
-                    stage.button(0, "next", cx).expect("会話")
+                match place {
+                    "見出し" => cx.debug_bounds(Box::leak(format!("turn-header-next-{index}").into_boxed_str())).expect("見出し"),
+                    // 描かれているのは phase に応じたどちらか 1 つ。
+                    "要対応" if stage.phase(0, cx) == TaskPhase::MergeReady => cx.debug_bounds("control-integrate-0").expect("要対応の統合"),
+                    "要対応" => cx.debug_bounds("control-radar-0").expect("要対応の衝突を確かめる"),
+                    _ => stage.button(0, "next", cx).expect("会話"),
                 }
             };
             let check = button(cx);
-            // 文言の幅が変わっても重なる側の端（見出しは右寄せ・会話は左寄せ）。
-            let position = point(if header { check.right() - px(3.) } else { check.left() + px(3.) }, check.center().y);
+            // 文言の幅が変わっても重なる側の端（見出しは右寄せ・ほかは左寄せ）。
+            let position = point(if place == "見出し" { check.right() - px(3.) } else { check.left() + px(3.) }, check.center().y);
             press(position, 1, cx);
             assert_eq!(stage.phase(0, cx), TaskPhase::MergeReady);
             assert_eq!(stage.shown(0, cx), Some((true, NEXT_INTEGRATE)));
             assert!(button(cx).contains(&position), "2 回目は「統合」の上に落ちる");
             press(position, 2, cx);
-            assert_eq!(stage.phase(0, cx), TaskPhase::MergeReady, "見出し: {header}");
+            assert_eq!(stage.phase(0, cx), TaskPhase::MergeReady, "{place}");
             assert!(!stage.repo.join("t0.txt").exists(), "統合していない");
         }
         std::fs::remove_dir_all(&stage.base).ok();
