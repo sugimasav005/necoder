@@ -650,6 +650,7 @@ Claude Code などのエージェントを、自分のログイン（サブス�
 | スレッドを切り替える | ⌃Tab / ⌃⇧Tab、または ⌥⌘← / ⌥⌘→ |
 | 過去のスレッドを開く・CLI の会話を続ける・全スレッドの本文を探す | **⌘⇧H**（スレッド履歴・下の節） |
 | 長くなった会話を新しいセッションで続ける | タブを右クリック →「新しいセッションで続ける」（パレット「AI: 新しいセッションで続ける」） |
+| 会話を分岐して別の案を試す | composer で **`/fork`**（名前を付けるなら `/fork 別案`）。会話を写した新しいタブに移り、元のタブはそのまま残る。エージェントが分岐に対応していなければ、最初の送信に会話の抜粋が付く。実行中・承認待ちの間は使えない |
 | スレッドを閉じる | パネル内で ⌘W（タブの右クリックからも） |
 | AI を全画面にする | **⌘⇧⏎**（中央エディタを Agent に差し替える） |
 | 過去の時点へ戻す | transcript 内の checkpoint 行をクリック |
@@ -1013,6 +1014,7 @@ emacs 風の ⌃ キーはエディタでは使えない（矢印キーで代用
 | `terminal_font_family` | 空 | ターミナルのフォント（空 = コードの書体。等幅のフォント名を書く） |
 | `terminal_scrollback` | `10000` | ターミナルで遡れる行数（上限 100000・減らすと古い行から捨てる） |
 | `terminal_cursor` | `block` | ターミナルのカーソルの形（`bar` = 縦線 / `underline` = 下線。vim などの指定が優先） |
+| `terminal_position` | `bottom` | ターミナルの位置（`right` = エディタ / AI 全画面の会話の右に並べる。幅は左端のドラッグで変える。Fleet の下段は対象外） |
 | `terminal_color_scheme` | 空 | ターミナルの配色ファイル（空 = アプリのテーマに合わせる）。Ghostty のテーマ・Windows Terminal の配色（JSON）・iTerm2 の `.itermcolors`・Warp のテーマ（YAML）の ANSI 16 色と文字 / 背景の色を使う。設定画面の「ターミナルの配色」で選べる |
 | `statusbar_hidden` | `[]` | statusbar に出さない項目（`color` / `branch` / `diagnostics` / `terminal` / `activity` / `usage` / `cursor` / `encoding` / `language`）。statusbar の右クリックで出し入れできる |
 | `terminal_shell` | 空 | 手元のターミナルで開くシェル（空 = OS の既定。名前か絶対パス。例 `"fish"`・Windows なら `"bash"`（Git Bash）や `"wsl"`）。新しく開くターミナルから効き、SSH 先は接続先のシェルのまま。設定画面の「ターミナルのシェル」で、入っているシェルから選べる |

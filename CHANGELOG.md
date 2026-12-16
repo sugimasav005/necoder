@@ -8,22 +8,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 ### Added
 
 - **AI Review and Check conflicts at the end of a Task's conversation**: when a Task is ready for review, the same buttons as in the Task card header also appear right below the last message, so you can choose the next step where you finished reading. On a merge-ready Task the second button is Integrate, or “Have the agent fix conflicts” if the last attempt found conflicts. They show the same state as the header (running, the number of findings, the orange highlight) and always act on the Task of that conversation, also when several cards are side by side. They are hidden while the agent is working or waiting for a permission or an answer, and never appear in the AI Review reviewer's thread, the Captain's, the integration branch's conversations or Chat. The buttons are only drawn on screen: they are not part of the conversation and are not sent to the agent. Double-clicking Check conflicts no longer runs the check twice, and the second click never integrates (also on the cards in the Attention list). If the agent goes back to work while the check is running, the result is dropped and a message asks you to check again.
-
 - **AI Review now reads uncommitted changes, and is also offered on merge-ready Tasks**: the review covers everything since the branch point with the base, including commits, staged and unstaged edits, and new files that git doesn't track yet (ignored files are left out). Before, it only read commits, and once you committed, the Task usually moved on to merge-ready and the button disappeared. The AI Review button now also appears on merge-ready Task cards, without the orange highlight. When there is nothing to review, a message says that there are no committed or uncommitted changes.
-
 - **Mermaid diagrams in the Markdown preview**: fenced `mermaid` code blocks are drawn as diagrams in the rendered preview (⌘⇧V) and the side preview (⌘K V), including flowcharts, sequence diagrams, git graphs, class, state, ER, pie and Gantt charts. The colors follow the current theme, so diagrams stay readable in dark and light themes. Diagrams are redrawn as you type, and only the diagram you changed is redrawn. If a diagram can't be drawn (for example a `subgraph` without `end`), the preview shows the error and the original code instead. The ⧉ button at the top right copies the diagram's source. Diagrams are rendered in Rust, without a browser or Node.js.
-
 - **Select several items in the explorer tree**: ⌘-click (Ctrl-click on Windows) adds or removes a row, and Shift-click selects every visible row from the anchor to the clicked row (rows inside closed folders are not included). Neither opens the file. A plain click goes back to one item, and Esc reduces the selection to one before it leaves the explorer. Right-clicking a selected row keeps the selection: Duplicate, Move to trash, Delete permanently…, Download…, Stage and Discard changes… then act on every selected item (Stage and Discard only on the changed files), and the menu says how many. Items inside a selected folder are handled with the folder, not twice. Trashing or duplicating several local items is undone with one ⌘Z. On a remote project, deleting several items asks once and lists their names, and downloading several items asks for a folder and refuses if a name is already there. New keys in the explorer: ⌘⌫ and Delete (Delete on Windows) trash the selection (on a remote project they ask first), and ⌥⌘C copies every selected path, one per line.
-
 - **Reorder projects on the rail by dragging**: drag a project icon up or down: when the pointer is level with the upper half of another icon, a line in the dragged project's color appears above it, level with the lower half the line appears below it, and releasing puts the project where the line is. Only the pointer's height matters, so you can move off to the side of the rail and the dragged icon won't cover the line. While you drag, the icon follows the pointer. No line appears where the order would not change (the dragged icon itself, or right next to it), and releasing there does nothing. The active project stays active, and moving another project does not change which one is active. Project colors do not change. The order is saved with the window session, so it comes back after a restart, and everything that follows the rail order (⌘1..9, ⌃⌘↑↓, the thread list, Fleet's "Order: rail", Resources) uses the new order. A small movement under 2 px is still a click.
-
 - **Linux: open an HTML preview in your default browser**: necoder has no built-in web view on Linux, so the HTML preview used to stop at "HTML preview currently supports macOS and Windows". The panel now says that you can open the file in your browser and has an **Open in Browser** button, which hands the local `.html` file to your default browser (`xdg-open`). If it can't be opened, the panel says why (the file is missing, or the browser command failed). For a file on an SSH host it explains that the file isn't on this computer, and HTML written by an agent stays sandboxed and is not handed to the browser. macOS and Windows are unchanged.
-
-- **Copy the session ID**: right-click a thread tab and choose "Copy session ID". Paste it into `claude --resume` and similar commands to pick up the same conversation in a terminal.
-
 - **Select and copy text in the Markdown preview**: drag over the rendered `.md` preview (⌘⇧V, or the side preview with ⌘K V) to select text, and press ⌘C (Ctrl+C on Windows and Linux) to copy it. The selection can run across headings, list items, code blocks and tables, and the copied text keeps their order: blocks are separated by a blank line, list items by a line break, and table cells by tabs and line breaks. ⌘A selects the whole preview. In the side preview, clicking the source text drops the preview selection, so ⌘C copies the source selection again.
-
 - **Copy button on code blocks in the Markdown preview**: hover a fenced code block in the preview and press ⧉ at its top right. It copies only the code (not the fence or the language name), and the button shows "✓ Copied" for a moment.
+- **Terminal on the right**: Settings › Behavior & editor › "Terminal position" puts the terminal to the right of the editor (or of the conversation in AI full screen) instead of below it. Drag its left edge to change the width. The palette command "Terminal: Switch between bottom and right" flips it too.
 
 ### Changed
 
@@ -32,7 +24,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 - **The AI Review button on a review-ready Task card is now orange**, so it is harder to miss. Both halves of the split button (AI Review and ▾) have an orange background with dark text in the dark and light themes. While a review is running the orange is paler and the button can't be pressed.
 - **Clicking a project on the rail switches when you release the button** (it used to switch on press), so that dragging a project that is not active does not switch to it.
 - **GPUI updated** to zed-industries/zed@a36d485 (from b2d9c2e, August 2026), and the Rust toolchain to 1.100.0 to match. On Windows, GPUI now keeps child windows such as WebView2 above its own surface (zed#66368), and its renderer changed: fewer overdraws with a depth buffer, improved path rendering, color emoji layers composited on the CPU, translucent layers blended source-over, and fixes for window placement on monitors with different DPI and for a crash when displays change. The Zed crates necoder uses are now all Apache-2.0 (`ztracing` was relicensed and `zlog` is no longer a dependency).
-- **Pinned prompt follows what you are reading**: when you scroll up through a long answer, the band at the top now shows the instruction that asked for the answer at the top of the view, not always the latest one. Click the band to jump to that instruction. Settings › Behavior & editor has "Pin the prompt" to turn the band off.
 
 ### Fixed
 
@@ -42,32 +33,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 - **Windows: HTML preview, Web tabs and PDF tabs were blank.** The page was loaded, but necoder's own drawing surface was composited on top of it. The updated GPUI (see Changed) composites its surface under child windows, so the page shows while necoder keeps drawing with DirectComposition.
 - **The window froze during local file operations in the explorer.** Move to trash, Duplicate, New file / New folder, Rename, Discard changes and copying files dropped from Finder ran while the window waited. Moving to the trash was slow: on macOS necoder waits for the `trash` command or Finder for each item, and on Windows it waits for the Recycle Bin. These operations now run in the background, so the window keeps responding. One ⌘Z still undoes the whole operation, and what is selected afterwards is the same as before.
 - **After a download, “Reveal in Finder” opened the folder one level up.** When you downloaded several items, it opened the folder above the save folder, with the save folder selected. The button is now “Open folder” and it opens the save folder itself, for one item or several.
-- **Long model lists can be scrolled**: the model, effort, mode and agent menus above the input now stop at 320px tall and scroll, so every model an agent such as opencode offers can be picked. Long names no longer spill past the menu; they end with … and show in full on hover.
 - **Deleting a worktree with "Don't ask again" turned on flashed the dialog and deleted at once.** The dialog opened, closed as soon as necoder had counted what you would lose, and the worktree was gone before you could read it. With confirmation off, necoder now counts first without opening the dialog. If there is nothing to lose (no uncommitted changes and no commits missing from the integration branch), it deletes the worktree after counting and a toast says it was deleted without asking and that Settings can turn the question back on. If there is something to lose, the dialog opens even with confirmation off. With confirmation on, the worktree is deleted only when you press Delete, and Delete can't be pressed while necoder is still counting. Settings › Behavior & editor has a new "Confirm before deleting a worktree" switch, so a "Don't ask again" you ticked in the dialog can be undone there.
+- **Windows: "Reveal in Finder" and "Open with default app" did nothing**: in the file tree, on tabs and on links in the conversation, these called the macOS `open` command. On Windows they now use File Explorer, and the first one reads "Show in File Explorer". The column view button no longer says "Finder-like" on Windows.
 
 ### 日本語
 
 ### 追加
 
 - **Task の会話の最後に、AI Review と「衝突を確かめる」のボタンを出す**: Task がレビュー待ちになると、カードの見出しと同じボタンが最後のメッセージのすぐ下にも並び、読み終えた場所で次の操作を選べます。merge_ready の Task では 2 つ目のボタンが「統合」に（前の統合で競合していれば「競合の解消を依頼」に）なります。実行中・指摘の件数・オレンジの強調は見出しと同じ状態を映し、カードを並べていても必ずその会話の Task に働きます。担当が作業中・承認待ち・質問待ちの間は出ません。AI Review のレビュー担当・Captain・統合先の会話・Chat にも出ません。画面に描くだけで、会話の記録やエージェントへ送る文には入りません。「衝突を確かめる」を二度押ししても、確認が二重に走らず、2 回目で「統合」が押されることもありません（左の「要対応」のカードも同じです）。確かめている間に担当が作業へ戻った時は、結果を使わずに、もう一度確かめるよう知らせます。
-
 - **AI Review が未コミットの変更も読み、統合待ちの Task にも出るようにしました**: 統合先との分岐点からの変更を全部（コミット済み・ステージ済み・未ステージ・git がまだ追跡していない新規ファイル。無視するファイルは除く）レビューします。これまではコミット済みの物しか読まず、コミットすると Task が統合待ちに進んでボタンが消えていました。統合待ちの Task カードにも AI Review ボタンを出します（オレンジにはしません）。レビューするものが何も無いときは、コミット済みも未コミットの変更も無いと案内します。
-
 - **Markdown プレビューの Mermaid の図を拡大して見られるようにしました**: 図にマウスを載せると、右上のコピーボタンの右に拡大ボタンが出ます。押すとウィンドウとほぼ同じ大きさのダイアログで、まず全体が収まる大きさで図を出します。− / ＋ のボタン（キーは - / =）で 25%〜400% の間を段階的に変え、「全体」（キーは 0）で戻ります。拡大した図はドラッグやホイールで動かせます。× か Esc か外側のクリックで閉じます。拡大用の図は高い解像度で描き直すので、400% でも文字がぼやけません。
-
 - **Markdown プレビューで Mermaid の図を描くようにしました**: `mermaid` のコードブロックを、整形プレビュー（⌘⇧V）と横並びのプレビュー（⌘K V）で図として描きます。フローチャート・シーケンス図・git のグラフ・クラス図・状態図・ER 図・円グラフ・ガントチャートなどに対応します。色は今のテーマに合わせるので、ダークでもライトでも読めます。書くそばから描き直し、描き直すのは変えた図だけです。描けない図（`end` の無い `subgraph` など）は、落ちずにエラーと元のコードを出します。右上の ⧉ で図のソースをコピーできます。描画は Rust で行い、ブラウザや Node.js は使いません。
-
 - **エクスプローラのツリーで複数の項目を選べるようにしました**: ⌘+クリック（Windows は Ctrl+クリック）で足す・外す、Shift+クリックで起点からその行まで、見えている行の並びで選びます（閉じたフォルダの中は入りません）。どちらもファイルは開きません。普通のクリックで 1 件に戻り、Esc は 1 件に戻してから作業面へ戻ります。選んでいる行を右クリックすると選択はそのままで、複製・ゴミ箱に入れる・完全に削除…・ダウンロード…・ステージ・変更を破棄… が選んでいる全部に効きます（ステージと破棄は変更のあるファイルだけ）。メニューには件数が出ます。選んだフォルダの中のものはフォルダごと処理し、二重には処理しません。手元で複数をゴミ箱に入れた・複製したときは ⌘Z の 1 回で全部戻ります。接続先で複数を完全に削除するときは 1 回だけ、名前の一覧を出して確かめます。複数のダウンロードは保存先のフォルダを選び、同じ名前があれば断ります。エクスプローラのキーを足しました: ⌘⌫ と Delete（Windows は Delete）で選んでいる全部をゴミ箱へ（接続先は確かめてから削除）、⌥⌘C で選んでいる全部のパスを 1 行ずつコピーします。
-
 - **レールのプロジェクトをドラッグで並べ替えられるようにしました**: アイコンを掴んで上下に動かすと、ポインタの高さが別のアイコンの上半分ならその上、下半分なら下に、掴んだプロジェクトの色の線が出ます。離すと線の位置へ入ります。決め手はポインタの高さだけなので、レールの横へずらしても効き、掴んだアイコンで線が隠れません。掴んでいる間はアイコンがカーソルに付きます。掴んだアイコン自身や、すぐ隣など並びが変わらない位置では線を出さず、離しても何もしません。アクティブなプロジェクトはアクティブのままで、ほかのプロジェクトを動かしてもアクティブは変わりません。プロジェクトの色も変わりません。並びは窓セッションに保存するので再起動しても残り、レールの順を使う所（⌘1..9・⌃⌘↑↓・スレッド一覧・Fleet の「並び: レール」・リソース）も新しい順になります。2px 未満の微動はクリックのままです。
-
 - **Linux で HTML プレビューを既定のブラウザで開けるようにしました**: Linux の necoder はアプリ内の WebView を持たないため、HTML のプレビューは「macOS / Windows に対応しています」と出るだけで止まっていました。今はブラウザで開けることを書き、**ブラウザで開く** ボタンで手元の `.html` を既定のブラウザ（`xdg-open`）に渡します。開けなかったときは理由（ファイルが見つからない・ブラウザを起動するコマンドが失敗した）を出します。SSH 先のファイルは手元に無いので開けないことを、エージェントが書いた HTML は閉じ込めて表示するのでブラウザへ渡さないことを書きます。macOS と Windows の挙動は変わりません。
-
-- **セッション ID をコピー**: スレッドのタブを右クリックして「セッション ID をコピー」を選ぶと、エージェントのセッション ID をコピーできます。`claude --resume` などに貼れば、同じ会話をターミナルで続けられます。
-
 - **Markdown プレビューの文字を選んでコピーできるようにしました**: `.md` の整形プレビュー（⌘⇧V・⌘K V の横並び）をドラッグすると文字を選べ、⌘C（Windows と Linux は Ctrl+C）でコピーできます。見出し・箇条書き・コードブロック・表をまたいで選んでも、コピーした文字は文書の順に並びます（ブロックの間は空行、箇条書きの項目の間は改行、表のセルの間はタブ、行の間は改行）。⌘A でプレビュー全体を選びます。横並びのときは本文を押すとプレビューの選択が解け、⌘C はまた本文の選択をコピーします。
-
 - **Markdown プレビューのコードブロックにコピーボタンを付けました**: プレビューでフェンスのコードブロックにポインタを乗せると右上に ⧉ が出ます。押すとコードの中身だけ（フェンスと言語名は除く）をコピーし、ボタンが少しの間「✓ コピーしました」になります。
+- **ターミナルを右に置ける**: 設定 › 動作とエディタ の「ターミナルの位置」で「右」を選ぶと、ターミナルがエディタ（AI 全画面なら会話）の右に並びます。幅は左端をドラッグして変えられます。パレットの「ターミナル: 下と右を切り替え」でも切り替えられます。
 
 ### 変更
 
@@ -76,7 +58,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 - **レビュー待ちの Task カードの AI Review ボタンをオレンジにしました**: 見落とされやすかったので、split button の両側（AI Review と ▾）の背景をオレンジ、文字を濃い色にしました。ダークでもライトでも同じ色です。レビューが走っている間はオレンジを薄くし、押せません。
 - **レールのプロジェクトのクリックは、ボタンを離した時に切り替わるようにしました**（以前は押した時）。アクティブでないプロジェクトを掴んで動かしただけで切り替わらないようにするためです。
 - **GPUI を更新しました**（zed-industries/zed@a36d485・以前は 2026 年 8 月の b2d9c2e）。合わせて Rust のツールチェインを 1.100.0 に上げました。Windows では、GPUI が WebView2 などの子窓を自分の描画面より上に出すようになり（zed#66368）、描画も変わりました（深度バッファで重ね描きを減らす・パス描画の改善・カラー絵文字のレイヤーを CPU で合成・半透明のレイヤーを source-over で重ねる・DPI の違うモニタでの窓の位置とディスプレイ変更時のクラッシュの修正）。necoder が使う Zed の crate はすべて Apache-2.0 になりました（`ztracing` のライセンスが変わり、`zlog` は依存から外れました）。
-- **固定プロンプトが読んでいる回答に追従**: 長い回答を上へスクロールすると、上部の帯が「最新の指示」ではなく「その位置の回答を求めた指示」に切り替わるようになりました。帯を押すとその指示へ移動します。設定 › 動作とエディタの「固定プロンプト」で帯を消せます。
 
 ### 修正
 
@@ -86,8 +67,44 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 - **Windows で HTML のプレビュー・Web タブ・PDF タブが空になっていました。** ページは読み込まれていましたが、necoder 自身の描画面がその上に重なっていました。新しい GPUI（上の「変更」）は自分の描画面を子窓の下に合成するので、DirectComposition で描いたままページが見えるようになりました。
 - **エクスプローラで手元のファイルを操作すると、画面が固まっていました。** ゴミ箱に入れる・複製・新規ファイル/フォルダ・名前の変更・変更の破棄・Finder から落としたファイルのコピーを、画面を止めたまま行っていたためです。特にゴミ箱は遅く、macOS では 1 件ごとに `trash` コマンドや Finder の終わりを、Windows ではごみ箱の処理の終わりを待っていました。これらを背景で行うようにし、操作の間も画面が動くようにしました。⌘Z の 1 回で操作全体が戻ること、操作の後に何が選ばれるかは今までと同じです。
 - **ダウンロード後の「Finder で表示」で、1 つ上のフォルダが開いていました。** 複数をダウンロードしたとき、保存先の 1 つ上のフォルダを開いて保存先を選んでいました。ボタンを「保存先のフォルダを開く」にし、1 件でも複数でも保存先のフォルダそのものを開くようにしました。
-- **長いモデル一覧をスクロールして選べる**: 入力欄の上のモデル、思考量、モード、エージェントのメニューは、高さ 320px を超えるとスクロールするようになりました。opencode のように選択肢が多いエージェントでも、すべてのモデルを選べます。長い名前はメニューからはみ出さず、末尾を … で畳み、マウスを載せると全文を出します。
 - **「次回から確認しない」を入れていると、worktree の削除ダイアログが一瞬出てすぐ消え、そのまま削除されていました。** 失うものを数え終わった時点でダイアログを閉じて消していたので、読む前に worktree が無くなっていました。確認がオフのときは、ダイアログを出さずに先に数えるようにしました。失うものが無い（未コミットの変更が無く、統合先に入っていないコミットも無い）ときは数え終わってから削除し、「確認せずに削除した・設定で確認を戻せる」とトーストで知らせます。失うものがあれば、確認がオフでもダイアログを出します。確認がオンのときは「削除する」を押したときだけ削除し、数えている間は押せません。設定 › 動作とエディタに「worktree を削除する前に確認する」を足したので、ダイアログで入れた「次回から確認しない」をそこで戻せます。
+- **Windows: 「Finder で表示」「既定のアプリで開く」が何もしない**: エクスプローラ・タブ・会話のリンクのどこから押しても、macOS の `open` を呼んでいました。Windows ではエクスプローラーを使い、前者は「エクスプローラーで表示」と出します。カラム表示のボタンも Windows では「Finder 風」と添えません。
+
+## [0.1.43] - 2026-12-06
+
+Type `/fork` to copy a conversation into a new tab and try another approach, while the original stays as it was. You can also copy a thread's session ID to continue it in a terminal, and the pinned prompt now follows the answer you are reading.
+
+### Added
+
+- **`/fork`**: type `/fork` (optionally followed by a tab name) in the input to copy the conversation into a new tab and continue there, like `/fork` in Claude Code. The original conversation stays in its own tab.
+- **Copy the session ID**: right-click a thread tab and choose "Copy session ID". Paste it into `claude --resume` and similar commands to pick up the same conversation in a terminal.
+
+### Changed
+
+- **Pinned prompt follows what you are reading**: when you scroll up through a long answer, the band at the top now shows the instruction that asked for the answer at the top of the view, not always the latest one. Click the band to jump to that instruction. Settings › Behavior & editor has "Pin the prompt" to turn the band off.
+
+### Fixed
+
+- **Long model lists can be scrolled**: the model, effort, mode and agent menus above the input now stop at 320px tall and scroll, so every model an agent such as opencode offers can be picked. Long names no longer spill past the menu; they end with … and show in full on hover.
+- **Scrolling over the ＋context list stays in the list**: moving the wheel or trackpad over the ＋context suggestions no longer scrolls the conversation behind them, and a long list scrolls instead of cutting off its last items.
+
+### 日本語
+
+`/fork` で会話を新しいタブに複製し、元の会話はそのままに別の案を試せるようになりました。スレッドのセッション ID をコピーしてターミナルで続けられるようになり、上部の固定プロンプトは読んでいる回答に合わせて切り替わります。
+
+### 追加
+
+- **`/fork`**: 入力欄で `/fork`（後ろにタブの名前を付けてもよい）を送ると、会話を複製した新しいタブで続けられます。Claude Code の `/fork` と同じく、元の会話は元のタブに残ります。
+- **セッション ID をコピー**: スレッドのタブを右クリックして「セッション ID をコピー」を選ぶと、エージェントのセッション ID をコピーできます。`claude --resume` などに貼れば、同じ会話をターミナルで続けられます。
+
+### 変更
+
+- **固定プロンプトが読んでいる回答に追従**: 長い回答を上へスクロールすると、上部の帯が「最新の指示」ではなく「その位置の回答を求めた指示」に切り替わるようになりました。帯を押すとその指示へ移動します。設定 › 動作とエディタの「固定プロンプト」で帯を消せます。
+
+### 修正
+
+- **長いモデル一覧をスクロールして選べる**: 入力欄の上のモデル、思考量、モード、エージェントのメニューは、高さ 320px を超えるとスクロールするようになりました。opencode のように選択肢が多いエージェントでも、すべてのモデルを選べます。長い名前はメニューからはみ出さず、末尾を … で畳み、マウスを載せると全文を出します。
+- **＋context の候補の上のスクロールが会話に漏れない**: 候補の上でホイールやトラックパッドを動かしても、裏の会話はスクロールしなくなりました。候補が多いときは、下の項目が切れずにスクロールで選べます。
 
 ## [0.1.42] - 2026-12-03
 

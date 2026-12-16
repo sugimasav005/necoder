@@ -3017,6 +3017,10 @@ fn parse_trash_destination(printed: &str, original: &Path) -> Option<PathBuf> {
     })
 }
 
+/// [`reveal_in_finder_local`] のメニュー文言のキー。OS ごとの呼び名は i18n が `_windows` / `_linux` の
+/// 付いたキーを先に探して選ぶので、ここでは分けない。
+pub const REVEAL_LABEL_KEY: &str = "explorer.ctx_reveal";
+
 /// Finder で対象を表示（親フォルダを開いて選択状態にする）。macOS の `open -R`・Windows は
 /// エクスプローラーの `/select`。どちらも終わっているので `None` を返す。
 ///

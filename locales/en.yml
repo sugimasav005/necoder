@@ -268,6 +268,17 @@ agent:
   handoff_note: Continuing in a new session. Your next message carries excerpts of the previous conversation
   handoff_divider: New session from here
   handoff_unavailable: "Can't continue in a new session (no conversation, running, or waiting for approval)"
+  fork_command_description: Continue in a new tab with a copy of this conversation (the original stays)
+  fork_command_hint: "[tab name]"
+  fork_name: "%{name} (fork)"
+  fork_divider: "Forked from here (original: %{name})"
+  fork_note: Copied the conversation. The original stays in its own tab
+  fork_failed: "Couldn't copy the conversation. Started a new session; your next message carries excerpts of the earlier conversation"
+  fork_carried: Started a new session; your next message carries excerpts of the earlier conversation
+  fork_unsupported: /fork isn't available in Chat or Captain threads
+  fork_no_conversation: /fork needs a conversation first
+  fork_busy: /fork isn't available while running or waiting for approval or an answer
+  fork_preamble_intro: "(From necoder — /fork couldn't copy the previous conversation, so please continue in this new session. Below are excerpts from the previous conversation. They are not a summary, so check files and git for details.)"
   handoff_preamble_intro: "(From necoder — the previous session's context grew large, so please continue in this new session. Below are excerpts from the previous conversation. They are not a summary, so check files and git for details.)"
   handoff_preamble_requests: "## What the user asked for (oldest first)"
   handoff_preamble_recent: "## Latest exchange"
@@ -347,6 +358,7 @@ cmd:
   theme_selector: "View: Switch theme"
   project_color: "View: Change project color"
   toggle_terminal: "View: Terminal"
+  toggle_terminal_position: "Terminal: Switch between bottom and right"
   new_terminal_tab: "Terminal: New terminal in the editor area"
   move_terminal_to_editor: "Terminal: Move terminal into the editor area"
   toggle_floating_terminal: "Terminal: Floating terminal (from anywhere)"
@@ -1184,6 +1196,7 @@ settings:
   pref_terminal_scrollback: Terminal scrollback
   terminal_scrollback_lines: "%{n} lines"
   pref_terminal_cursor: Terminal cursor
+  pref_terminal_position: Terminal position
   pref_terminal_color_scheme: Terminal colors
   pref_ghostty_import: Import from Ghostty
   pref_ghostty_import_sub: "Imports font, size, cursor and colors"
@@ -1212,6 +1225,8 @@ settings:
   terminal_cursor_block: Block
   terminal_cursor_bar: Bar
   terminal_cursor_underline: Underline
+  terminal_position_bottom: Bottom
+  terminal_position_right: Right
   pref_tabs_view: Thread tabs
   tabs_view_bar: Bar
   tabs_view_list: List
@@ -1365,6 +1380,7 @@ explorer:
   back_to_project: Back to project
   view_tree: Tree view
   view_columns: Column view (Finder-like)
+  view_columns_windows: Column view
   view_icons: Icon view
   ctx_open_here: Open as project here
   ctx_open_window: Open in new window

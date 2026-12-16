@@ -4715,6 +4715,11 @@
 - 検証: `cargo test -p agent_panel`（208・新規 `pinned_prompt_follows_the_answer_at_the_viewport_top`）/ `cargo test -p settings_core`（37・新規 `pinned_prompt_defaults_on_and_can_be_turned_off`）。GUI の目視は Metal Toolchain が無く未実施。
 - 次: 実機で、長い回答を上へ遡ったときに帯がその位置の古い指示へ切り替わることと、設定 off で消えることを確認。
 
+## 2026-12-05 — ターミナルを右にも置ける（`terminal_position`）
+- やったこと: 設定 `terminal_position`（`bottom` 既定 / `right`）・設定画面のセグメント行・パレット「ターミナル: 下と右を切り替え」。`render_center` と `render_agent_full_center` の両方が `with_terminal_dock` を通る（右 = 中身の右に並べ、左縁ドラッグで `side_terminal_width`）。AI 全画面で右に出し入れ・幅変更したら `parent_width_changed` で composer を折り返し直す
+- 学び/罠: 窓が狭いと右のターミナル + Agent ドックで中身が 1 文字幅まで潰れた（隔離 offscreen の実画面で発見・テストでは出ない）。中身に `min_w(MIN_CENTER_WIDTH)`、ターミナルは shrink 可・`min_w(SIDE_TERMINAL_MIN)` にした。Metal ツールチェインの無い Mac でも `--features necoder/runtime-shaders`（check / test）・`screenshot,runtime-shaders`（撮影）なら GUI のクレートを作れる。ターミナルを開くテストは先に `ensure_active_test` を置かないと PTY の読み手のスレッドで「非決定的」panic
+- 次: 本人の目視（AI 全画面 + 右）
+
 ## 2026-12-07 — エディタの ⌘F（Ctrl+F）バーに打てない（Linux + IME）
 - やったこと: ⌘F バーの検索語・置換の欄を手書きのキー処理から `EditorView::plain` の 2 つの入力欄へ置き換えた（`overlays.rs` の `open_buffer_search_impl` / `on_buffer_search_input_changed`、`chrome.rs` の `render_buffer_search_bar`、`BufferSearchState` に `query_input` / `replace_input`）。⏎ = `ComposerEvent::Submit`、⇧⏎ / ⌘⏎ / Tab / ⌘V / esc はバーの `capture_action` / `on_action`。試験 `ctrl_f_bar_accepts_typed_and_ime_text_with_the_windows_keymap`（Ctrl+F → 打鍵・IME の変換中 → 確定・⏎ / ⇧⏎ / esc）
 - 学び/罠: 原因は 1.4.2 の取り込みではなく M10 からの作り。バーは `on_key_down` で `key_char` を拾うだけで入力ハンドラを持たなかった。gpui の Wayland は text_input_v3 で IME（ibus-mozc）を通し、**1 バイトの確定だけ KeyDown に戻し、かなの変換中・確定は `handle_ime` → フォーカス要素の入力ハンドラ**へ渡す＝入力ハンドラの無いバーでは捨てられる（日本語入力 ON だと英字も変換中の文字になるので何も入らない）。素の ASCII 打鍵（IME 無し）は前から通っていた。WebKitGTK は無関係（Linux は WebView を持たない）。1 行の入力欄を手書きで作らない（R12）
@@ -4748,6 +4753,12 @@
 - 検証: `cargo test -p editor_view`（新規: `selection_tests` 3 本 = 見出し→箇条書き→コード→表→段落をまたぐ順序・端の切り方・文字境界と長さへの丸め・正規化 / `markdown_preview_drag_selects_and_copies` = 実際に描いて見出しからコードの途中までドラッグ→ Copy でクリップボード、ボタンで中身だけ・「コピーしました」が 2 秒後に消える・⌘A）。`cargo check -p necoder` の警告はこの変更由来 0（残る 1 件は Linux での `embed-resource` 未使用＝既存）。`NECODER_MD_SELECT_PROBE=0:6-4:20`（新設・選択と「コピーしました」を注入し、選んだ文字列を stderr に出す）で、見出しの途中→段落→項目 2 つ→コード 2 行目の途中に背景が付き、stderr の文字列が同じ順で出ること、コードの右上の「✓ コピーしました」を目視
 - 学び/罠: Linux では `--features screenshot` の `render_to_image` が未実装で撮れない（mac 専用）。Wayland セッションでは `env -u WAYLAND_DISPLAY` で XWayland に出し、X の窓 id を libX11（ctypes の XQueryTree + XFetchName）で探して `gst-launch-1.0 ximagesrc xid=<id> num-buffers=1 ! videoconvert ! pngenc` で窓だけ撮った（rootless XWayland は root 窓を XGetImage できない）。`TextLayout::bounds()` / `index_for_position` は prepaint 前に呼ぶと panic する。描かれた矩形を paint で記録し、記録のある文字列だけをヒットテストする（transcript と同じ）。`cargo fmt -p editor_view` は editor_view.rs の既存箇所（EditorElement の prepaint/paint）も 3 か所書き換えるので、自分の差分だけ残した
 - 次: ダブルクリックで単語・トリプルクリックでブロック、ドラッグがプレビューの外へ出た時の自動スクロール、右クリックの「コピー」（エディタにまだ右クリックメニューが無い）
+
+## 2026-12-12 — Windows で「Finder で表示」が出る・押しても何も起きない
+- 発端: 本人「Windows なのに Finder で開くって書いてて、それがよくない気がする」。
+- やったこと: 「Finder で表示」「既定のアプリで開く」が `/usr/bin/open` 決め打ちで Windows では何も起きなかった。Windows は `explorer.exe`（`/select,"<パス>"` を `raw_arg` で渡す・終了コードは見ない・`/` 区切りは `\` に揃える）。文言はエクスプローラ・タブ・会話のリンクのメニュー（`project::REVEAL_LABEL_KEY`）とダウンロード後のトースト（`REVEAL_TOAST_KEY`）で「エクスプローラーで表示」、カラム表示のボタンは Windows で「Finder 風」を外す。
+- 経緯: 11-23 に手元でクラッシュ修正（#83・#84）と一緒に作っていたが、クラッシュ修正は別の実装で #86 として先に main に入った。手元の 11-23 の作業一式は `fix/windows-link-crash`（673ac46）に残し、main へはこの件だけを移した。
+- 残: 「エクスプローラーで表示」「既定のアプリで開く」は実機で押していない。「ゴミ箱に入れる」（`move_to_trash_local`）は `/usr/bin/trash` → `osascript` しか無く、Windows では失敗するはず（未確認・未着手）。
 
 ## 2026-12-14 — Markdown プレビューで Mermaid を図に（D05 / O29）
 - やったこと: 整形プレビュー（⌘⇧V・⌘K V）の mermaid コードブロックを図として描く。新規 `crates/editor_view/src/mermaid_diagram.rs`: 純 Rust の `mermaid-rs-renderer` 0.3.1（MIT・`default-features = false` で clap / resvg を外す。新しく入る推移依存は json5 と ucd-trie だけ）で SVG にし、`cx.svg_renderer().render_single_frame` で同期にラスタライズして `ImageSource::Render` で `img()` へ渡す。`MermaidDiagrams`（EditorView が持つ）が「ソース → 画像 / エラー」を持ち、描画のたびに `sync` で新しいソースだけ描き、本文から消えたソースの画像は `cx.drop_image(.., Some(window))` で atlas から外す。テーマの色（bg1〜3・fg0〜2・border・appearance）の指紋が変われば全部描き直す。配色は Mermaid の dark / modern を土台に、面・文字・罫線を necoder のトークンへ置き換える（ブランチ・円グラフの識別色は土台のまま）。描けた図はコードブロックと同じ枠に、右上の ⧉ はソースを写す（`editor.mermaid_copy_tip`）。描けなければ `err` 色の一行（`editor.mermaid_error`）と元のコード（ふつうのコードブロック＝範囲選択できる）を出す。コードブロックの描画は `render_code` に切り出し、コピーボタンは tooltip の文言を引数に取るようにした
@@ -4862,3 +4873,10 @@
 - 左の要対応カード（`control_view.rs`）の「衝突を確かめる」「統合」「競合の解消を依頼」も、続けて押した 2 回目を数えない（同じ場所で入れ替わるので、二度押しで統合していた・以前から。試験に足し、修正前は失敗）
 - `integrate_task` の結果を、終わった時に Task と統合先の `SpaceId` から引き直した枠へ付ける（以前は始めた時の session の番号。統合中にレールを並べ替える・外すと、別の Task が integrated になり、統合先の HEAD も別の枠に付いた）。外された枠には付けない。並べ替え（失敗・成功）と取り外しの試験を足し、修正前は並べ替えで失敗
 - 残り: 統合中にレールから外した Task は、台帳の phase が integrating のまま（結果を書く枠が無い）
+
+## 2026-12-16 — fork 元の変更（v0.1.43 と `7f1eba9` まで）を for-me に取り込む
+- 入ったもの: `/fork`・ターミナルの右配置・Windows の「エクスプローラーで表示」・`serde_json` の更新
+- 判断: Windows の「表示」「既定のアプリで開く」は両側にあったので for-me の `windows_shell.rs` を残した（UI を止めない・Linux の「フォルダーを開く」と型が揃う）。fork 元の `REVEAL_LABEL_KEY` は `explorer.ctx_reveal` を指すだけにし、OS ごとの文言は i18n の接尾辞に任せる。`REVEAL_TOAST_KEY` は、トーストが「保存先のフォルダを開く」なので入れていない
+- 罠: 衝突として出ない壊れ方が 1 件（fork 元の新しい試験の `SeatPolicy` に for-me の `read_only` が無い）。`cargo check -p necoder` では出ず、試験のコンパイルで分かった
+- 検証: `cargo check --workspace --all-targets`・関連 10 crate の試験。落ちたのは既知の不安定な `approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it` だけ（単独 8 回は全部通る）
+- 次: 実画面で `/fork` とターミナルの右配置を見る（未実施）。Windows は実機未確認
