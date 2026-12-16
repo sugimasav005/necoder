@@ -35,6 +35,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ### Fixed
 
+- **Reordering or removing projects on the rail while a Task was being integrated could mark the wrong Task.** The result was attached to a position on the rail, so another Task could become integrated while the real one stayed at “integrating”. It now always goes to the Task you integrated.
 - **Captain kept losing its name and its ⚑ tab after a restart.** The agent's conversation title replaced the name “Captain”, so the ⚑ Captain tab was never shown as selected, pressing it seemed to do nothing, and the same conversation also appeared as an ordinary tab. The Captain keeps its name now, also after a restart. A Captain that was already renamed gets its name back, with its conversation, when you press the ⚑ tab or ⌘0 or when a ledger event wakes it. After a restart this works for a Captain that has received at least one ledger event; otherwise a new Captain is created and the old conversation stays as an ordinary tab. AI Review reviewer threads keep their names after a restart too. Names you give yourself and the titles of ordinary threads work as before.
 - **Linux: “Reveal in Finder” in the explorer did nothing.** It passed an option that only works on macOS. On Linux the item is now “Open Folder”, and it opens the folder in your default file manager: the folder itself for a folder, the containing folder for a file, and the folder you are looking at for the blank area. The same item in the tab menu, the menu of links in a conversation and the chat list works the same way. If the folder can't be opened, a notification says why. macOS and Windows are unchanged.
 - **Windows: HTML preview, Web tabs and PDF tabs were blank.** The page was loaded, but necoder's own drawing surface was composited on top of it. The updated GPUI (see Changed) composites its surface under child windows, so the page shows while necoder keeps drawing with DirectComposition.
@@ -77,6 +78,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ### 修正
 
+- **Task を統合している間にレールを並べ替えたり、プロジェクトを外したりすると、結果が別の Task に付くことがありました。** 結果をレールの位置で付けていたので、別の Task が「統合済み」になり、統合した Task が「統合中」のまま残ることがありました。必ず統合した Task に付けるようにしました。
 - **再起動すると Captain の名前が会話名に変わり、⚑ Captain タブが効かなくなっていました。** エージェントが付けた会話名で「Captain」が上書きされ、⚑ タブが選択中にならず、押しても何も起きないように見え、同じ会話が普通のタブにも並んでいました。Captain の名前は再起動の後も変わらないようにしました。すでに変わってしまった Captain は、⚑ タブか ⌘0 を押すか、台帳の知らせで起きた時に、会話を残したまま名前が戻ります。再起動の後に戻せるのは、台帳の知らせを 1 度でも受けた Captain です。受けていなければ新しい Captain を作り、前の会話は普通のタブに残ります。AI Review のレビュー担当の名前も再起動の後に変わらないようにしました。自分で付けた名前と、普通のスレッドに付く会話名は今までどおりです。
 - **Linux で、エクスプローラの「Finder で表示」を押しても何も開きませんでした。** macOS でしか使えない指定で開こうとしていたためです。Linux では「フォルダーを開く」と表示し、既定のファイルマネージャーで開くようにしました。フォルダならそのフォルダ、ファイルなら入っているフォルダ、余白ならそこに出ているフォルダを開きます。タブ・会話のリンク・チャットの一覧のメニューも同じです。開けなかったときは理由を画面に出します。macOS と Windows は変わりません。
 - **Windows で HTML のプレビュー・Web タブ・PDF タブが空になっていました。** ページは読み込まれていましたが、necoder 自身の描画面がその上に重なっていました。新しい GPUI（上の「変更」）は自分の描画面を子窓の下に合成するので、DirectComposition で描いたままページが見えるようになりました。

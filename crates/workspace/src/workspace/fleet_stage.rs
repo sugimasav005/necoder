@@ -1041,6 +1041,67 @@ mod tests {
         std::fs::remove_dir_all(&stage.base).ok();
     }
 
+    /// 統合している間にレールを並べ替えても・Task を外しても、成功も失敗も統合した Task にだけ付く
+    /// （統合先の HEAD も統合先にだけ付く）。
+    #[gpui::test]
+    fn an_integration_result_follows_its_task_when_the_rail_changes(cx: &mut gpui::TestAppContext) {
+        let (stage, cx) = stage("moved", 2, cx);
+        let start = |task: usize, cx: &mut gpui::VisualTestContext| {
+            stage.set_phase(task, TaskPhase::MergeReady, cx);
+            stage.workspace.update(cx, |workspace, cx| workspace.integrate_task(stage.tasks[task].0.clone(), cx));
+            assert_eq!(stage.phase(task, cx), TaskPhase::Integrating);
+        };
+        let heads = |cx: &mut gpui::VisualTestContext| stage.workspace.read_with(cx, |workspace, _| {
+            workspace.project_sessions.projects.iter()
+                .map(|slot| (slot.task_space.id.clone(), slot.task_space.head_oid.clone()))
+                .collect::<std::collections::HashMap<_, _>>()
+        });
+        let move_integration = |from: usize, to: usize, cx: &mut gpui::VisualTestContext| {
+            stage.workspace.update(cx, |workspace, cx| {
+                assert!(workspace.project_sessions.projects[from].task_space.is_integration());
+                workspace.move_project_slot(from, to, cx);
+            });
+        };
+        let integration = stage.workspace.read_with(cx, |workspace, _| workspace.project_sessions.projects[0].task_space.id.clone());
+        stage.set_phase(1, TaskPhase::ReviewReady, cx);
+
+        // 失敗（統合先の手元のファイルで断る）。統合先を末尾へ動かすと、Task の番号が 1 つずつずれる。
+        std::fs::write(stage.repo.join("t0.txt"), "local\n").expect("書ける");
+        start(0, cx);
+        move_integration(0, 2, cx);
+        cx.run_until_parked();
+        assert_eq!((stage.phase(0, cx), stage.phase(1, cx)), (TaskPhase::MergeReady, TaskPhase::ReviewReady), "失敗");
+        std::fs::remove_file(stage.repo.join("t0.txt")).expect("消せる");
+
+        // 成功。
+        start(0, cx);
+        let before = heads(cx);
+        move_integration(2, 0, cx);
+        cx.run_until_parked();
+        assert_eq!((stage.phase(0, cx), stage.phase(1, cx)), (TaskPhase::Integrated, TaskPhase::ReviewReady), "成功");
+        let after = heads(cx);
+        let merged = git(&stage.repo, &["rev-parse", "HEAD"]);
+        assert_eq!(after[&integration].as_deref(), Some(merged.trim()));
+        assert_eq!(after[&stage.tasks[1].0], before[&stage.tasks[1].0], "別の Task の HEAD は変わらない");
+
+        // 統合中の Task をレールから外す: 同じ番号に詰めて来た Task には付かず、統合先の HEAD は進む。
+        std::fs::write(stage.base.join("repo-worktrees/t0/more.txt"), "more\n").expect("書ける");
+        git(&stage.base.join("repo-worktrees/t0"), &["add", "-A"]);
+        git(&stage.base.join("repo-worktrees/t0"), &["commit", "-qm", "more"]);
+        start(0, cx);
+        stage.workspace.update_in(cx, |workspace, window, cx| {
+            let index = workspace.session_index_for_space(&stage.tasks[0].0).expect("Task");
+            workspace.remove_project_slot(index, window, cx);
+            assert_eq!(workspace.session_index_for_space(&stage.tasks[1].0), Some(index));
+        });
+        cx.run_until_parked();
+        assert!(stage.repo.join("more.txt").exists(), "統合そのものは終わる");
+        assert_eq!(stage.phase(1, cx), TaskPhase::ReviewReady, "外した Task の結果は残った Task に付かない");
+        let merged = git(&stage.repo, &["rev-parse", "HEAD"]);
+        assert_eq!(heads(cx)[&integration].as_deref(), Some(merged.trim()));
+        std::fs::remove_dir_all(&stage.base).ok();
+    }
+
     /// 下見の途中で担当のターンが始まったら、結果で phase を動かさない（ターンが下見より先に終わっていても、
     /// AI Review の結果を渡しただけで世代が進まないターンでも）。やり直せば進む。
     #[gpui::test]
