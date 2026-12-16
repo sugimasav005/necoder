@@ -4,6 +4,7 @@
 //! ファイル = 開く / Finder で表示 / 既定のアプリで開く / パスをコピー / 相対パスをコピー、
 //! URL = 開く / URL をコピー。Finder と既定のアプリはローカルの宛先だけ（SSH 先のパスを
 //! こちらの Finder に渡しても意味が無い）。文言はエクスプローラ・タブのメニューと同じキーを使う。
+//! 「Finder で表示」は Linux では「フォルダーを開く」になる（`project::reveal_in_finder_local`）。
 
 use super::*;
 
@@ -111,8 +112,13 @@ impl AgentPanel {
         match (action, &destination) {
             (LinkMenuAction::Open, _) => self.activate_link(destination, cx),
             (LinkMenuAction::Reveal, LinkDestination::File { path, .. }) => {
-                if let Err(error) = project::reveal_in_finder_local(path) {
-                    eprintln!("Finder 表示に失敗: {error:#}");
+                match project::reveal_in_finder_local(path) {
+                    Ok(Some(opening)) => Self::run_folder_opening(opening, cx),
+                    Ok(None) => {}
+                    Err(error) if cfg!(any(windows, target_os = "macos")) => {
+                        eprintln!("Finder 表示に失敗: {error:#}");
+                    }
+                    Err(error) => Self::emit_reveal_failure(&error, cx),
                 }
             }
             (LinkMenuAction::OpenWithDefaultApp, LinkDestination::File { path, .. }) => {
@@ -137,6 +143,38 @@ impl AgentPanel {
             (_, LinkDestination::Url(_)) => {}
         }
         cx.notify();
+    }
+
+    /// 「フォルダーを開く」（Linux）を画面を止めずに行い、開けなければ理由を知らせる。
+    fn run_folder_opening(opening: project::FolderOpening, cx: &mut Context<Self>) {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let started = opening.run_in_background(move |result| {
+            if sender.send(result).is_err() {
+                eprintln!("フォルダーを開いた結果を受け取るパネルがもう無い");
+            }
+        });
+        if let Err(error) = started {
+            Self::emit_reveal_failure(&error, cx);
+            return;
+        }
+        cx.spawn(async move |panel, cx| {
+            let Ok(Err(error)) = receiver.await else {
+                return;
+            };
+            let reported = panel.update(cx, |_, cx| Self::emit_reveal_failure(&error, cx));
+            if let Err(error) = reported {
+                eprintln!("フォルダーを開けなかったことを知らせられない: {error:#}");
+            }
+        })
+        .detach();
+    }
+
+    /// トーストは workspace が出す。`SettingsSaveFailed` は受け側が `message` をそのまま失敗のトーストに
+    /// するだけなので、同じ通り道を使う。
+    fn emit_reveal_failure(error: &anyhow::Error, cx: &mut Context<Self>) {
+        cx.emit(PanelEvent::SettingsSaveFailed {
+            message: i18n::t!("explorer.reveal_failed", "error" => format!("{error:#}")).into(),
+        });
     }
 
     /// リンクの右クリックメニュー。面はスレッドのメニューと同じ（bg2・枠・角 8・影）で、色は中立。

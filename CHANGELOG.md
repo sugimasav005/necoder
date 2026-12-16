@@ -33,6 +33,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ### Fixed
 
+- **Linux: “Reveal in Finder” in the explorer did nothing.** It passed an option that only works on macOS. On Linux the item is now “Open Folder”, and it opens the folder in your default file manager: the folder itself for a folder, the containing folder for a file, and the folder you are looking at for the blank area. The same item in the tab menu, the menu of links in a conversation and the chat list works the same way. If the folder can't be opened, a notification says why. macOS and Windows are unchanged.
 - **Windows: HTML preview, Web tabs and PDF tabs were blank.** The page was loaded, but necoder's own drawing surface was composited on top of it. The updated GPUI (see Changed) composites its surface under child windows, so the page shows while necoder keeps drawing with DirectComposition.
 - **The window froze during local file operations in the explorer.** Move to trash, Duplicate, New file / New folder, Rename, Discard changes and copying files dropped from Finder ran while the window waited. Moving to the trash was slow: on macOS necoder waits for the `trash` command or Finder for each item, and on Windows it waits for the Recycle Bin. These operations now run in the background, so the window keeps responding. One ⌘Z still undoes the whole operation, and what is selected afterwards is the same as before.
 - **After a download, “Reveal in Finder” opened the folder one level up.** When you downloaded several items, it opened the folder above the save folder, with the save folder selected. The button is now “Open folder” and it opens the save folder itself, for one item or several.
@@ -71,6 +72,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ### 修正
 
+- **Linux で、エクスプローラの「Finder で表示」を押しても何も開きませんでした。** macOS でしか使えない指定で開こうとしていたためです。Linux では「フォルダーを開く」と表示し、既定のファイルマネージャーで開くようにしました。フォルダならそのフォルダ、ファイルなら入っているフォルダ、余白ならそこに出ているフォルダを開きます。タブ・会話のリンク・チャットの一覧のメニューも同じです。開けなかったときは理由を画面に出します。macOS と Windows は変わりません。
 - **Windows で HTML のプレビュー・Web タブ・PDF タブが空になっていました。** ページは読み込まれていましたが、necoder 自身の描画面がその上に重なっていました。新しい GPUI（上の「変更」）は自分の描画面を子窓の下に合成するので、DirectComposition で描いたままページが見えるようになりました。
 - **エクスプローラで手元のファイルを操作すると、画面が固まっていました。** ゴミ箱に入れる・複製・新規ファイル/フォルダ・名前の変更・変更の破棄・Finder から落としたファイルのコピーを、画面を止めたまま行っていたためです。特にゴミ箱は遅く、macOS では 1 件ごとに `trash` コマンドや Finder の終わりを、Windows ではごみ箱の処理の終わりを待っていました。これらを背景で行うようにし、操作の間も画面が動くようにしました。⌘Z の 1 回で操作全体が戻ること、操作の後に何が選ばれるかは今までと同じです。
 - **ダウンロード後の「Finder で表示」で、1 つ上のフォルダが開いていました。** 複数をダウンロードしたとき、保存先の 1 つ上のフォルダを開いて保存先を選んでいました。ボタンを「保存先のフォルダを開く」にし、1 件でも複数でも保存先のフォルダそのものを開くようにしました。

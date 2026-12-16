@@ -4798,3 +4798,16 @@
   - レビュー担当への送信は「人の発話」扱い（`last_prompt` / `last_input_at_ms` が更新される）。Task 単位で「人が頼んだこと」を読む所は `is_reviewer_thread_name` で除く。並べ替え「最近」（`last_input_at_ms`）はレビューも Task への働きかけなので除いていない
   - `cargo fmt -p workspace` は手を付けていないファイルまで整形する（既存コードが rustfmt 済みでない）。使ったら自分の変更以外を戻す
 - 次: なし（control_view の digest も result_summary / 代表スレッドの digest をそのまま出しているが、今回の範囲外。伸びが見えたら同じ畳みを入れる）
+
+## 2026-12-16 — Linux の「Finder で表示」を「フォルダーを開く」に
+- 原因: `project::reveal_in_finder_local` の分岐が `cfg(windows)` と `cfg(not(windows))` だけで、Linux も macOS の `/usr/bin/open -R` を呼んでいた（Ubuntu の `/usr/bin/open` は update-alternatives で `xdg-open` を指すので起動はするが、`-R` を知らず `unexpected option '-R'` で終了コード 1。`/usr/bin/open` の無い Linux では起動にも失敗する）。文言も `_windows` の上書きしか無く、Linux は mac の文のままだった
+- やったこと:
+  - `project.rs`: Linux は `folder_to_open`（フォルダ = それ自体・ファイル = 親・リンク切れ = 親・無い / 調べられない = 理由）→ `xdg-open`。戻り値を `Result<Option<FolderOpening>>` にし、mac / Windows は `None`（処理はそのまま同期）。`FolderOpening::run_in_background` が判定・起動・終了コードの待ちを全部専用スレッドで行い、失敗を理由にして返す
+  - `i18n.rs`: `translate_on` の `windows: bool` を「先に探す印」に一般化し、Linux は `<キー>_linux`。足したキーは `explorer.ctx_reveal_linux` / `explorer.reveal_failed_linux` / `chat.reveal_folder_linux`
+  - エクスプローラ・タブ・会話のリンク・チャットの一覧と statusbar で、開けない時はトースト。リンクと Chat の mac / Windows は従来どおり標準エラーだけ
+- 判断: 待つのに共用の background executor を使わない。デスクトップ環境によっては `xdg-open` がファイルマネージャーを閉じるまで終わらず、開くたびにスレッドを 1 本塞ぐため。会話のリンクの失敗は `PanelEvent::SettingsSaveFailed` に載せた（受け側は文をそのままトーストにするだけ・今回の範囲に `agent_panel.rs` が無い）。失敗の理由の後半は `project` crate の流儀で日本語のまま（英語 UI でも）
+- 検証: 専用の rootful Xwayland と `dbus-run-session` の中で本物の necoder を起動し、XTEST のマウスで右クリック → 押す。既定のファイルマネージャー（Arke）が、余白 = プロジェクトのルート・フォルダ行「資料 と メモ」= それ自体・その中の「議事録 1.txt」の行 / タブ / リンク = 「資料 と メモ」で開いた。英語 UI は Open Folder。`xdg-open` を 4 秒後に終了コード 4 で終わる物に差し替え、待つ間も別のメニューが開くことと、理由のトーストを確認。リンクのメニューは開発用プローブ（`NECODER_HISTORY_PROBE=linkmenu:`）で出した。Chat の一覧と statusbar、普段の GNOME の画面そのものでは押していない。mac / Windows は差分の確認だけ（ビルドしていない）
+- 既知の失敗: `captain_proposals::tests::approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it` が時々落ちる。変更前のバイナリでも 12 回中 1 回落ちた
+- 次: 「既定のアプリで開く」（`open_with_default_app_local`）は直していない。`-R` が無いので Ubuntu では `/usr/bin/open` = `xdg-open` として動く（ファイルのパスが `gio open` へ渡ることまで確認）が、`/usr/bin/open` の無い Linux では失敗し、終わりを UI スレッドで待つ。ファイルのダブルクリック・会話のフォルダのリンク・ダウンロード後の「保存先のフォルダを開く」も同じ関数を使う
+- AI Review（Codex）の指摘 4 件のうち 3 件を直した: (1) `is_dir` などの判定と起動が UI スレッドに残っていて、応答しない NFS / FUSE で固まりえた → 全部ワーカーの中へ。(2) 権限エラーを捨てていて、在るのに「存在しない」・権限で見えないフォルダへのリンクは黙って親を開いていた → `NotFound` だけを「無い / リンク切れ」と読み、他は「調べられない」と理由を返す。(3) `sleep 0.2` に頼る試験 → 呼び出しが戻ってから子を終わらせる合図のファイルに変更し、起動後の失敗がエクスプローラのトーストに届く試験も足した（CPU を埋めて 30 回ずつ・失敗 0）。直した後に行・余白・ファイルから開き直して確認した
+- 2 回目の AI Review の指摘 3 件のうち 1 件を直した: `xdg-open` の終了コード 3 を「フォルダーを開くアプリが見つからない」→「フォルダーを開くためのコマンドか関連付けが見つからない」に（LXQt では補助の `qtxdg-mat` が無いだけで 3 になり、ファイルマネージャーが在っても出る）。見送り: (a) `FileManager1.ShowFolders` への置き換え — 応答するアプリが OS の既定と一致する保証が無く、無い環境では結局 `xdg-open` に戻る。`xdg-open` の汎用処理が、関連付けで開けない時にブラウザーを試すことは残る。(b) 待機スレッドの上限 — 増えるのは人が押した回数だけで、上限を設けると応答しないマウントで枠が埋まり正常なフォルダも開けなくなる

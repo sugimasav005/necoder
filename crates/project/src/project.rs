@@ -3018,16 +3018,96 @@ fn parse_trash_destination(printed: &str, original: &Path) -> Option<PathBuf> {
 }
 
 /// Finder で対象を表示（親フォルダを開いて選択状態にする）。macOS の `open -R`・Windows は
-/// エクスプローラーの `/select`。
-pub fn reveal_in_finder_local(path: &Path) -> Result<()> {
+/// エクスプローラーの `/select`。どちらも終わっているので `None` を返す。
+///
+/// Linux は「フォルダーを開く」: フォルダはそれ自体を、ファイルは親フォルダを既定のファイルマネージャーで
+/// 開く（[`folder_to_open`]・`xdg-open`）。ここでは何もせず [`FolderOpening`] を返すだけで、呼び出し側が
+/// [`FolderOpening::run_in_background`] で始めて失敗を受け取り、知らせる。
+pub fn reveal_in_finder_local(path: &Path) -> Result<Option<FolderOpening>> {
     #[cfg(windows)]
-    let revealed = windows_shell::reveal_in_explorer(path);
-    #[cfg(not(windows))]
-    let revealed = reveal_in_finder_macos(path);
+    let revealed = windows_shell::reveal_in_explorer(path).map(|()| None);
+    #[cfg(target_os = "macos")]
+    let revealed = reveal_in_finder_macos(path).map(|()| None);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let revealed = Ok(Some(FolderOpening::new(
+        child_process::command("xdg-open"),
+        path,
+    )));
     revealed
 }
 
-#[cfg(not(windows))]
+/// 「フォルダーを開く」で開くフォルダ。フォルダ（フォルダへのリンクも）はそれ自体、ファイルは入っている
+/// 親フォルダ。リンク切れのリンクも、在るものなので親を開く。権限などで調べられない時は、無いことにも
+/// ファイルだったことにもせず、その理由を返す。
+fn folder_to_open(path: &Path) -> Result<PathBuf> {
+    let not_found = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let metadata = match std::fs::metadata(path) {
+        // リンクの先が無いだけか、それ自体が無いのかを見分ける。
+        Err(error) if not_found(&error) => path.symlink_metadata(),
+        metadata => metadata,
+    };
+    match metadata {
+        Ok(metadata) if metadata.is_dir() => Ok(path.to_path_buf()),
+        Ok(_) => path
+            .parent()
+            .map(Path::to_path_buf)
+            .with_context(|| format!("親フォルダが無い: {}", path.display())),
+        Err(error) if not_found(&error) => anyhow::bail!("存在しない: {}", path.display()),
+        Err(error) => Err(error).with_context(|| format!("調べられない: {}", path.display())),
+    }
+}
+
+/// これから行う「フォルダーを開く」（Linux）。開けたかどうかは `xdg-open` の終わり方で分かる。
+#[must_use = "run_in_background を呼ぶまで何も開かない"]
+pub struct FolderOpening {
+    opener: std::process::Command,
+    path: PathBuf,
+}
+
+impl FolderOpening {
+    /// `opener` は開くフォルダを最後の引数に受け取るコマンド（`xdg-open`。試験は別の物に差し替える）。
+    pub fn new(opener: std::process::Command, path: &Path) -> Self {
+        Self {
+            opener,
+            path: path.to_path_buf(),
+        }
+    }
+
+    /// フォルダの判定・起動・終わりの待ちを全部専用のスレッドで行い、結果を `finished` に渡す。応答しない
+    /// マウント（NFS 等）では判定も止まるので、呼び出し側（UI）では何も調べない。デスクトップ環境によっては
+    /// `xdg-open` がファイルマネージャーを閉じるまで終わらないので、共用のスレッドプールも塞がない。
+    pub fn run_in_background(self, finished: impl FnOnce(Result<()>) + Send + 'static) -> Result<()> {
+        std::thread::Builder::new()
+            .name("necoder-open-folder".to_string())
+            .spawn(move || finished(self.run()))
+            .context("フォルダーを開くスレッドを作れない")?;
+        Ok(())
+    }
+
+    fn run(mut self) -> Result<()> {
+        let folder = folder_to_open(&self.path)?;
+        // シェルは通さないので、空白や日本語もそのまま渡る。
+        let status = self
+            .opener
+            .arg(&folder)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .with_context(|| {
+                format!("{} の起動に失敗", self.opener.get_program().to_string_lossy())
+            })?;
+        // 終了コードの意味は xdg-open(1)。
+        let reason = match status.code() {
+            Some(0) => return Ok(()),
+            Some(2) => "フォルダーが見つからない".to_string(),
+            Some(3) => "フォルダーを開くためのコマンドか関連付けが見つからない".to_string(),
+            Some(4) => "ファイルマネージャーを起動できない".to_string(),
+            _ => format!("xdg-open が失敗（{status}）"),
+        };
+        anyhow::bail!("{reason}: {}", folder.display())
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn reveal_in_finder_macos(path: &Path) -> Result<()> {
     anyhow::ensure!(path.exists(), "存在しない: {}", path.display());
     let status = child_process::command("/usr/bin/open")
@@ -3182,6 +3262,91 @@ impl imara_diff::Sink for HunkCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 「フォルダーを開く」が開くもの: フォルダはそれ自体・ファイルは親・無いものは理由を返す。
+    #[test]
+    fn opening_a_folder_picks_the_folder_itself_or_the_parent_of_a_file() {
+        let root = std::env::temp_dir().join(format!("necoder_folder_to_open_{}", std::process::id()));
+        let _removed = std::fs::remove_dir_all(&root);
+        let folder = root.join("空白 と 日本語");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("メモ 1.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        assert_eq!(folder_to_open(&root).unwrap(), root);
+        assert_eq!(folder_to_open(&folder).unwrap(), folder);
+        assert_eq!(folder_to_open(&file).unwrap(), folder);
+        let missing = folder_to_open(&root.join("無い")).unwrap_err();
+        assert!(missing.to_string().contains("存在しない"), "{missing:#}");
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&folder, &link).unwrap();
+            assert_eq!(folder_to_open(&link).unwrap(), link, "フォルダへのリンクは中を開く");
+            let broken = folder.join("broken");
+            std::os::unix::fs::symlink(root.join("無い"), &broken).unwrap();
+            assert_eq!(folder_to_open(&broken).unwrap(), folder);
+
+            // 中を調べる権限が無い: 「無い」とも「リンク切れ」とも言わず、理由を返す。
+            use std::os::unix::fs::PermissionsExt as _;
+            let locked = root.join("locked");
+            let inside = locked.join("中");
+            std::fs::create_dir_all(&inside).unwrap();
+            let link_inside = root.join("link-inside");
+            std::os::unix::fs::symlink(&inside, &link_inside).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // root で走る環境では権限が効かないので確かめられない。
+            let enforced = std::fs::metadata(&inside).is_err();
+            let results = [folder_to_open(&inside), folder_to_open(&link_inside)];
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if enforced {
+                for result in results {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("調べられない"), "{error}");
+                }
+            }
+        }
+        let _removed = std::fs::remove_dir_all(&root);
+    }
+
+    /// パスは 1 つの引数のまま渡り、起動できない・開けないは理由つきの失敗になる。呼び出し側は終わりを待たない。
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_folder_reports_how_it_ended() {
+        let root = std::env::temp_dir().join(format!("necoder_open_ended_{}", std::process::id()));
+        let _removed = std::fs::remove_dir_all(&root);
+        let folder = root.join("空白 と 日本語");
+        std::fs::create_dir_all(&folder).unwrap();
+        let gate = root.join("gate");
+        let shell = |script: &str| {
+            let mut command = child_process::command("sh");
+            command
+                .env("EXPECTED", &folder)
+                .env("GATE", &gate)
+                .args(["-c", script, "sh"]);
+            FolderOpening::new(command, &folder)
+        };
+        shell(r#"[ "$#" = 1 ] && [ "$1" = "$EXPECTED" ]"#).run().unwrap();
+        let no_method = shell("exit 3").run().unwrap_err().to_string();
+        assert!(no_method.contains("コマンドか関連付けが見つからない"), "{no_method}");
+        assert!(no_method.contains("空白 と 日本語"), "{no_method}");
+        assert!(shell("exit 4").run().is_err());
+        let missing_opener = child_process::command("necoder-no-such-opener");
+        assert!(FolderOpening::new(missing_opener, &folder).run().is_err());
+
+        // 呼び出しが戻ったのを見てから終わらせる（時間に頼らない）。
+        let (sender, receiver) = std::sync::mpsc::channel();
+        shell(r#"while [ ! -e "$GATE" ]; do sleep 0.02; done; exit 4"#)
+            .run_in_background(move |result| sender.send(result.is_err()).unwrap())
+            .unwrap();
+        assert!(receiver.try_recv().is_err(), "まだ終わっていない");
+        std::fs::write(&gate, "").unwrap();
+        assert!(receiver
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap());
+        let _removed = std::fs::remove_dir_all(&root);
+    }
 
     /// watch イベントは無視ディレクトリ**配下のファイル**のパスで来る（`target/debug/x.d` 等）。
     /// ディレクトリ規則 `/target/` はそのパス自体には当たらないので、親を辿って判定する。
