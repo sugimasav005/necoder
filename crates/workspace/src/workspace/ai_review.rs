@@ -849,7 +849,7 @@ impl Workspace {
     }
 
     /// Task の今の作業の世代（担当のターンが始まるたびに進む）。
-    fn task_work_epoch(&self, space: &SpaceId) -> u64 {
+    pub(super) fn task_work_epoch(&self, space: &SpaceId) -> u64 {
         self.chrome.task_work_epochs.get(space).copied().unwrap_or(0)
     }
 

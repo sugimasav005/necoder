@@ -353,6 +353,12 @@ impl Workspace {
         if !self.chrome.task_conflict_checks.insert(space.clone()) {
             return;
         }
+        // 待っている間に担当が作業へ戻ったら、結果はもう今の変更の物ではない。AI Review の結果を渡しただけの
+        // ターンは世代が進まないので、phase も一緒に覚える。
+        let started = (
+            self.project_sessions.projects[task_index].task_space.phase,
+            self.task_work_epoch(&space),
+        );
         cx.notify();
         cx.spawn(async move |workspace, cx| {
             let result = cx
@@ -366,7 +372,16 @@ impl Workspace {
                 let Some(task_index) = workspace.session_index_for_space(&space) else {
                     return;
                 };
+                let current = (
+                    workspace.project_sessions.projects[task_index].task_space.phase,
+                    workspace.task_work_epoch(&space),
+                );
                 match result {
+                    Ok(_) if current != started => workspace.push_toast(
+                        i18n::t!("fleet.toast_radar_stale").into(),
+                        workspace.accent(),
+                        cx,
+                    ),
                     Ok(preview) if preview.clean => {
                         workspace.transition_task_space(
                             task_index,

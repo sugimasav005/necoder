@@ -275,8 +275,13 @@ impl TurnActions {
                             .hover(move |style| style.bg(hover_face))
                             .active(move |style| style.bg(active_face))
                     })
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
+                        // 続けて押した 2 回目は数えない。1 回目の「衝突を確かめる」がすぐ終わると、同じ場所が
+                        // 「統合」に描き直されていて、二度押しだけで main へ統合してしまう。
+                        if event.click_count > 1 {
+                            return;
+                        }
                         on_press(TurnActionPress::Next(action), window, cx);
                     })
             })

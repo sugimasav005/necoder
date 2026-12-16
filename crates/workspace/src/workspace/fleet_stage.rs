@@ -998,4 +998,69 @@ mod tests {
         cx.run_until_parked();
         std::fs::remove_dir_all(&stage.base).ok();
     }
+
+    /// 1 回目の下見が終わって同じ場所が「統合」に描き直された後に、二度押しの 2 回目が届いても統合しない。
+    /// 会話の最後と見出しの両方。
+    #[gpui::test]
+    fn the_second_press_of_a_double_click_never_integrates(cx: &mut gpui::TestAppContext) {
+        let (stage, cx) = stage("double", 1, cx);
+        let index = stage.workspace.read_with(cx, |workspace, _| workspace.session_index_for_space(&stage.tasks[0].0).expect("Task"));
+        let press = |position: gpui::Point<gpui::Pixels>, click_count: usize, cx: &mut gpui::VisualTestContext| {
+            cx.simulate_event(MouseDownEvent { position, click_count, button: MouseButton::Left, ..Default::default() });
+            cx.simulate_event(gpui::MouseUpEvent { position, click_count, button: MouseButton::Left, ..Default::default() });
+            cx.run_until_parked();
+        };
+        for header in [false, true] {
+            stage.set_phase(0, TaskPhase::ReviewReady, cx);
+            let button = |cx: &mut gpui::VisualTestContext| {
+                cx.run_until_parked();
+                if header {
+                    cx.debug_bounds(Box::leak(format!("turn-header-next-{index}").into_boxed_str())).expect("見出し")
+                } else {
+                    stage.button(0, "next", cx).expect("会話")
+                }
+            };
+            let check = button(cx);
+            // 文言の幅が変わっても重なる側の端（見出しは右寄せ・会話は左寄せ）。
+            let position = point(if header { check.right() - px(3.) } else { check.left() + px(3.) }, check.center().y);
+            press(position, 1, cx);
+            assert_eq!(stage.phase(0, cx), TaskPhase::MergeReady);
+            assert_eq!(stage.shown(0, cx), Some((true, NEXT_INTEGRATE)));
+            assert!(button(cx).contains(&position), "2 回目は「統合」の上に落ちる");
+            press(position, 2, cx);
+            assert_eq!(stage.phase(0, cx), TaskPhase::MergeReady, "見出し: {header}");
+            assert!(!stage.repo.join("t0.txt").exists(), "統合していない");
+        }
+        std::fs::remove_dir_all(&stage.base).ok();
+    }
+
+    /// 下見の途中で担当のターンが始まったら、結果で phase を動かさない（ターンが下見より先に終わっていても、
+    /// AI Review の結果を渡しただけで世代が進まないターンでも）。やり直せば進む。
+    #[gpui::test]
+    fn a_check_result_is_dropped_when_the_task_moved_on(cx: &mut gpui::TestAppContext) {
+        let (stage, cx) = stage("stale", 1, cx);
+        let (space, panel) = stage.tasks[0].clone();
+        for (handoff, ended) in [(false, false), (false, true), (true, false)] {
+            stage.set_phase(0, TaskPhase::ReviewReady, cx);
+            cx.run_until_parked();
+            stage.workspace.update(cx, |workspace, cx| {
+                workspace.press_turn_action(space.clone(), CHECK, cx);
+                if handoff { workspace.chrome.ai_review_handoff_turns.insert(space.clone()); }
+                let started = agent_panel::PanelEvent::TurnStarted { thread: "Task".into(), color: gpui::black() };
+                workspace.on_panel_event(panel.clone(), &started, cx);
+                let index = workspace.session_index_for_space(&space).expect("Task");
+                assert_eq!(workspace.project_sessions.projects[index].task_space.phase, TaskPhase::Working);
+                if ended { workspace.project_sessions.projects[index].task_space.phase = TaskPhase::ReviewReady; }
+            });
+            cx.run_until_parked();
+            let expected = if ended { TaskPhase::ReviewReady } else { TaskPhase::Working };
+            assert_eq!(stage.phase(0, cx), expected, "handoff {handoff} / ended {ended}");
+            assert!(stage.workspace.read_with(cx, |workspace, _| workspace.chrome.task_conflict_checks.is_empty()));
+        }
+        stage.set_phase(0, TaskPhase::ReviewReady, cx);
+        stage.workspace.update(cx, |workspace, cx| workspace.press_turn_action(space.clone(), CHECK, cx));
+        cx.run_until_parked();
+        assert_eq!(stage.phase(0, cx), TaskPhase::MergeReady);
+        std::fs::remove_dir_all(&stage.base).ok();
+    }
 }
