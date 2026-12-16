@@ -419,6 +419,7 @@ pub(crate) fn create_task(
         Ok(storage) => {
             storage.upsert_task_space(&record)?;
             storage.set_task_parent(&record.id, record.parent.as_deref())?;
+            storage.clear_ai_review_rounds(&record.id)?; // 同じフォルダに前に居た Task の経緯を引き継がない
             storage.append_task_event(
                 &record.id,
                 "task_created",

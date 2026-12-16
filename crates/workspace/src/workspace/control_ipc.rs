@@ -742,6 +742,7 @@ impl Workspace {
                     let _ = respond.send(err(i18n::t!("ipc.err_record_id_required")));
                     return;
                 }
+                self.forget_ai_review_history(&SpaceId(record.id.clone()));
                 self.respond_from_storage(respond, move |storage| {
                     storage.upsert_task_space(&record)?;
                     storage.append_task_event(

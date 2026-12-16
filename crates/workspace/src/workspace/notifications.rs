@@ -101,6 +101,9 @@ impl Workspace {
                 if is_captain_thread(panel.read(cx), thread_id) {
                     self.refresh_captain_context(session_index, &panel, thread_id, cx);
                 }
+                if !self.chrome.ai_review_unrelated_prompts.remove(text.as_str()) {
+                    self.note_ai_review_instruction(session_index, &panel, thread_id, text, cx);
+                }
                 self.record_human_send(session_index, thread, text, cx);
             }
             agent_panel::PanelEvent::SeatViolation { thread, tool } => {
@@ -124,6 +127,15 @@ impl Workspace {
                 );
             }
 
+            // 担当の判定と報告を AI Review の経緯へ（どのスレッドの物かは id で見分ける・FLEET-V2 §4.5）。
+            agent_panel::PanelEvent::TurnExchanges {
+                thread_id,
+                exchanges,
+                completed,
+            } => {
+                self.note_ai_review_reply(session_index, &panel, thread_id, exchanges, cx);
+                self.note_ai_review_exchanges(session_index, thread_id, exchanges, *completed);
+            }
             // レビュー担当のターンは Task の phase を動かさない（review_ready のまま・FLEET-V2 §4.5）。
             agent_panel::PanelEvent::TurnStarted { thread, .. }
                 if super::ai_review::is_reviewer_thread_name(thread.as_ref()) => {}

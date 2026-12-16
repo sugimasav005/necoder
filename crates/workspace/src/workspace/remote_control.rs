@@ -127,6 +127,12 @@ impl Workspace {
             anyhow::ensure!(expires > now && expires <= now + 60_000, "command_expired");
             let command = method.strip_prefix("remote_").unwrap_or("");
             let result = panel.update(cx, |panel, cx| panel.remote_command(command, &params, cx));
+            // スマホからの送信は `HumanSend` を出さないが、AI Review の指摘への人間の返事ではある。
+            if let (Ok(_), "send_message", Some(message)) =
+                (&result, command, params["message"].as_str())
+            {
+                self.note_ai_review_instruction(index, &panel, thread_id, message, cx);
+            }
             cx.notify();
             result
         })();
