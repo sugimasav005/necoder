@@ -1059,6 +1059,96 @@ impl Storage {
         })
     }
 
+    // ── AI Review の経緯（FLEET-V2 §4.5） ──
+
+    /// 終わった AI Review を 1 回分足し、その行の id を返す（後から担当の判定と人間の指示を書き足す）。
+    pub fn insert_ai_review_round(&self, task_id: &str, payload: &str) -> Result<i64> {
+        let (task_id, payload) = (task_id.to_string(), payload.to_string());
+        let now = unix_ms();
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                conn.execute(
+                    "INSERT INTO ai_review_rounds (task_id, payload, created_at) VALUES (?1, ?2, ?3)",
+                    (task_id.as_str(), payload.as_str(), now),
+                )
+                .await
+                .context("ai_review_rounds の追記に失敗")?;
+                let mut rows = conn
+                    .query("SELECT last_insert_rowid()", ())
+                    .await
+                    .context("ai_review_rounds id の取得に失敗")?;
+                match rows.next().await.context("ai_review_rounds id 行の取得に失敗")? {
+                    Some(row) => Ok(*row.get_value(0)?.as_integer().context("ai review round id")?),
+                    None => anyhow::bail!("ai_review_rounds id が返らない"),
+                }
+            })
+        })
+    }
+
+    /// [`Self::insert_ai_review_round`] の行の中身を置き換える。
+    pub fn update_ai_review_round(&self, id: i64, payload: &str) -> Result<()> {
+        let payload = payload.to_string();
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                conn.execute(
+                    "UPDATE ai_review_rounds SET payload = ?2 WHERE id = ?1",
+                    (id, payload.as_str()),
+                )
+                .await
+                .context("ai_review_rounds の更新に失敗")?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Task の AI Review の経緯 `(行の id, 中身)` を古い順に返す。
+    pub fn load_ai_review_rounds(&self, task_id: &str) -> Result<Vec<(i64, String)>> {
+        let task_id = task_id.to_string();
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                let mut rows = conn
+                    .query(
+                        "SELECT id, payload FROM ai_review_rounds WHERE task_id = ?1 ORDER BY id ASC",
+                        (task_id.as_str(),),
+                    )
+                    .await
+                    .context("ai_review_rounds の読み出しに失敗")?;
+                let mut result = Vec::new();
+                while let Some(row) = rows
+                    .next()
+                    .await
+                    .context("ai_review_rounds 行の取得に失敗")?
+                {
+                    result.push((
+                        *row.get_value(0)?.as_integer().context("ai review round id")?,
+                        row.get_value(1)?
+                            .as_text()
+                            .context("ai review round payload")?
+                            .clone(),
+                    ));
+                }
+                Ok(result)
+            })
+        })
+    }
+
+    /// Task の AI Review の経緯を捨てる。Task の id は worktree の場所から決まるので、同じフォルダに
+    /// **新しい Task を作った時**に呼ぶ（前の Task の経緯を引き継がない）。
+    pub fn clear_ai_review_rounds(&self, task_id: &str) -> Result<()> {
+        let task_id = task_id.to_string();
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                conn.execute(
+                    "DELETE FROM ai_review_rounds WHERE task_id = ?1",
+                    (task_id.as_str(),),
+                )
+                .await
+                .context("ai_review_rounds の削除に失敗")?;
+                Ok(())
+            })
+        })
+    }
+
     // ── Captain の読んだ位置と分解案（FLEET-V2 §5.3 / §5.5） ──
 
     /// 台帳の末尾の通し番号（空なら 0）。初めて任命されたリポジトリの読んだ位置をここから始める
@@ -3682,6 +3772,25 @@ async fn initialize_schema(conn: &turso::Connection) -> Result<()> {
     )
     .await
     .context("captain_proposal_rows 作成に失敗")?;
+    // AI Review の経緯（FLEET-V2 §4.5）。終わったレビュー 1 回 = 1 行（中身の JSON は workspace が決める）。
+    // 指摘や報告の全文なので、Captain や `fleet events` が読む task_events には混ぜない。
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS ai_review_rounds (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        )",
+        (),
+    )
+    .await
+    .context("ai_review_rounds 作成に失敗")?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ai_review_rounds_task ON ai_review_rounds (task_id, id)",
+        (),
+    )
+    .await
+    .context("ai_review_rounds index 作成に失敗")?;
     Ok(())
 }
 
@@ -5580,6 +5689,30 @@ mod tests {
         let all = storage.load_hot_exit_all().unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].2, "unsaved!");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// AI Review の経緯は Task ごとに古い順で残り、書き足しと開き直しを越える。消すのはその Task の分だけ。
+    #[test]
+    fn ai_review_rounds_survive_reopen_per_task() {
+        let path = temp_db("ai_review_rounds");
+        let _ = std::fs::remove_file(&path);
+        let (first, second) = {
+            let storage = Storage::open(&path).expect("DB を開ける");
+            let first = storage.insert_ai_review_round("space-a", "1 回目").unwrap();
+            storage.insert_ai_review_round("space-b", "別の Task").unwrap();
+            let second = storage.insert_ai_review_round("space-a", "2 回目").unwrap();
+            storage.update_ai_review_round(first, "1 回目 + 判定").unwrap();
+            (first, second)
+        };
+        let storage = Storage::open(&path).expect("再オープンできる");
+        assert_eq!(
+            storage.load_ai_review_rounds("space-a").unwrap(),
+            [(first, "1 回目 + 判定".to_string()), (second, "2 回目".to_string())]
+        );
+        storage.clear_ai_review_rounds("space-a").unwrap();
+        assert!(storage.load_ai_review_rounds("space-a").unwrap().is_empty());
+        assert_eq!(storage.load_ai_review_rounds("space-b").unwrap().len(), 1);
         let _ = std::fs::remove_file(&path);
     }
 }

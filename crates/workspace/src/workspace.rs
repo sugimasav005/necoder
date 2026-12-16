@@ -118,6 +118,7 @@ pub use terminal_settings::install_terminal_settings;
 // 制御 IPC の足回り（unix socket / 名前付きパイプ）。CLI 側（necoder の fleet.rs）も使う。
 pub use control_transport::{ControlListener, ControlStream};
 mod ai_review;
+mod ai_review_history;
 mod captain;
 mod captain_proposals;
 pub use captain_proposals::{
@@ -1652,6 +1653,14 @@ struct ChromeState {
     /// AI Review の結果を Task の担当へ自動で送った本文（`HumanSend` が来たら外す）。人の発話ではないので
     /// 台帳の `human_send` にしない（結果は `ai_review` の 1 行で残す）。
     ai_review_handoffs: std::collections::HashSet<String>,
+    /// レビュー担当の、終わったばかりのターンの返事（Task ごと）。`TurnExchanges` で入れ、すぐ後のターンの
+    /// 終わりで取り出す。transcript から読むと、送信待ちの次の文がもう積まれていて空になることがある。
+    ai_review_replies: HashMap<SpaceId, String>,
+    /// 終わった AI Review の経緯（次の AI Review の依頼に入れる・§4.5）。正は DB の `ai_review_rounds` で、
+    /// Task ごとに最初に要る時に読む。
+    ai_review_history: HashMap<SpaceId, ai_review_history::ReviewHistory>,
+    /// 人がボタンで送った定型文（競合を直させる）。AI Review の指摘への返事に数えない（`HumanSend` で外す）。
+    ai_review_unrelated_prompts: std::collections::HashSet<String>,
     /// AI Review の設定のポップオーバー（カードの ▾・開いている間だけ）。
     ai_review_popover: Option<ai_review::AiReviewPopover>,
     /// 作成中の Task（worktree・準備スクリプトを流している間の行・O20）。作れなかった物は

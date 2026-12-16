@@ -58,6 +58,7 @@
 | ↳ **レビュアー**（役割名・エージェント・モデル・追加プロンプトの組。設定は repo ごとの一覧 `ai_review.<repository_id>.reviewers`。UI は今 1 つ分） | `settings_core::{AiReviewSetting, ReviewerSetting}` | レビュアー | Reviewer |
 | ↳ **レビュー担当**（同じ Task の worktree に足す読み取り専用のスレッド。書き込み・編集・削除・shell は断る。見るのは統合先との merge-base から作業ツリーまでの差分（コミット済み + 未コミット + 新規ファイル）。スレッド名は `AI Review（<エージェント · モデル>）` で元の担当と見分ける） | `AI_REVIEW_SEAT` / `SeatPolicy::read_only` / `reviewer_thread_name` / `fleet.ai_review_thread` | AI Review（Codex） | AI Review (Codex) |
 | ↳ **指摘**（レビュー担当が返した直すべき点。最後の行の `VERDICT: CHANGES` で見分ける。`VERDICT: LGTM` なら指摘なし） | `AiReviewState::Findings` / `parse_review_verdict` | 指摘 | Findings |
+| ↳ **経緯**（前回までの指摘・担当の判定・人間の指示と報告。2 回目からの AI Review の依頼に入れる。人間がまだ答えていない回は「未決」） | `ReviewRound` / `ai_review_rounds` / `fleet.ai_review_history_*` | 経緯 | History |
 | ↳ **指摘を開く**（カードの「指摘 N 件 · 開く」。レビュー担当のスレッドを前面に出す。指摘の全文はそのスレッドの会話に残り、そこで聞き返せる） | `open_ai_review_thread` / `count_findings` / `fleet.ai_review_open` | 指摘 N 件 · 開く | N findings · Open |
 | ↳ **直させる**（指摘を元の担当のスレッドへ人間の発話として送る。「競合を直させる」と同じ流れ） | `ask_task_to_address_review` / `fleet.ai_review_fix` | 直させる | Have the agent fix it |
 | **＋ Task**（1 プロンプト = 1 worktree のダイアログ） | `new_task_dialog` | ＋ Task | + Task |
