@@ -364,7 +364,17 @@ impl Workspace {
         cx.spawn(async move |workspace, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { project::preview_merge_on(host.as_ref(), &root, &branch) })
+                .spawn(async move {
+                    let preview = project::preview_merge_on(host.as_ref(), &root, &branch)?;
+                    let checked = branch.clone();
+                    // 衝突したら「マージする」の後で担当へ名指しするファイルも読んでおく（読めなければ空）。
+                    let paths = if preview.clean {
+                        Vec::new()
+                    } else {
+                        project::merge_conflict_paths_on(host.as_ref(), &root, &branch)
+                    };
+                    anyhow::Ok((preview, paths, checked))
+                })
                 .await;
             let _ = workspace.update(cx, |workspace, cx| {
                 workspace.chrome.task_conflict_checks.remove(&space);
@@ -383,7 +393,8 @@ impl Workspace {
                         workspace.accent(),
                         cx,
                     ),
-                    Ok(preview) if preview.clean => {
+                    Ok((preview, _, _)) if preview.clean => {
+                        workspace.chrome.task_conflicts.remove(&space);
                         workspace.transition_task_space(
                             task_index,
                             TaskPhase::MergeReady,
@@ -397,7 +408,10 @@ impl Workspace {
                             cx,
                         );
                     }
-                    Ok(preview) => {
+                    Ok((preview, paths, checked)) => {
+                        // 覚えている間は、次へが「マージする」になる（`task_turn_actions`）。取り込む先は下見したブランチ。
+                        workspace.chrome.task_conflicts.insert(space.clone(), paths);
+                        workspace.chrome.task_conflict_branches.insert(space.clone(), checked);
                         workspace.transition_task_space(
                             task_index,
                             TaskPhase::ChangesRequested,
@@ -578,6 +592,130 @@ impl Workspace {
             cx,
         );
         cx.notify();
+    }
+
+    /// 「マージする」（Conflict Radar で衝突した Task の次へ）: 統合先を Task のブランチへ、Task の worktree の中で
+    /// merge する（統合先のブランチと本体の checkout には触らない・[`project::merge_base_into_task_on`]）。
+    /// 衝突しなければ review_ready に戻し、もう一度「衝突を確かめる」で merge_ready へ進める。git が自動で解けない
+    /// 衝突が残れば merge を中止して、担当へ「統合先をマージし、衝突を解いてコミットして」と頼む（O19 と同じ文）。
+    pub(crate) fn merge_base_into_task(&mut self, space: SpaceId, cx: &mut Context<Self>) {
+        let Some(task_index) = self.session_index_for_space(&space) else {
+            return;
+        };
+        let task = &self.project_sessions.projects[task_index];
+        if task.task_space.phase != TaskPhase::ChangesRequested
+            || !self.chrome.task_conflicts.contains_key(&space)
+        {
+            return;
+        }
+        // 取り込む先は下見したブランチ（今の表示のブランチは端末での切り替えに付いて動くので使わない）。
+        let Some(task_branch) = self.chrome.task_conflict_branches.get(&space).cloned() else {
+            return;
+        };
+        let task_host = task.worktree.host().clone();
+        let task_root = task.worktree.root().to_path_buf();
+        let key = task.repository_key().to_string();
+        let Some(integration) = self
+            .integration_slot_for(&key)
+            .and_then(|index| self.project_sessions.projects.get(index))
+        else {
+            self.push_toast(
+                i18n::t!("fleet.toast_no_integration_space").into(),
+                self.accent(),
+                cx,
+            );
+            return;
+        };
+        let integration_host = integration.worktree.host().clone();
+        let integration_root = integration.worktree.root().to_path_buf();
+        let base_branch = integration.branch.clone();
+        // 下見と同じく Task ごとに 1 本（押している間は次へを押せなくする）。
+        if !self.chrome.task_conflict_checks.insert(space.clone()) {
+            return;
+        }
+        // 待っている間に担当が作業へ戻ったら（または phase が変わったら）、結果で覚えや phase を動かさない
+        // （下見の `check_task_conflicts` と同じ照らし方）。
+        let started = (TaskPhase::ChangesRequested, self.task_work_epoch(&space));
+        cx.notify();
+        cx.spawn(async move |workspace, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    // 取り込むのは統合先の HEAD の OID（下見が比べるのと同じ物・ブランチ名だと同じ名前のタグに
+                    // 取り違える）。名前はコミットメッセージにだけ使う（detached なら OID）。
+                    let base_oid = project::git_head_oid_on(integration_host.as_ref(), &integration_root)
+                        .ok_or_else(|| anyhow::anyhow!("統合先の HEAD を読めない"))?;
+                    let base_label = base_branch.unwrap_or_else(|| base_oid.clone());
+                    project::merge_base_into_task_on(
+                        task_host.as_ref(),
+                        &task_root,
+                        &task_branch,
+                        &base_oid,
+                        &base_label,
+                    )
+                })
+                .await;
+            let _ = workspace.update(cx, |workspace, cx| {
+                workspace.chrome.task_conflict_checks.remove(&space);
+                cx.notify();
+                let Some(task_index) = workspace.session_index_for_space(&space) else {
+                    return;
+                };
+                workspace.refresh_git_status_for(task_index, cx);
+                let current = (
+                    workspace.project_sessions.projects[task_index].task_space.phase,
+                    workspace.task_work_epoch(&space),
+                );
+                match result {
+                    // 取り込めたが Task は先へ進んでいた: phase と覚えはそのまま（取り込んだことだけ知らせる）。
+                    Ok(project::BaseMerge::Merged(_) | project::BaseMerge::UpToDate)
+                        if current != started =>
+                    {
+                        workspace.push_toast(
+                            i18n::t!("fleet.toast_base_merged").into(),
+                            workspace.accent(),
+                            cx,
+                        );
+                    }
+                    Ok(project::BaseMerge::Merged(_) | project::BaseMerge::UpToDate) => {
+                        workspace.chrome.task_conflicts.remove(&space);
+                        workspace.transition_task_space(
+                            task_index,
+                            TaskPhase::ReviewReady,
+                            "base_merged",
+                            Some("merged the integration base"),
+                            cx,
+                        );
+                        workspace.push_toast(
+                            i18n::t!("fleet.toast_base_merged").into(),
+                            workspace.accent(),
+                            cx,
+                        );
+                    }
+                    // 衝突したが Task は先へ進んでいた: 覚え直さず、担当へも頼まない（merge は中止済み）。
+                    Ok(project::BaseMerge::Conflicts(_)) if current != started => {
+                        workspace.push_toast(
+                            i18n::t!("fleet.toast_radar_stale").into(),
+                            workspace.accent(),
+                            cx,
+                        );
+                    }
+                    Ok(project::BaseMerge::Conflicts(paths)) => {
+                        workspace.chrome.task_conflicts.insert(space.clone(), paths);
+                        workspace.ask_task_to_resolve_conflicts(space.clone(), cx);
+                    }
+                    Err(error) => workspace.push_failure_toast(
+                        SharedString::from(i18n::t!(
+                            "fleet.toast_merge_base_failed",
+                            "error" => format!("{error:#}")
+                        )),
+                        None,
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn session_index_for_space(&self, space: &SpaceId) -> Option<usize> {
@@ -3268,6 +3406,184 @@ mod tests {
             "main\n",
             "統合先は触らない"
         );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// 衝突を確かめて衝突したら次へが「マージする」になり、押すと統合先を Task の worktree の中で Task のブランチへ
+    /// merge する。自動で解けなければ中止して担当へ解かせる（統合先のブランチと本体の checkout は変わらない）。
+    /// 解けた後のマージは merge コミットを作って review_ready に戻し、もう一度確かめると merge_ready（次へ =「統合」）。
+    #[gpui::test]
+    fn a_conflicting_radar_offers_to_merge_the_base_into_the_task(cx: &mut gpui::TestAppContext) {
+        let base =
+            std::env::temp_dir().join(format!("necoder_radar_merge_{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(base.join("repo")).expect("作業フォルダを作れる");
+        let base = paths::canonicalize(&base).expect("正規化できる");
+        let repo = base.join("repo");
+        let task = base.join("repo-worktrees").join("radar");
+        let git = |dir: &Path, args: &[&str]| {
+            child_process::command("git")
+                .current_dir(dir)
+                .args(["-c", "core.autocrlf=false"])
+                .args(args)
+                .output()
+                .expect("git を起動できる")
+        };
+        if !git(&repo, &["init", "-q", "-b", "main"]).status.success() {
+            return;
+        }
+        // Task の merge コミットは necoder の git（`-c` を付けない）で作るので、作者はリポジトリの設定に書く。
+        git(&repo, &["config", "user.email", "t@t"]);
+        git(&repo, &["config", "user.name", "t"]);
+        git(&repo, &["config", "core.autocrlf", "false"]);
+        std::fs::write(repo.join("a.txt"), "base\n").expect("書ける");
+        std::fs::write(repo.join("b.txt"), "base\n").expect("書ける");
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let added = git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "task/radar", task.to_str().expect("パス")],
+        );
+        assert!(added.status.success(), "{added:?}");
+        std::fs::write(task.join("a.txt"), "task\n").expect("書ける");
+        git(&task, &["commit", "-qam", "task"]);
+        std::fs::write(repo.join("a.txt"), "main\n").expect("書ける");
+        git(&repo, &["commit", "-qam", "main"]);
+        let head = |dir: &Path| project::git_head_oid_on(host::LocalHost::shared().as_ref(), dir).expect("HEAD");
+        let settings_path = base.join("settings.json");
+        std::fs::write(&settings_path, r#"{"onboarded":true,"agent_prewarm":false}"#)
+            .expect("設定を書ける");
+        cx.update(|cx| settings::init(Some(settings_path), None, cx));
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            Workspace::new(vec![repo.clone(), task.clone()], Theme::dark(), None, cx)
+        });
+        let next_label = |workspace: &Workspace, space: &SpaceId| {
+            let index = workspace.session_index_for_space(space).expect("Task");
+            workspace
+                .task_turn_actions(index, SharedString::default())
+                .map(|actions| actions.next.label.to_string())
+        };
+        let phase = |workspace: &Workspace, space: &SpaceId| {
+            let index = workspace.session_index_for_space(space).expect("Task");
+            workspace.project_sessions.projects[index].task_space.phase
+        };
+        // 1. 衝突を確かめる → 衝突 → 次へは「マージする」。
+        let space = workspace.update_in(cx, |workspace, _window, cx| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            let index = workspace
+                .project_sessions
+                .projects
+                .iter()
+                .position(|slot| slot.worktree.root() == task.as_path())
+                .expect("Task がレールにある");
+            let slot = &mut workspace.project_sessions.projects[index];
+            slot.task_space.phase = TaskPhase::ReviewReady;
+            let space = slot.task_space.id.clone();
+            workspace.check_task_conflicts(space.clone(), cx);
+            space
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            assert_eq!(phase(workspace, &space), TaskPhase::ChangesRequested);
+            assert_eq!(workspace.task_conflicts(&space), Some(["a.txt".to_string()].as_slice()));
+            assert_eq!(
+                next_label(workspace, &space).as_deref(),
+                Some(i18n::t!("fleet.next_merge_base").as_ref())
+            );
+        });
+        let sent_prompts = |workspace: &Workspace, space: &SpaceId, cx: &App| -> Vec<String> {
+            let index = workspace.session_index_for_space(space).expect("Task");
+            let read = workspace.project_sessions.sessions[index].agent_panel.read(cx);
+            (0..read.thread_count())
+                .flat_map(|thread| read.transcript_lines(thread, 200))
+                .filter(|(bullet, _)| bullet.as_ref() == "▸")
+                .map(|(_, text)| text.to_string())
+                .filter(|text| text.contains("git merge main"))
+                .collect()
+        };
+        let resume_work = |workspace: &mut Workspace, space: &SpaceId| {
+            *workspace.chrome.task_work_epochs.entry(space.clone()).or_default() += 1;
+        };
+        let (main_head, task_head) = (head(&repo), head(&task));
+        // 2a. マージしている間に担当が作業へ戻った → 遅れて返った衝突で覚え直さず、担当へも頼まない。
+        workspace.update_in(cx, |workspace, _window, cx| {
+            workspace.merge_base_into_task(space.clone(), cx);
+            resume_work(workspace, &space);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, _window, cx| {
+            assert!(sent_prompts(workspace, &space, cx).is_empty(), "古い結果で頼まない");
+            assert_eq!(phase(workspace, &space), TaskPhase::ChangesRequested);
+        });
+        assert_eq!(head(&task), task_head, "中止して元のまま");
+        // 2b. マージする → 自動で解けない → 中止して担当へ頼む。統合先と本体の checkout は変わらない。
+        workspace.update_in(cx, |workspace, _window, cx| {
+            workspace.merge_base_into_task(space.clone(), cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, _window, cx| {
+            let sent = sent_prompts(workspace, &space, cx);
+            assert!(
+                sent.iter().any(|text| text.contains("a.txt")),
+                "担当へ衝突を解く指示が届く: {sent:?}"
+            );
+            assert_eq!(workspace.task_conflicts(&space), None, "頼んだら覚えを外す");
+        });
+        assert_eq!(head(&repo), main_head, "統合先のブランチは変わらない");
+        assert_eq!(
+            String::from_utf8_lossy(&git(&repo, &["branch", "--show-current"]).stdout).trim(),
+            "main"
+        );
+        assert!(project::git_status_on(host::LocalHost::shared().as_ref(), &repo).is_empty(), "本体の checkout は変わらない");
+        assert_eq!(head(&task), task_head, "Task は中止して元のまま（解くのは担当）");
+        assert!(project::git_status_on(host::LocalHost::shared().as_ref(), &task).is_empty());
+
+        // 3. 担当が解いた後の形（ここでは統合先側で a.txt を戻す）→ マージする → merge コミット → review_ready。
+        std::fs::write(repo.join("a.txt"), "base\n").expect("書ける");
+        std::fs::write(repo.join("b.txt"), "main\n").expect("書ける");
+        git(&repo, &["commit", "-qam", "main b"]);
+        let main_head = head(&repo);
+        workspace.update_in(cx, |workspace, _window, cx| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.project_sessions.projects[index].task_space.phase = TaskPhase::ChangesRequested;
+            workspace.chrome.task_conflicts.insert(space.clone(), vec!["a.txt".into()]);
+            workspace.chrome.task_conflict_branches.insert(space.clone(), "task/radar".into());
+            // 取り込めたが、待っている間に担当が作業へ戻った → phase は動かさない。
+            workspace.merge_base_into_task(space.clone(), cx);
+            resume_work(workspace, &space);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, _window, cx| {
+            assert_eq!(phase(workspace, &space), TaskPhase::ChangesRequested, "古い結果で review_ready にしない");
+            // 改めて押す → 取り込み済み（UpToDate）で review_ready に戻る。
+            workspace.merge_base_into_task(space.clone(), cx);
+        });
+        cx.run_until_parked();
+        let parents = git(&task, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+        assert_eq!(
+            String::from_utf8_lossy(&parents.stdout).split_whitespace().count(),
+            3,
+            "Task のブランチに merge コミットができる"
+        );
+        assert_eq!(std::fs::read_to_string(task.join("b.txt")).expect("読める"), "main\n");
+        assert_eq!(head(&repo), main_head, "統合先は変わらない");
+        workspace.update_in(cx, |workspace, _window, cx| {
+            assert_eq!(phase(workspace, &space), TaskPhase::ReviewReady);
+            assert_eq!(workspace.task_conflicts(&space), None);
+            // 4. もう一度確かめる → merge_ready → 次へは「統合」。
+            workspace.check_task_conflicts(space.clone(), cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            assert_eq!(phase(workspace, &space), TaskPhase::MergeReady);
+            assert_eq!(
+                next_label(workspace, &space).as_deref(),
+                Some(i18n::t!("control.integrate").as_ref())
+            );
+        });
         std::fs::remove_dir_all(&base).ok();
     }
 

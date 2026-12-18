@@ -348,11 +348,11 @@ ThreadActivity（Working / Blocked / Done / Idle）は状態グリフ、Git heal
 
 | 表示 phase | ボタン | 実装 |
 |---|---|---|
-| 稼働中 / レビュー待ち | 衝突を確かめる（quiet・旧「レビューへ」） | `check_task_conflicts`（`git merge-tree` の下見。clean → merge_ready / 競合 → changes_requested・動作は旧 `review_task_for_merge` のまま） |
+| 稼働中 / レビュー待ち | 衝突を確かめる（quiet・旧「レビューへ」） | `check_task_conflicts`（`git merge-tree` の下見。clean → merge_ready / 競合 → changes_requested + 衝突したファイルを `task_conflicts` に覚える＝次へが「マージする」・動作は旧 `review_task_for_merge` のまま） |
 | レビュー待ち（隣に） | `AI Review \| ▾` + 指摘があれば 指摘 N 件 · 開く | `start_ai_review` / `open_ai_review_popover` / `open_ai_review_thread`（§4.5・結果は終わったら担当へ自動で送る） |
 | 承認待ち | 許可 | `respond_permission`（他の選択肢は要対応カード / transcript 内） |
 | レビュー待ち radar ✓ | Integrate | `integrate_task`（ステージした変更・統合先の手元の変更との重なり・衝突は断る。下の「統合と統合先の手元の変更」） |
-| レビュー待ち radar ✗ | 修正を指示 | composer にフォーカス + 衝突ファイル名を挿入 |
+| レビュー待ち radar ✗ | マージする（2026-12-18） | `merge_base_into_task`（統合先の HEAD の OID を Task のブランチへ **Task の worktree の中で** `merge --no-ff --commit`・統合先のブランチと本体の checkout は触らない。merge コミットができたら review_ready に戻し、もう一度「衝突を確かめる」で merge_ready。git が自動で解けない衝突は `merge --abort` で戻してから担当へ「統合先をマージし、衝突を解いてコミットして」（O19 の `conflict_prompt`）。断るのは、worktree が下見したブランチに居ない時（別のブランチ・detached）・merge / cherry-pick / revert / rebase の途中の時・追跡ファイルに未コミットの変更がある時・統合先が書き込むパスに未追跡か ignore したファイルがある時（git は ignore したファイルを黙って上書きし、中止しても戻らない）。待っている間に担当が作業へ戻ったら、結果で phase も覚えも動かさず担当へも頼まない） |
 | 統合済み | 片付け | ⋯ メニューを開く（既存 5 段） |
 | 失敗 | 修正を指示 | composer にフォーカス |
 

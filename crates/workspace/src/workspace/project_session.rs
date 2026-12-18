@@ -584,6 +584,11 @@ impl Workspace {
         self.schedule_control_summary(cx);
         // Dock の要対応バッジ（失敗した Task も数える・O12）。Workspace を読むので update を抜けてから。
         cx.defer(super::dock_badge::refresh_dock_badge);
+        // 担当が作業に戻ったら、覚えていた衝突はもう今の変更の物ではない（古い「マージする」/「競合の解消を依頼」を出さない）。
+        if phase == TaskPhase::Working {
+            let space = self.project_sessions.projects[session_index].task_space.id.clone();
+            self.chrome.task_conflicts.remove(&space);
+        }
         // 統合・アーカイブで AI Review の往復は終わる（§4.6・DB は同じ遷移の書き込みが消す）。
         if matches!(phase, TaskPhase::Integrated | TaskPhase::Archived) {
             let space = self.project_sessions.projects[session_index].task_space.id.clone();
@@ -936,6 +941,7 @@ impl Workspace {
                 pending_task_agents: HashMap::new(),
                 held_proposal_rows: HashMap::new(),
                 task_conflicts: HashMap::new(),
+                task_conflict_branches: HashMap::new(),
                 task_integration_blocked: HashMap::new(),
                 task_conflict_checks: std::collections::HashSet::new(),
                 ai_reviews: HashMap::new(),

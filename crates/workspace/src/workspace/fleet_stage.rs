@@ -7,6 +7,7 @@ use agent_panel::{NextButton, TurnActionPress, TurnActions, TurnActionsPlace};
 const NEXT_CHECK_CONFLICTS: &str = "check_conflicts";
 const NEXT_INTEGRATE: &str = "integrate";
 const NEXT_RESOLVE_CONFLICTS: &str = "resolve_conflicts";
+const NEXT_MERGE_BASE: &str = "merge_base";
 
 impl Workspace {
     pub(super) fn stage_cards(&self) -> Vec<(usize, FleetPane)> {
@@ -561,6 +562,8 @@ impl Workspace {
             // 統合の下見で競合した Task の「次へ」は、エージェントに直させる（O19）。
             TaskPhase::MergeReady if self.task_conflicts(space).is_some() => ("fleet.next_resolve", NEXT_RESOLVE_CONFLICTS),
             TaskPhase::MergeReady => ("control.integrate", NEXT_INTEGRATE),
+            // 衝突を確かめて衝突した Task は、統合先を Task のブランチへ取り込む（`merge_base_into_task`）。
+            TaskPhase::ChangesRequested if self.task_conflicts(space).is_some() => ("fleet.next_merge_base", NEXT_MERGE_BASE),
             _ => return None,
         };
         Some(TurnActions {
@@ -570,7 +573,8 @@ impl Workspace {
             next: NextButton {
                 label: i18n::t!(label).into(),
                 action,
-                busy: action == NEXT_CHECK_CONFLICTS && self.chrome.task_conflict_checks.contains(space),
+                // 下見とマージは Task ごとに 1 本（`task_conflict_checks`）。
+                busy: matches!(action, NEXT_CHECK_CONFLICTS | NEXT_MERGE_BASE) && self.chrome.task_conflict_checks.contains(space),
             },
         })
     }
@@ -587,6 +591,7 @@ impl Workspace {
             TurnActionPress::Next(action) if action == current.next.action && !current.next.busy => match action {
                 NEXT_INTEGRATE => self.integrate_task(space, cx),
                 NEXT_RESOLVE_CONFLICTS => self.ask_task_to_resolve_conflicts(space, cx),
+                NEXT_MERGE_BASE => self.merge_base_into_task(space, cx),
                 _ => self.check_task_conflicts(space, cx),
             },
             _ => {}
