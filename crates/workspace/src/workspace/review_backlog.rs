@@ -245,6 +245,89 @@ impl Workspace {
         }
     }
 
+    /// 開いている統合先のリポジトリの一覧を読み直す（起動時・ブリッジの「見送り N」の件数）。
+    pub(crate) fn refresh_review_backlogs(&mut self) {
+        let mut repositories: Vec<String> = self
+            .project_sessions
+            .projects
+            .iter()
+            .filter(|slot| slot.task_space.is_integration())
+            .map(|slot| slot.repository_key().to_string())
+            .collect();
+        repositories.dedup();
+        for repository in repositories {
+            self.refresh_review_backlog(&repository);
+        }
+    }
+
+    /// ブリッジのサイドペイン「範囲外の指摘」（UI-SPEC §11）。元の Task ごとの塊を新しい塊が上の順で、塊の中は入った順。
+    /// 1 件 = 要点 / 理由の 2 段と右上の「不要」（確認なし・その場で消える）。色相は塊の `●`（元の Task の色）だけ。
+    pub(super) fn render_review_backlog(&self, session_index: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = &self.theme;
+        let repository = self.project_sessions.projects[session_index].repository_key().to_string();
+        let records = self.open_review_backlog(&repository);
+        let mut list = div().id("review-backlog").size_full().overflow_y_scroll().p(px(12.)).flex().flex_col().gap(px(14.));
+        if records.is_empty() {
+            return list
+                .child(div().text_size(px(12.)).text_color(theme.fg2).child(SharedString::from(i18n::t!("fleet.backlog_empty"))))
+                .into_any_element();
+        }
+        let mut groups: Vec<(&str, Vec<&BacklogRecord>)> = Vec::new();
+        for record in records {
+            match groups.iter_mut().find(|(task, _)| *task == record.task_id) {
+                Some((_, items)) => items.push(record),
+                None => groups.push((record.task_id.as_str(), vec![record])),
+            }
+        }
+        let newest = |items: &[&BacklogRecord]| items.iter().map(|record| record.created_at).max().unwrap_or(0);
+        groups.sort_by_key(|(_, items)| std::cmp::Reverse(newest(items)));
+        for (task, items) in groups {
+            let color = self
+                .project_sessions
+                .projects
+                .iter()
+                .find(|slot| slot.task_space.id.as_str() == task)
+                .map_or(theme.fg2, |slot| slot.color);
+            let mut group = div().flex().flex_col().gap(px(6.)).child(
+                div().flex().items_center().gap(px(6.))
+                    .child(div().flex_none().size(px(6.)).rounded_full().bg(color))
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(theme.fg1)
+                        .child(SharedString::from(items[0].task_title.clone())))
+                    .child(div().flex_none().text_size(px(10.)).text_color(theme.fg2)
+                        .child(agent_panel::relative_time_label(newest(&items)))),
+            );
+            for record in items {
+                let id = record.id;
+                let repository = repository.clone();
+                let mut text = div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
+                    .child(div().text_size(px(12.)).text_color(theme.fg0).child(SharedString::from(record.point.clone())));
+                if !record.reason.is_empty() {
+                    text = text.child(div().id(("backlog-reason", usize::try_from(id).unwrap_or_default()))
+                        .text_size(px(10.5)).text_color(theme.fg2).line_clamp(2).text_ellipsis()
+                        .child(SharedString::from(record.reason.clone()))
+                        .tooltip(Tooltip::text(record.reason.clone(), theme.clone())));
+                }
+                group = group.child(
+                    div().pl(px(12.)).flex().items_start().gap(px(8.)).child(text).child(
+                        div().id(("backlog-dismiss", usize::try_from(id).unwrap_or_default()))
+                            .flex_none().px(px(5.)).py(px(1.)).rounded(px(4.))
+                            .text_size(px(10.)).text_color(theme.fg2)
+                            .hover(|style| style.bg(theme.bg2).text_color(theme.fg0))
+                            .cursor_pointer()
+                            .tooltip(Tooltip::text(i18n::t!("fleet.backlog_dismiss_tip"), theme.clone()))
+                            .child(SharedString::from(i18n::t!("fleet.backlog_dismiss")))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                this.dismiss_review_backlog(&repository, id, cx);
+                            })),
+                    ),
+                );
+            }
+            list = list.child(group);
+        }
+        list.into_any_element()
+    }
+
     /// 人間が一覧で「不要」を押した。`dismissed` にして一覧から外す。
     pub(crate) fn dismiss_review_backlog(&mut self, repository: &str, id: i64, cx: &mut Context<Self>) {
         let Some(storage) = self.persistence.storage.clone() else {

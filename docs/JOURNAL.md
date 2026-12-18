@@ -4947,4 +4947,9 @@
   - 置き場への書き込みが失敗すると、取り込みは判定が新しく入った時の 1 回だけなので欠けた → 次の AI Review の前に保存済みの判定から取り込み直す
   - 統合の件数を届ける時の `task_id` で引いていて、Captain が読む前に作り直すと件数が消える・混ざる → 出来事の時刻と切り離しの時刻で世代を見分ける
   - それぞれ試験を足し、直しを 1 つずつ外して落ちることを確かめた
+- 追記（同日・一覧の画面・人間の了承のうえ）: ブリッジの見出しのトグル「見送り N」とサイドペイン「範囲外の指摘」（`FleetPane::Backlog`・
+  `render_review_backlog`・元の Task ごとの塊・要点 / 理由・右上の「不要」）。件数は起動時（`refresh_review_backlogs`）・置き場が変わった時・
+  開いた時に読む。撮影用に `NECODER_FLEET_PROBE="fleet;backlog"`（`NECODER_HOME` で隔離した時だけ見本を書く）。隔離した fixture（repo +
+  worktree 2 本・`NECODER_HOME` と `HOME`）を XWayland で起こし、`_NET_WM_PID` で窓を選んで `ximagesrc` でダーク・ライト（`NECODER_THEME=necoder-light`）を撮って目視
+  （崩れ無し・色相は Task 色の ● だけ）。dead_code の警告は消えた
 

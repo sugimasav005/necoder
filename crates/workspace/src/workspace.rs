@@ -1496,6 +1496,10 @@ pub(crate) enum FleetPane {
     CaptainLog {
         space: SpaceId,
     },
+    /// ブリッジのサイドペイン: 範囲外の指摘の置き場（FLEET-V2 §4.6・UI-SPEC §11）。
+    Backlog {
+        space: SpaceId,
+    },
 }
 
 /// 系譜グラフの表示（M14 #4）。扇形＝base から放射状に分岐 / ツリー＝上から下へ枝分かれ /

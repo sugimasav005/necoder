@@ -434,6 +434,8 @@ impl Workspace {
                 // 戻った Captain のスレッドは席を持たない。先張り・再開・直接の送信で起きる前に席を予約する。
                 workspace.sync_captain_seat_claims(cx);
                 workspace.resume_captains(cx);
+                // 範囲外の指摘の置き場（ブリッジの「見送り N」の件数・FLEET-V2 §4.6）。
+                workspace.refresh_review_backlogs();
                 cx.notify();
             });
         })

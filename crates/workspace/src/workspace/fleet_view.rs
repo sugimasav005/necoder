@@ -113,7 +113,8 @@ pub(super) fn pane_space(pane: &FleetPane) -> &SpaceId {
         | FleetPane::Diff { space }
         | FleetPane::Tests { space }
         | FleetPane::Formation { space }
-        | FleetPane::CaptainLog { space } => space,
+        | FleetPane::CaptainLog { space }
+        | FleetPane::Backlog { space } => space,
     }
 }
 
