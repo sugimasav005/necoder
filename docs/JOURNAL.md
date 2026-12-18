@@ -4880,3 +4880,14 @@
 - 罠: 衝突として出ない壊れ方が 1 件（fork 元の新しい試験の `SeatPolicy` に for-me の `read_only` が無い）。`cargo check -p necoder` では出ず、試験のコンパイルで分かった
 - 検証: `cargo check --workspace --all-targets`・関連 10 crate の試験。落ちたのは既知の不安定な `approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it` だけ（単独 8 回は全部通る）
 - 次: 実画面で `/fork` とターミナルの右配置を見る（未実施）。Windows は実機未確認
+
+## 2026-12-18 — AI Review の往復に Captain が割り込んだ件の調査と、直し方の設計
+- きっかけ: i-sharedx-rag（Remote SSH）の R-039 で、AI Review と修正を繰り返す途中に (1) Captain が頼まれていない再レビューを指示し、(2) Codex の再レビューのスレッドが 2 本立ち、(3) AI Review の結果が元の担当でなく Captain が起こした 2 本目へ届いた
+- 調べ方: 手元の DB のコピー（task_events・turns・ai_review_rounds・threads・seat_threads・thread_sessions）とコード。transcript は接続先にあるので読んでいない。道具の引数は DB に残らず、受け取った側のスレッドの文から復元した
+- 分かったこと:
+  - 01:22:34 に Captain の会話が交代した。それまで「静観」だった Captain が、担当の「直してよいですか？」（人間への問い）に代わりに答えて `fleet_send` で直させ、「再レビューを受けられる状態に」と書かせた。その言い回しの review_ready で `fleet_spawn_agent` を 2 回（01:23:42・01:28:59）呼んだ。知らせの重複ではない（別々の知らせ・別々のターン）
+  - 01:28:58.7 に人間が AI Review を押し、0.4 秒後に Captain の 2 本目が立った。AI Review の開始は台帳に残らないので Captain には見えない
+  - `fleet_spawn_agent` は新しいスレッドを選択中にし（`acquire_thread` → `add_thread` の `switch_thread`）、`review_owner_thread` は選択中のスレッドが席に座っていない・名前が AI Review でなければ担当とみなす。そのため 01:29:43 の AI Review の結果が 2 本目へ届いた（`ai_review_rounds` の `owner_thread` で確認）
+  - 交代の後の前置きの「直近の采配」は「静観」の 2 文字だけで、理由（AI Review は人間が回し、直すかは人間が決める）が残らない
+- 判断（利用者と決めた）: AI Review の往復は Task の中（人間・担当・AI Review）で閉じ、Captain は外す。範囲外の指摘はその Task では不要として扱い、necoder の置き場に蓄えて、統合の時に Captain へ件数を知らせ、提案の素にする。設計は FLEET-V2 §4.6、受入条件は ROADMAP M14。修正後の AI Review の自動の回し直しは別の機能として後で検討
+- 断定できなかったこと: 交代が回数（20 回）と文脈の量（40%）のどちらで起きたか。01:25:53 の `fleet_send` が 1 本目でなく担当に届いた理由（人がタブを選び直したと見られるが記録が無い）
