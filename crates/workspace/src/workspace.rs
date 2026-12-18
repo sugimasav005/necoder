@@ -137,6 +137,8 @@ mod fleet_sidebar;
 mod task_creation;
 mod task_details;
 mod task_owner;
+mod review_backlog;
+pub use review_backlog::{backlog_json, proposed_backlog_ids};
 mod todo_panel;
 pub(crate) use todo_panel::*;
 mod editor_area;
@@ -1494,6 +1496,10 @@ pub(crate) enum FleetPane {
     CaptainLog {
         space: SpaceId,
     },
+    /// ブリッジのサイドペイン: 範囲外の指摘の置き場（FLEET-V2 §4.6・UI-SPEC §11）。
+    Backlog {
+        space: SpaceId,
+    },
 }
 
 /// 系譜グラフの表示（M14 #4）。扇形＝base から放射状に分岐 / ツリー＝上から下へ枝分かれ /
@@ -1668,6 +1674,9 @@ struct ChromeState {
     /// 終わった AI Review の経緯（次の AI Review の依頼に入れる・§4.5）。正は DB の `ai_review_rounds` で、
     /// Task ごとに最初に要る時に読む。
     ai_review_history: HashMap<SpaceId, ai_review_history::ReviewHistory>,
+    /// リポジトリごとの範囲外の指摘の置き場の `open` の物（Fleet の一覧・FLEET-V2 §4.6）。正は DB の `review_backlog` で、
+    /// 一覧を開いた時と置き場が変わった時に読み直す。
+    review_backlog: HashMap<String, Vec<storage::BacklogRecord>>,
     /// Task の担当のスレッドの永続 id（FLEET-V2 §4.6）。正は DB の `task_owner_threads` で、Task ごとに最初に要る時に
     /// 読む。値の `None` = 記録の無い Task（古い Task は最初の 1 回だけ前の選び方で決めて記録する）。
     task_owner_threads: HashMap<SpaceId, Option<String>>,
@@ -6554,13 +6563,53 @@ mod tests {
         assert!(latest.contains("→ review_ready"), "往復中の review_ready が同乗する: {latest}");
         assert!(latest.contains("AI Review（Codex）"), "開始と結果が同乗する: {latest}");
 
-        // 統合で往復は終わり、起こす。
+        // 統合で往復は終わり、起こす。その Task で範囲外として蓄えた（open の）件数の 1 行が同乗し、蓄えの無い
+        // Task の統合には載らない（FLEET-V2 §4.6）。
+        let item = |point: &str| storage::NewBacklogItem {
+            repository_id: repository.clone(),
+            task_id: "space-loop".into(),
+            task_title: "境界の修正".into(),
+            point: point.into(),
+            reason: "範囲外".into(),
+        };
+        storage
+            .insert_review_backlog(&[item("ログの書式"), item("設定の既定値"), item("消した物")])
+            .unwrap();
+        let dismissed = storage.load_task_review_backlog("space-loop").unwrap()[2].id;
+        storage
+            .resolve_review_backlog(&repository, &[dismissed], storage::BacklogStatus::Dismissed)
+            .unwrap();
+        let mut clean = storage::TaskSpaceRecord {
+            id: "space-clean".into(),
+            title: "蓄えなし".into(),
+            root: root.join("repo-worktrees/clean"),
+            branch: Some("task/clean".into()),
+            ..task.clone()
+        };
         workspace.update(cx, |workspace, _| workspace.end_ai_review_loop(&space));
+        let tick = || std::thread::sleep(std::time::Duration::from_millis(3));
+        tick();
         transition(&mut task, TaskPhase::Integrated);
+        transition(&mut clean, TaskPhase::Integrated);
+        // Captain が読む前に同じフォルダへ新しい Task を作り直し、その Task でも範囲外の指摘が入った。統合の知らせの
+        // 件数は統合した世代の物のまま（切り離された 2 件を数え、新しい世代の物は数えない）。
+        tick();
+        workspace.update(cx, |workspace, _| workspace.retire_task_review_backlog(&space));
+        storage.insert_review_backlog(&[item("新しい世代の指摘")]).unwrap();
         wake(&workspace, cx);
         let lines = delivered(cx);
         assert_eq!(lines.len(), 3, "統合では起こす: {lines:?}");
         assert!(lines[2].contains("→ integrated"), "{}", lines[2]);
+        let backlog: Vec<&str> = lines[2]
+            .lines()
+            .filter(|line| line.contains("fleet_backlog"))
+            .collect();
+        assert_eq!(backlog.len(), 1, "蓄えのある Task の分だけ: {}", lines[2]);
+        assert!(
+            backlog[0].contains("space-loop") && backlog[0].contains('2'),
+            "open の件数: {}",
+            lines[2]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

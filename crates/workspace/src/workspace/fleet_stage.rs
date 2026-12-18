@@ -334,6 +334,18 @@ impl Workspace {
                     let open = matches!(this.stage_side(&space), Some(FleetPane::CaptainLog { .. }));
                     this.set_stage_side(session_index, (!open).then_some(FleetPane::CaptainLog { space }), cx);
                 })));
+            let repository = self.project_sessions.projects[session_index].repository_key().to_string();
+            let deferred = self.open_review_backlog(&repository).len();
+            toggles = toggles.child(self.side_toggle(("task-side-backlog", session_index), i18n::t!("fleet.backlog_toggle").into(), Some(deferred), matches!(side, Some(FleetPane::Backlog { .. })))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                    this.switch_project(session_index, window, cx);
+                    let space = this.project_sessions.projects[session_index].task_space.id.clone();
+                    let open = matches!(this.stage_side(&space), Some(FleetPane::Backlog { .. }));
+                    if !open {
+                        this.refresh_review_backlog(&repository);
+                    }
+                    this.set_stage_side(session_index, (!open).then_some(FleetPane::Backlog { space }), cx);
+                })));
         }
         toggles = toggles.child(self.side_toggle(("task-side-diff", session_index), i18n::t!("fleet.tab_diff").into(), None, matches!(side, Some(FleetPane::Diff { .. })))
             .children(self.shortstat_chips(session.repository.shortstat()))
@@ -407,6 +419,7 @@ impl Workspace {
                     div().id(("stage-formation", session_index)).size_full().overflow_y_scroll().child(self.render_formation(cx)).into_any_element())
             }
             FleetPane::CaptainLog { .. } => (i18n::t!("captain.log").into(), Some(i18n::t!("captain.human_gate").into()), self.render_captain_log()),
+            FleetPane::Backlog { .. } => (i18n::t!("fleet.backlog_title").into(), Some(i18n::t!("fleet.backlog_detail").into()), self.render_review_backlog(session_index, cx)),
             // 中身は変更レビュー（O6・左にファイルの木・行コメント O7）。Fleet から出ずに diff を読み、注記を
             // 隣の会話へ送れる。件数と `+N −M` はレビューの見出しが出す（追跡外も数える）ので、ペインの見出しは
             // 名前と × だけにする（二重に・違う数で出さない）。レビューの無い session だけファイルの一覧に落とす。

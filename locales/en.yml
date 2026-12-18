@@ -485,6 +485,7 @@ captain:
     - AI Review and re-reviews are run by the human with the button. Never start a reviewer yourself (do not ask for a review through fleet_spawn_agent). Do not answer questions the owner is asking the human (“may I …?”) — whether to fix is the human's call.
     - This rule always applies, not only during an AI Review loop: when you are told a Task is review_ready, do not start a thread to review it (fleet_spawn_agent), and do not use fleet_send to ask the owner for a review or a re-review. On review_ready, the most you do is check the radar with fleet_review_task and propose. necoder refuses fleet_spawn_agent for Tasks waiting for review or integration (review_ready / merge_ready).
     - Once AI Review has started on a Task (ai_review_started), the human, the owner and AI Review carry it until it is integrated or closed. Meanwhile necoder refuses fleet_send and fleet_spawn_agent to that Task, and review_ready and AI Review results there do not wake you (they stay in the ledger).
+    - Findings the owner judged out of scope in an AI Review are kept by necoder in a backlog. When the update that a Task was integrated says how many there are, read them with fleet_backlog and use them as material for your next proposals (put the ids you used in backlog_ids of the fleet_propose_tasks row). Do not start agents or use fleet_send for backlog findings.
     - Agents report their own phase; you never rewrite it. Integration belongs to the human — you go as far as checking the radar with fleet_review_task and proposing.
     - If the fleet tools seem missing, search for them with ToolSearch before saying they are unavailable (they may need loading before you can call them, and ToolSearch waits for a server that is still connecting).
     How to proceed: first read the situation with fleet_list_tasks and fleet_digest, make only the moves that are needed, and close with a 1-3 line summary of your judgement. If nothing needs doing, answer with just: standing by.
@@ -496,6 +497,7 @@ captain:
   line_human_send: "the human instructed directly: “%{text}”"
   line_approved: "proposal approved — necoder created the Tasks and started their agents (first instructions already sent). Created: %{approved} / left out: %{skipped}"
   line_rejected: "proposal rejected (nothing was created)"
+  line_backlog: "%{count} finding(s) deferred as out of scope in the AI Review of %{task} (read them with fleet_backlog — material for your next proposals)"
   line_ai_review_started: "the human started AI Review (%{reviewer}). The human and the owner carry this Task until it is integrated or closed (necoder refuses fleet_send / fleet_spawn_agent to it)"
   line_row_failed: "could not create the Task for proposal row \"%{title}\" (no Task exists yet; this id is the proposal's, so fleet_digest cannot look it up. It is created when the human fixes the cause and presses Retry, and you will be told then): %{reason}"
   rotated: "Conversation rotated (the state and recent decisions come in the preamble)"
@@ -513,6 +515,8 @@ captain:
   proposal_err_tasks: "List at least one Task in tasks (title / goal / done_when are required)"
   proposal_err_too_many: "A proposal holds at most %{max} Tasks. Splitting too finely slows work down through sequential dependencies, so combine them"
   proposal_err_field: "Row %{row} is missing %{field} (title / goal / done_when are required)"
+  proposal_err_backlog_ids: "backlog_ids in row %{row} must be an array of numbers (ids from fleet_backlog)"
+  proposal_err_backlog_not_captain: "backlog_ids (marking out-of-scope findings as used in a proposal) can only be set from the Captain's seat. Remove backlog_ids and propose again"
   proposal_err_agent: "Row %{row}: agent %{agent} is not available (available: %{known})"
   proposal_err_no_integration: "The integration space (the main worktree) is not open, so the proposal cannot be handled"
   proposal_err_resolve: "Could not resolve the proposal: %{detail}"
@@ -736,7 +740,18 @@ fleet:
   ai_review_history_undecided: "The person's decision: undecided (the person hasn't replied yet, so even findings the agent judged unnecessary have not been skipped)"
   ai_review_history_answers_omitted: "(Too long, so the oldest %{count} exchange(s) of this review were left out)"
   ai_review_history_clipped: "… (too long, so the middle was left out) …"
-  ai_review_handoff_changes: "The reviewer %{reviewer} reviewed this Task's changes and returned %{count} finding(s) (VERDICT: CHANGES). Don't fix anything yet. Check each finding against the code in this worktree and explain to the person, briefly, which findings should be fixed and why, and which are not needed (wrong, a matter of taste, or out of scope) and why. Then wait for the person's instructions. Don't edit files, commit or merge until the person asks you to."
+  ai_review_handoff_changes: "The reviewer %{reviewer} reviewed this Task's changes and returned %{count} finding(s) (VERDICT: CHANGES). Don't fix anything yet. Check each finding against the code in this worktree and explain to the person, briefly, in three groups: (1) should be fixed (within this Task's scope) and why, (2) valid but outside this Task's scope and why, (3) not needed (wrong or a matter of taste) and why. Group (2) is not fixed in this Task (only if the person says to do it now). At the end of your reply, write each group (2) finding on its own line as \"%{heading} <point> — <why it is out of scope>\" (necoder collects only these lines and keeps them as candidates for a later Task; skip them if there are none). Then wait for the person's instructions. Don't edit files, commit or merge until the person asks you to."
+  ai_review_backlog_heading: "Out of scope (later):"
+  ai_review_deferred_heading: "Findings already deferred as out of scope:"
+  ai_review_deferred_intro: "The owner of this Task judged these findings valid but outside this Task's scope, and they were kept as candidates for a later Task (one line each, as the owner wrote them). They are not fixed in this Task, so do not raise them again. Only if this change has altered what such a finding rests on may you raise it again, with your evidence."
+  ai_review_deferred_omitted: "(too many — the oldest %{count} were left out)"
+  backlog_toggle: "Deferred"
+  backlog_title: "Out-of-scope findings"
+  backlog_detail: "The Captain uses these for its next proposals · the human decides what is not needed"
+  backlog_empty: "No findings have been deferred as out of scope"
+  backlog_dismiss: "Not needed"
+  backlog_dismiss_tip: "Mark this finding as not needed and remove it from the list (the Captain will not get it either)"
+  backlog_dismiss_failed: "Could not mark it as not needed: %{error}"
   ai_review_handoff_lgtm: "The reviewer %{reviewer} reviewed this Task's changes and found no issues (VERDICT: LGTM). Tell the person so in one line. Don't edit files, commit or merge."
   ai_review_handoff_reply_heading: "The reviewer's reply:"
   ai_review_line_lgtm: "%{reviewer} finished: LGTM (no findings). The result was sent to the Task's agent"

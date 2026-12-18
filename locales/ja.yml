@@ -486,6 +486,7 @@ captain:
     - AI Review と再レビューは人間がボタンで回す。あなたはレビュー担当を起こさない（fleet_spawn_agent でレビューを頼まない）。担当が人間に尋ねている問い（「〜してよいですか？」）には答えない。直すかどうかは人間が決める。
     - これは AI Review の往復中に限らず、常に効く決まり: review_ready の知らせを受けても、レビュー用のスレッドを起こさない（fleet_spawn_agent）。担当にレビューや再レビューを頼む fleet_send もしない。review_ready で Captain がしてよいのは、fleet_review_task で radar を確かめて提案するまで。レビュー待ち・統合待ち（review_ready / merge_ready）の Task への fleet_spawn_agent は necoder が断る。
     - AI Review が始まった Task（ai_review_started）は、統合・終了まで人間と担当と AI Review で進める。その間、その Task への fleet_send と fleet_spawn_agent は necoder が断る。review_ready と AI Review の結果では起こさない（台帳には残る）。
+    - AI Review で担当が「範囲外」とした指摘は necoder が置き場に蓄える。Task が integrated になった知らせに件数が載ったら、fleet_backlog で中身を読み、次の Task を提案する時の素にする（使った行には fleet_propose_tasks の backlog_ids にその id を付ける）。置き場の指摘のために担当を起こしたり fleet_send したりしない。
     - phase は担当エージェントが報告する。あなたは書き換えない。integrate は人間が行う。あなたは fleet_review_task で radar を確かめて提案するまで。
     - fleet 道具が見当たらなければ、使えないと言う前に ToolSearch で探す（読み込むまで呼べないことがある。接続中のサーバは ToolSearch が待つ）。
     進め方: まず fleet_list_tasks と fleet_digest で現況を読み、必要な采配だけ行い、最後に判断を 1〜3 行で要約する。何もする必要がなければ「静観」とだけ答える。
@@ -497,6 +498,7 @@ captain:
   line_human_send: "人間が直接指示した「%{text}」"
   line_approved: "分解案が承認され、necoder が Task を切って担当を起こした（最初の指示は送り済み）。切った: %{approved}／外した: %{skipped}"
   line_rejected: "分解案が却下された（何も切っていない）"
+  line_backlog: "%{task} の AI Review で範囲外として見送った指摘 %{count} 件（fleet_backlog で読める・次の提案の素）"
   line_ai_review_started: "人間が AI Review を始めた（%{reviewer}）。統合・終了まで人間と担当で進める（この Task への fleet_send / fleet_spawn_agent は necoder が断る）"
   line_row_failed: "分解案の「%{title}」の Task を作れなかった（Task はまだ無い・この id は分解案の id なので fleet_digest では引けない。人間が直して「やり直す」を押すと作られ、その時に知らせが届く）: %{reason}"
   rotated: "会話を交代しました（現況と直近の采配は前置きで渡します）"
@@ -514,6 +516,8 @@ captain:
   proposal_err_tasks: "tasks に 1 本以上の Task を並べてください（title / goal / done_when は必須）"
   proposal_err_too_many: "1 つの提案は %{max} 本まで。分けすぎると逐次の依存で遅くなるので、まとめてください"
   proposal_err_field: "%{row} 行目の %{field} がありません（title / goal / done_when は必須）"
+  proposal_err_backlog_ids: "%{row} 行目の backlog_ids は数の配列にしてください（fleet_backlog の id）"
+  proposal_err_backlog_not_captain: "backlog_ids（範囲外の指摘を提案に使った印）は Captain の席からだけ付けられます。backlog_ids を外して出し直してください"
   proposal_err_agent: "%{row} 行目のエージェント %{agent} は使えません（使える: %{known}）"
   proposal_err_no_integration: "統合先（main の worktree）が開いていないので分解案を扱えません"
   proposal_err_resolve: "分解案を裁けなかった: %{detail}"
@@ -737,7 +741,18 @@ fleet:
   ai_review_history_undecided: "人間の判断: 未決（人間はまだ答えていません。担当が不要と判定した指摘も、見送りとは決まっていません）"
   ai_review_history_answers_omitted: "（長いので、この回の古いやり取り %{count} 件を省きました）"
   ai_review_history_clipped: "…（長いので途中を省きました）…"
-  ai_review_handoff_changes: "レビュー担当の %{reviewer} が、この Task の変更をレビューして %{count} 件の指摘を返しました（VERDICT: CHANGES）。まだ直さないでください。各指摘が妥当かを、この worktree のコードと照らして 1 つずつ判定し、人間に説明してください: 直すべき指摘とその理由、不要（誤り・好みの問題・範囲外）な指摘とその理由に分けて、短く。説明したら人間の指示を待ってください。ファイルの編集・コミット・統合は、人間に頼まれるまでしないでください。"
+  ai_review_handoff_changes: "レビュー担当の %{reviewer} が、この Task の変更をレビューして %{count} 件の指摘を返しました（VERDICT: CHANGES）。まだ直さないでください。各指摘が妥当かを、この worktree のコードと照らして 1 つずつ判定し、次の 3 つに分けて、それぞれの理由とともに人間に説明してください（短く）: (1) 直すべき（この Task の範囲内） (2) 妥当だがこの Task の範囲外 (3) 不要（誤り・好みの問題）。(2) はこの Task では直しません（人間が今やってと書いた時だけ直します）。(2) に分けた指摘は、返事の最後に 1 件 1 行で「%{heading} <要点> — <範囲外と判断した理由>」の形で書いてください（necoder がこの行だけを拾って、後で別の Task にする候補として蓄えます。(2) が無ければ書かない）。説明したら人間の指示を待ってください。ファイルの編集・コミット・統合は、人間に頼まれるまでしないでください。"
+  ai_review_backlog_heading: "範囲外（後で検討）:"
+  ai_review_deferred_heading: "範囲外として見送り済みの指摘:"
+  ai_review_deferred_intro: "この Task の担当が「妥当だがこの Task の範囲外」と判定し、後で別の Task にする候補として蓄えた指摘です（担当の書いた原文の 1 行ずつ）。この Task では直さないので、同じ指摘を繰り返さないでください。今回の変更でその指摘の前提が変わった場合だけ、根拠を添えて挙げてかまいません。"
+  ai_review_deferred_omitted: "（多いので、古い %{count} 件を省きました）"
+  backlog_toggle: "見送り"
+  backlog_title: "範囲外の指摘"
+  backlog_detail: "Captain が次の提案に使う · 不要は人間が決める"
+  backlog_empty: "範囲外として見送った指摘はありません"
+  backlog_dismiss: "不要"
+  backlog_dismiss_tip: "この指摘を不要にして一覧から外す（Captain にも渡さない）"
+  backlog_dismiss_failed: "不要にできませんでした: %{error}"
   ai_review_handoff_lgtm: "レビュー担当の %{reviewer} が、この Task の変更をレビューして、指摘はありませんでした（VERDICT: LGTM）。そのことを人間に一言で報告してください。ファイルの編集・コミット・統合はしないでください。"
   ai_review_handoff_reply_heading: "レビュー担当の返事:"
   ai_review_line_lgtm: "%{reviewer} が終わった: LGTM（指摘なし）。結果は Task の担当へ送った"
