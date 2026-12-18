@@ -68,6 +68,12 @@ impl Profile {
         }
     }
 
+    /// Captain の席の版か（手元・remote の統合先とも）。`fleet_send` / `fleet_spawn_agent` に印を付け、AI Review の
+    /// 往復中の Task では GUI が断る（FLEET-V2 §4.6）。
+    fn is_captain(&self) -> bool {
+        matches!(self, Profile::Captain | Profile::RemoteCaptain { .. })
+    }
+
     /// 台帳を引く repository id を外から渡されているか（remote の統合先）。
     fn repository(&self) -> Option<&str> {
         match self {
@@ -274,7 +280,7 @@ pub(crate) fn tool_schemas() -> Value {
         },
         {
             "name": "fleet_spawn_agent",
-            "description": "Task の worktree に AgentPanel/thread を起こし、必要なら初回 prompt を送る（要 GUI 起動・P5）。",
+            "description": "Task の worktree に AgentPanel/thread を起こし、必要なら初回 prompt を送る（要 GUI 起動・P5）。選択中のタブは変えない。起こしたスレッドは Task の担当にはならない。AI Review の往復中の Task には Captain からは使えない（necoder が断る）。",
             "inputSchema": { "type": "object", "required": ["task_id"], "properties": {
                 "task_id": { "type": "string" },
                 "agent": { "type": "string", "description": "エージェント表示名（省略 = 既定）" },
@@ -283,7 +289,7 @@ pub(crate) fn tool_schemas() -> Value {
         },
         {
             "name": "fleet_send",
-            "description": "起動中 Task のアクティブスレッドへ追撃 prompt を送る（要 GUI 起動・P5）。",
+            "description": "起動中 Task の担当のスレッド（Task を作った時に necoder が起こしたスレッド）へ追撃 prompt を送る（要 GUI 起動・P5）。担当が作業中なら終わってから流れる。AI Review の往復中の Task には Captain からは使えない（necoder が断る）。",
             "inputSchema": { "type": "object", "required": ["task_id", "message"], "properties": {
                 "task_id": { "type": "string" },
                 "message": { "type": "string" }
@@ -372,7 +378,7 @@ fn handle_tool_call(id: Option<Value>, request: &Value, root: &Path, profile: &P
     let outcome = if !profile.offers(name) {
         Err(profile.refusal(name))
     } else {
-        call_tool(name, &arguments, root, profile.repository())
+        call_tool(name, &arguments, root, profile)
     };
     match outcome {
         Ok(text) => json!({ "jsonrpc": "2.0", "id": id, "result": {
@@ -384,13 +390,15 @@ fn handle_tool_call(id: Option<Value>, request: &Value, root: &Path, profile: &P
     }
 }
 
-/// `repository` は台帳を引く repository id を外から渡された時（remote の統合先の Captain）。
+/// `profile.repository()` は台帳を引く repository id を外から渡された時（remote の統合先の Captain）。
 fn call_tool(
     name: &str,
     arguments: &Value,
     root: &Path,
-    repository: Option<&str>,
+    profile: &Profile,
 ) -> Result<String, String> {
+    let repository = profile.repository();
+    let captain = profile.is_captain();
     let arguments = arguments.clone();
     match name {
         "list_files" => tool_list_files(&arguments, root),
@@ -404,8 +412,8 @@ fn call_tool(
         "fleet_wait_task" => tool_fleet_wait(&arguments),
         "fleet_review_task" => tool_fleet_review(&arguments, root),
         "fleet_integrate_task" => tool_fleet_integrate(&arguments, root),
-        "fleet_spawn_agent" => tool_fleet_spawn(&arguments),
-        "fleet_send" => tool_fleet_send(&arguments),
+        "fleet_spawn_agent" => tool_fleet_spawn(&arguments, captain),
+        "fleet_send" => tool_fleet_send(&arguments, captain),
         "fleet_digest" => tool_fleet_digest(&arguments),
         "fleet_set_depends" => tool_fleet_set_depends(&arguments),
         "fleet_events" => tool_fleet_events(&arguments),
@@ -651,24 +659,23 @@ fn tool_fleet_integrate(arguments: &Value, root: &Path) -> Result<String, String
         .map_err(|error| format!("{error:#}"))
 }
 
-fn tool_fleet_spawn(arguments: &Value) -> Result<String, String> {
+/// `spawn_agent` の IPC の中身。Captain の席からなら `captain: true`（AI Review の往復中の Task では GUI が断る・
+/// FLEET-V2 §4.6）。
+fn spawn_params(arguments: &Value, captain: bool) -> Result<Value, String> {
     let task_id = arguments
         .get("task_id")
         .and_then(Value::as_str)
         .ok_or("task_id が必要")?;
-    super::fleet::gui_request(
-        "spawn_agent",
-        json!({
-            "task_id": task_id,
-            "agent": arguments.get("agent").and_then(Value::as_str),
-            "prompt": arguments.get("prompt").and_then(Value::as_str),
-        }),
-    )
-    .map(|result| result.to_string())
-    .map_err(|error| format!("{error:#}"))
+    Ok(json!({
+        "task_id": task_id,
+        "agent": arguments.get("agent").and_then(Value::as_str),
+        "prompt": arguments.get("prompt").and_then(Value::as_str),
+        "captain": captain,
+    }))
 }
 
-fn tool_fleet_send(arguments: &Value) -> Result<String, String> {
+/// `send` の IPC の中身（[`spawn_params`] と同じく Captain の印を付ける）。
+fn send_params(arguments: &Value, captain: bool) -> Result<Value, String> {
     let task_id = arguments
         .get("task_id")
         .and_then(Value::as_str)
@@ -677,7 +684,17 @@ fn tool_fleet_send(arguments: &Value) -> Result<String, String> {
         .get("message")
         .and_then(Value::as_str)
         .ok_or("message が必要")?;
-    super::fleet::gui_request("send", json!({ "task_id": task_id, "message": message }))
+    Ok(json!({ "task_id": task_id, "message": message, "captain": captain }))
+}
+
+fn tool_fleet_spawn(arguments: &Value, captain: bool) -> Result<String, String> {
+    super::fleet::gui_request("spawn_agent", spawn_params(arguments, captain)?)
+        .map(|result| result.to_string())
+        .map_err(|error| format!("{error:#}"))
+}
+
+fn tool_fleet_send(arguments: &Value, captain: bool) -> Result<String, String> {
+    super::fleet::gui_request("send", send_params(arguments, captain)?)
         .map(|result| result.to_string())
         .map_err(|error| format!("{error:#}"))
 }
@@ -819,6 +836,25 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    /// Captain の席（手元・remote の統合先）からの `fleet_send` / `fleet_spawn_agent` には印が付き、GUI が AI Review の
+    /// 往復中の Task で断れる（FLEET-V2 §4.6）。Full 版（人間の CLI 等）には付かない。
+    #[test]
+    fn captain_sends_and_spawns_carry_the_captain_mark() {
+        let arguments = json!({ "task_id": "space-a", "message": "直して", "prompt": "見て" });
+        let remote = Profile::RemoteCaptain { repository: "ssh:host/repo".to_string() };
+        for (profile, expected) in [(Profile::Captain, true), (remote, true), (Profile::Full, false)] {
+            let captain = profile.is_captain();
+            assert_eq!(captain, expected, "{profile:?}");
+            let send = send_params(&arguments, captain).unwrap();
+            let spawn = spawn_params(&arguments, captain).unwrap();
+            assert_eq!(send["captain"], json!(expected));
+            assert_eq!(spawn["captain"], json!(expected));
+            assert_eq!(send["task_id"], "space-a");
+            assert_eq!(spawn["prompt"], "見て");
+        }
+        assert!(send_params(&json!({ "task_id": "space-a" }), true).is_err());
     }
 
     /// Captain 版（FLEET-V2 §5.8）は書く・直接切る・phase を書く・待つ・integrate を出さず、名前を知っていても呼べない。

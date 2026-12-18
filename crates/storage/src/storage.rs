@@ -861,6 +861,15 @@ impl Storage {
                     )
                     .await
                     .context("task event の追記に失敗")?;
+                    // 統合・アーカイブで AI Review の往復は終わる（GUI と CLI のどちらの遷移でも・FLEET-V2 §4.6）。
+                    if matches!(task.phase, TaskPhase::Integrated | TaskPhase::Archived) {
+                        conn.execute(
+                            "DELETE FROM ai_review_loops WHERE task_id = ?1",
+                            (task.id.as_str(),),
+                        )
+                        .await
+                        .context("ai_review_loops の削除に失敗")?;
+                    }
                     Ok::<(), anyhow::Error>(())
                 }
                 .await;
@@ -1145,6 +1154,146 @@ impl Storage {
                 .await
                 .context("ai_review_rounds の削除に失敗")?;
                 Ok(())
+            })
+        })
+    }
+
+    // ── Task の担当のスレッドと AI Review の往復（FLEET-V2 §4.6） ──
+
+    /// Task の担当のスレッド（Task を作った時に necoder が起こしたスレッドの永続 id）を書く。Task 1 つに 1 本で、
+    /// 書くと置き換わる。`None` で消す（同じフォルダに新しい Task を作った時）。Captain や `fleet_spawn_agent` が
+    /// 起こしたスレッドはここに書かない。
+    pub fn set_task_owner_thread(&self, task_id: &str, thread_id: Option<&str>) -> Result<()> {
+        let task_id = task_id.to_string();
+        let thread_id = thread_id.map(str::to_string);
+        let now = unix_ms();
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                if let Some(thread_id) = thread_id {
+                    conn.execute(
+                        "INSERT INTO task_owner_threads (task_id, thread_id, updated_at)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(task_id) DO UPDATE SET thread_id = ?2, updated_at = ?3",
+                        (task_id.as_str(), thread_id.as_str(), now),
+                    )
+                    .await
+                    .context("task_owner_threads の upsert に失敗")?;
+                } else {
+                    conn.execute(
+                        "DELETE FROM task_owner_threads WHERE task_id = ?1",
+                        (task_id.as_str(),),
+                    )
+                    .await
+                    .context("task_owner_threads の削除に失敗")?;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    /// Task の担当のスレッドの永続 id（記録の無い古い Task は `None`）。閉じたスレッドを指していることもある。
+    pub fn load_task_owner_thread(&self, task_id: &str) -> Result<Option<String>> {
+        let task_id = task_id.to_string();
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                let mut rows = conn
+                    .query(
+                        "SELECT thread_id FROM task_owner_threads WHERE task_id = ?1",
+                        (task_id.as_str(),),
+                    )
+                    .await
+                    .context("task_owner_threads の読み出しに失敗")?;
+                match rows
+                    .next()
+                    .await
+                    .context("task_owner_threads 行の取得に失敗")?
+                {
+                    Some(row) => Ok(Some(
+                        row.get_value(0)?.as_text().context("thread_id")?.clone(),
+                    )),
+                    None => Ok(None),
+                }
+            })
+        })
+    }
+
+    /// 全 Task の担当のスレッド `(Task の id, スレッドの永続 id)`（起動時に開いている Task の分をまとめて読む）。
+    pub fn load_task_owner_threads(&self) -> Result<Vec<(String, String)>> {
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                let mut rows = conn
+                    .query("SELECT task_id, thread_id FROM task_owner_threads", ())
+                    .await
+                    .context("task_owner_threads の読み出しに失敗")?;
+                let mut result = Vec::new();
+                while let Some(row) = rows
+                    .next()
+                    .await
+                    .context("task_owner_threads 行の取得に失敗")?
+                {
+                    result.push((
+                        row.get_value(0)?.as_text().context("task_id")?.clone(),
+                        row.get_value(1)?.as_text().context("thread_id")?.clone(),
+                    ));
+                }
+                Ok(result)
+            })
+        })
+    }
+
+    /// Task の AI Review の往復が始まった（1 回目の AI Review を頼んだ）。統合・アーカイブで終わる
+    /// （[`Self::commit_task_transition`] が消す）。もう往復中なら何もしない。
+    pub fn start_ai_review_loop(&self, task_id: &str) -> Result<()> {
+        let task_id = task_id.to_string();
+        let now = unix_ms();
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                conn.execute(
+                    "INSERT INTO ai_review_loops (task_id, started_at) VALUES (?1, ?2)
+                     ON CONFLICT(task_id) DO NOTHING",
+                    (task_id.as_str(), now),
+                )
+                .await
+                .context("ai_review_loops の追記に失敗")?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Task の AI Review の往復を終える（同じフォルダに新しい Task を作った時。統合・アーカイブは遷移が消す）。
+    pub fn end_ai_review_loop(&self, task_id: &str) -> Result<()> {
+        let task_id = task_id.to_string();
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                conn.execute(
+                    "DELETE FROM ai_review_loops WHERE task_id = ?1",
+                    (task_id.as_str(),),
+                )
+                .await
+                .context("ai_review_loops の削除に失敗")?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Task が AI Review の往復中か（往復中は Captain の `fleet_send` / `fleet_spawn_agent` を断り、
+    /// review_ready と `ai_review` では Captain を起こさない）。
+    pub fn ai_review_loop_active(&self, task_id: &str) -> Result<bool> {
+        let task_id = task_id.to_string();
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                let mut rows = conn
+                    .query(
+                        "SELECT 1 FROM ai_review_loops WHERE task_id = ?1",
+                        (task_id.as_str(),),
+                    )
+                    .await
+                    .context("ai_review_loops の読み出しに失敗")?;
+                Ok(rows
+                    .next()
+                    .await
+                    .context("ai_review_loops 行の取得に失敗")?
+                    .is_some())
             })
         })
     }
@@ -3815,6 +3964,27 @@ async fn initialize_schema(conn: &turso::Connection) -> Result<()> {
     )
     .await
     .context("ai_review_rounds index 作成に失敗")?;
+    // Task の担当のスレッド（FLEET-V2 §4.6・2026-12-18）。Task 1 つに 1 本。行が無い = 記録する前の版の Task。
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS task_owner_threads (
+            task_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        )",
+        (),
+    )
+    .await
+    .context("task_owner_threads 作成に失敗")?;
+    // AI Review の往復中の Task（FLEET-V2 §4.6）。行がある = 1 回目の AI Review から統合・アーカイブまで。
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS ai_review_loops (
+            task_id TEXT PRIMARY KEY,
+            started_at INTEGER NOT NULL
+        )",
+        (),
+    )
+    .await
+    .context("ai_review_loops 作成に失敗")?;
     Ok(())
 }
 
@@ -5753,6 +5923,90 @@ mod tests {
         storage.clear_ai_review_rounds("space-a").unwrap();
         assert!(storage.load_ai_review_rounds("space-a").unwrap().is_empty());
         assert_eq!(storage.load_ai_review_rounds("space-b").unwrap().len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Task の担当のスレッドは Task ごとに 1 本で、書くと置き換わり、開き直しを越える。記録の無い Task は `None`。
+    #[test]
+    fn task_owner_threads_keep_one_thread_per_task() {
+        let path = temp_db("task_owner_threads");
+        let _ = std::fs::remove_file(&path);
+        {
+            let storage = Storage::open(&path).expect("DB を開ける");
+            assert_eq!(storage.load_task_owner_thread("space-a").unwrap(), None);
+            storage.set_task_owner_thread("space-a", Some("thread-1")).unwrap();
+            storage.set_task_owner_thread("space-b", Some("thread-9")).unwrap();
+            storage.set_task_owner_thread("space-a", Some("thread-2")).unwrap();
+        }
+        let storage = Storage::open(&path).expect("再オープンできる");
+        assert_eq!(
+            storage.load_task_owner_thread("space-a").unwrap().as_deref(),
+            Some("thread-2")
+        );
+        let mut all = storage.load_task_owner_threads().unwrap();
+        all.sort();
+        assert_eq!(
+            all,
+            [
+                ("space-a".to_string(), "thread-2".to_string()),
+                ("space-b".to_string(), "thread-9".to_string()),
+            ]
+        );
+        storage.set_task_owner_thread("space-a", None).unwrap();
+        assert_eq!(storage.load_task_owner_thread("space-a").unwrap(), None);
+        assert_eq!(
+            storage.load_task_owner_thread("space-b").unwrap().as_deref(),
+            Some("thread-9")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// AI Review の往復は始めてから統合・アーカイブの遷移まで続き（CLI の遷移でも同じ経路）、ほかの遷移では
+    /// 終わらない。開き直しを越える。
+    #[test]
+    fn ai_review_loops_last_until_the_task_is_integrated_or_archived() {
+        let path = temp_db("ai_review_loops");
+        let _ = std::fs::remove_file(&path);
+        let task = |id: &str, phase: TaskPhase| TaskSpaceRecord {
+            id: id.into(),
+            repository_id: "local:/repo/.git".into(),
+            root: PathBuf::from(format!("/repo-worktrees/{id}")),
+            branch: Some(format!("task/{id}")),
+            title: id.into(),
+            kind: SpaceKind::Task,
+            phase,
+            base_oid: None,
+            head_oid: None,
+            result_summary: None,
+            depends_on: Vec::new(),
+            parent: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        {
+            let storage = Storage::open(&path).expect("DB を開ける");
+            assert!(!storage.ai_review_loop_active("space-a").unwrap());
+            storage.start_ai_review_loop("space-a").unwrap();
+            storage.start_ai_review_loop("space-a").unwrap();
+            storage.start_ai_review_loop("space-b").unwrap();
+            storage.start_ai_review_loop("space-c").unwrap();
+            for phase in [TaskPhase::Working, TaskPhase::ReviewReady, TaskPhase::MergeReady, TaskPhase::Failed] {
+                storage.commit_task_transition(&task("space-a", phase), "{}").unwrap();
+            }
+        }
+        let storage = Storage::open(&path).expect("再オープンできる");
+        assert!(storage.ai_review_loop_active("space-a").unwrap(), "途中の遷移では終わらない");
+        storage
+            .commit_task_transition(&task("space-a", TaskPhase::Integrated), "{}")
+            .unwrap();
+        assert!(!storage.ai_review_loop_active("space-a").unwrap(), "統合で終わる");
+        storage
+            .commit_task_transition(&task("space-b", TaskPhase::Archived), "{}")
+            .unwrap();
+        assert!(!storage.ai_review_loop_active("space-b").unwrap(), "アーカイブで終わる");
+        assert!(storage.ai_review_loop_active("space-c").unwrap(), "ほかの Task は続く");
+        storage.end_ai_review_loop("space-c").unwrap();
+        assert!(!storage.ai_review_loop_active("space-c").unwrap());
         let _ = std::fs::remove_file(&path);
     }
 }

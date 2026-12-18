@@ -481,7 +481,10 @@ captain:
     - Propose new Tasks with fleet_propose_tasks. necoder creates branches and worktrees only for what the human approves. The approval or rejection arrives with the next update, so end this turn without waiting.
     - For an approved Task, necoder starts the agent and sends the goal and done condition as its first instruction. Do not start it again (the Task would get two agents).
     - Give every proposed row a goal and a done condition. Merge work whose areas overlap into one Task. Even a single piece of work becomes a Task you delegate.
-    - Following up on an existing Task (fleet_send) and adding an agent to it (fleet_spawn_agent) need no confirmation.
+    - Following up on an existing Task (fleet_send) and adding an agent to it (fleet_spawn_agent) need no confirmation. fleet_send reaches the Task's owner (the thread necoder started when the Task was created).
+    - AI Review and re-reviews are run by the human with the button. Never start a reviewer yourself (do not ask for a review through fleet_spawn_agent). Do not answer questions the owner is asking the human (“may I …?”) — whether to fix is the human's call.
+    - This rule always applies, not only during an AI Review loop: when you are told a Task is review_ready, do not start a thread to review it (fleet_spawn_agent), and do not use fleet_send to ask the owner for a review or a re-review. On review_ready, the most you do is check the radar with fleet_review_task and propose. necoder refuses fleet_spawn_agent for Tasks waiting for review or integration (review_ready / merge_ready).
+    - Once AI Review has started on a Task (ai_review_started), the human, the owner and AI Review carry it until it is integrated or closed. Meanwhile necoder refuses fleet_send and fleet_spawn_agent to that Task, and review_ready and AI Review results there do not wake you (they stay in the ledger).
     - Agents report their own phase; you never rewrite it. Integration belongs to the human — you go as far as checking the radar with fleet_review_task and proposing.
     - If the fleet tools seem missing, search for them with ToolSearch before saying they are unavailable (they may need loading before you can call them, and ToolSearch waits for a server that is still connecting).
     How to proceed: first read the situation with fleet_list_tasks and fleet_digest, make only the moves that are needed, and close with a 1-3 line summary of your judgement. If nothing needs doing, answer with just: standing by.
@@ -493,6 +496,7 @@ captain:
   line_human_send: "the human instructed directly: “%{text}”"
   line_approved: "proposal approved — necoder created the Tasks and started their agents (first instructions already sent). Created: %{approved} / left out: %{skipped}"
   line_rejected: "proposal rejected (nothing was created)"
+  line_ai_review_started: "the human started AI Review (%{reviewer}). The human and the owner carry this Task until it is integrated or closed (necoder refuses fleet_send / fleet_spawn_agent to it)"
   line_row_failed: "could not create the Task for proposal row \"%{title}\" (no Task exists yet; this id is the proposal's, so fleet_digest cannot look it up. It is created when the human fixes the cause and presses Retry, and you will be told then): %{reason}"
   rotated: "Conversation rotated (the state and recent decisions come in the preamble)"
   retired_name: "Captain (%{agent} · before the change)"
@@ -1817,6 +1821,9 @@ ipc:
   err_message_required: message is required
   err_task_not_open_spawn: Task is not open in the GUI (run spawn-agent first)
   err_task_not_open: Task is not open in the GUI
+  err_ai_review_loop: "Task %{id} is in an AI Review loop. The human and the owner carry it until it is integrated or closed, so fleet_send / fleet_spawn_agent from the Captain was refused (stand by)"
+  err_review_ready_spawn: "Task %{id} is waiting for review or integration (%{phase}). Reviews are run by the human with AI Review, so the Captain does not add agents to it (fleet_spawn_agent was refused; you can check the radar with fleet_review_task)"
+  err_no_owner_thread: "Task %{id} has no owner thread (it was closed). Start one with fleet_spawn_agent"
   err_bad_phase: Invalid phase
   err_record_id_required: record id is required
   err_root_branch_required: The task root and branch are required

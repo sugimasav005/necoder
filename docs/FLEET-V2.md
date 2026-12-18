@@ -128,7 +128,7 @@ Herdr / Orca の深掘り・采配役（Captain 型エージェント）の製�
 3. **Task 行**（`fleet_sidebar.rs`）。3 段固定・高さ 54px:
    - 1 段目: 状態グリフ（`activity_dot`・Task 色）+ **名前** + `⎇ branch`（mono・省略）+ `⚑`（Captain が起動した Task）
      + 右にトークン + `+N −M`（`git diff --shortstat` を Task 単位でキャッシュ・render 中に取らない）
-   - 2 段目: `› 頼んだこと`（`Thread.last_prompt`。人間の発話なので ✳ を付けない。先頭から詰める）
+   - 2 段目: `› 頼んだこと`（`Thread.last_prompt`。人間の発話なので ✳ を付けない。先頭から詰める）。*2026-12-18*: Task の担当（§4.6）の物。担当が閉じられた・記録をまだ読んでいない時は、レビュー担当を除いていちばん切迫したスレッドの物
    - 3 段目: digest（Blocked = 許可待ちの内容 / Done = 末尾 1〜2 文 / Failed = エラー / Working = 実行中ツール + plan）
    - 右端 2 段目に `⌘1..9`。*実装時の訂正（F1）*: これは**レールの並び**（`ActivateProjectN`）で、
      サイドバーの行順ではない。行順に振ると押した先が表示と食い違うため、**表示を実キーに合わせた**。
@@ -423,7 +423,7 @@ main からは一度も統合できず、どのファイルのせいかも出な
 - **phase**: レビュー担当のターンは Task の phase を動かさない（working に戻さない・review_ready のまま）。要約（`result_summary`）は
   書き換えない。失敗・中断はトーストだけ（担当へも台帳へも送らない）
 - **結果を担当へ返す**（2026-12-15）: necoder が頼んだレビューのターンが終わったら、レビュー担当の返事（指摘の本文と `VERDICT:` の行）を
-  **Task の担当のスレッドへ自動で送る**（`hand_ai_review_to_owner`・担当の選び方は `review_owner_thread`。作業中なら終わってから流れる・
+  **Task の担当のスレッドへ自動で送る**（`hand_ai_review_to_owner`・担当は記録で決める `task_owner_thread`・§4.6。作業中なら終わってから流れる・
   スレッドが無ければ立てる・表示中のタブは奪わない）。文面は「直して」ではなく **判定を頼む**: CHANGES なら「まだ直さない。各指摘が
   妥当かをこの worktree のコードと照らして判定し、直すべきもの・不要なもの（誤り・好み・範囲外）とその理由を人間に説明して、指示を
   待つ。編集・コミット・統合は人間に頼まれるまでしない」、LGTM なら「指摘なしだったことを人間へ一言報告する（編集はしない）」。
@@ -461,9 +461,9 @@ main からは一度も統合できず、どのファイルのせいかも出な
 - **覚え**: カードの指摘（「指摘 N 件 · 開く」）は起動している間だけ。LGTM・失敗・中断・次の AI Review の開始で消える。
   直った後はもう一度 AI Review か衝突を確かめるを押す
 - **後回し**（次の Task・レビュアーの役割を増やす時にまとめて）: 担当へ渡す指摘を人が選んだり外したりする機能
-- *2026-12-18*: 結果の渡し先・Captain との関係・範囲外の指摘の扱いは §4.6 で改める（未実装。実装したらこの節の該当行を直す）
+- *2026-12-18*: 結果の渡し先と Captain との関係は §4.6 で改めた（実装済み・渡し先は記録した担当・往復中は Captain を外す）。範囲外の指摘の扱いは §4.6 で改める（未実装。実装したらこの節の該当行を直す）
 
-### 4.6 AI Review の往復を Task の中で閉じる・範囲外の指摘を提案の素にする（2026-12-18 設計・未実装）
+### 4.6 AI Review の往復を Task の中で閉じる・範囲外の指摘を提案の素にする（2026-12-18 設計・担当の記録と Captain を外す所まで実装済み・範囲外の指摘は未実装）
 
 **きっかけ**（2026-12-18・i-sharedx-rag の R-039）: AI Review と修正を繰り返している途中で、(1) Captain が頼まれていない再レビューを
 `fleet_spawn_agent` で 2 回起こし、(2) Task に Codex のスレッドが 2 本増え、(3) 人間が押した AI Review の結果が、元の担当ではなく
@@ -497,6 +497,14 @@ Captain が起こした 2 本目のスレッドへ届いた。原因は 3 つ:
   - その Task への Captain の `fleet_send` / `fleet_spawn_agent` を necoder が断る（理由を返す: 「AI Review の往復中。人間と担当で進める」）
   - その Task の review_ready と `ai_review` では Captain を**起こさない**（台帳には今までどおり残す。統合・失敗・blocked では今までどおり起こす）
   - 人間が Captain に頼んでその Task に送らせたい時の例外は作らない（人間は担当のスレッドへ直接書く）
+- **レビュー待ち・統合待ちの Task に Captain は担当を足さない**（*2026-12-18 追加*・往復の外でも常に）: R-039 の 1 本目は、
+  AI Review を押す前の review_ready で Captain が起こしたレビュー用のスレッドだった。往復中だけ外すのでは塞がらないので、
+  phase が review_ready / merge_ready の Task への Captain の `fleet_spawn_agent` を necoder が理由つきで断る（開いている Task は
+  今の phase・開いていない Task は台帳の phase）。working・changes_requested（競合の解消など）・blocked などへは今までどおり通す。
+  役割文にも「review_ready でもレビュー用のスレッドを起こさない・担当にレビューや再レビューを頼む `fleet_send` もしない・してよいのは
+  `fleet_review_task` で radar を確かめて提案するまで」を常に効く決まりとして書く。`fleet_send` は phase では断らない（往復の外の
+  追撃は采配の本分。レビューを頼む文かは necoder には見分けられないので役割文に任せる）。用途の記録（Captain が起こしたスレッドを
+  DB に残す）で断る案は、指摘 5 と同じ設計が要るので見送った（phase で足り、往復の前後でも同じ形で効く）
 - **AI Review の開始も台帳に残す**（`ai_review_started`・payload = `reviewer`）。Captain は起こさない（`fleet events` と次の wake の同乗で読める）
 - **役割文**（`captain.role`）に足す: AI Review と再レビューは人間がボタンで回す・Captain はレビュー担当を起こさない・担当が人間に尋ねて
   いる問い（「〜してよいですか？」）には答えない・往復中の Task は necoder が道具を断る
@@ -514,7 +522,27 @@ Captain が起こした 2 本目のスレッドへ届いた。原因は 3 つ:
   （repo の `open` の一覧を読む）で中身を読み、次の Task の提案（`fleet_propose_tasks`）の素にする。提案の行に使った置き場の id を
   付けると `proposed` になる（承認・却下は今までどおり人間）
 - **人間が見て消せる**: 置き場は Fleet で一覧でき、人間が `dismissed` にできる（見せ方は UI-SPEC を先に決める）
-- **後回し**（別の機能として検討）: 修正のコミットの後に AI Review を自動で回し直す（プロジェクトの設定にし、Captain が Task を出す時に
+- **実装の記録**（2026-12-18・担当の記録と Captain を外す所。コードは `workspace/task_owner.rs`）:
+  - 担当の記録は DB の `task_owner_threads`（Task 1 つに 1 行）。書くのは ＋ Task・CLI の作成（`adopt_task`）・準備の後の送信・
+    分解案の承認（`spawn_task_owner` / `acquire_proposal_row_thread`）と、担当が閉じられていた時に AI Review の結果を渡すため necoder が
+    起こしたスレッド。同じフォルダに新しい Task を作ったら消す（経緯の `forget_ai_review_history` と同じ所・CLI の直接の作成も）
+  - 記録の無い古い Task は、最初に担当が要った時（AI Review・`fleet_send`・`fleet_spawn_agent` の前）に前の選び方（選択中の普通の
+    スレッド → 最初の普通のスレッド）で決めて記録する。記録があるのにそのスレッドが閉じられていたら担当は無し: AI Review の結果は
+    necoder が新しく起こしてそれを担当にし、Captain の `fleet_send` は理由を付けて断る（`fleet_spawn_agent` を案内する）。
+    DB を読めなかった時は「記録なし」と見なさない（担当を決めず・書かず・覚えない＝本来の担当を上書きしない）
+  - `fleet_send` は担当が作業中なら送信待ちに積む（人の発話ではないので `human_send` にしない）。`fleet_spawn_agent` は空のスレッドを
+    使い回すか末尾に足すが、選択中のタブは変えない（`acquire_background_thread`）。担当と席のスレッドは空でも使い回さない
+    （分解案の承認で起こした直後の担当に Captain の依頼が入らない）。開いていない Task へは台帳を読んだ後にも往復中かを確かめ直す。Task 行の「頼んだこと」は担当の `last_prompt`
+    （担当が閉じられていれば前の選び方）
+  - 往復は DB の `ai_review_loops`。**AI Review を押した時**に始める（差分を取る間に Captain が別のレビューを起こさないよう、送れる前から。
+    差分が空・失敗でも往復は始まったまま）。終わりは統合・アーカイブの遷移（`commit_task_transition` が消す＝ CLI の遷移でも同じ）と、
+    同じフォルダに新しい Task を作った時（開いていない Task を GUI 経由の `update_task` で統合・アーカイブした時も、覚えていた値を消す）。Captain の席からの要求は MCP（`--captain`・remote の統合先も同じ）が `captain: true` を付け、
+    GUI が往復中なら断る（印の無い人間の CLI `necoder fleet send` は断らない）
+  - `ai_review_started` は依頼をレビュー担当へ送れた時に書く（payload = レビュー担当のスレッド名）。起こさない判定は**届ける時**に行う:
+    台帳の未読が「開始」と「往復中の Task の review_ready / `ai_review`」だけなら起こさず、読んだ位置も進めない（次に起こす知らせへ
+    同乗する）。往復の前に出た review_ready でも、届ける前に往復が始まっていれば起こさない
+- **後回し**（別の機能として検討）: 人間が担当を替える操作（UI-SPEC で決めてから）。記録の無い古い Task に普通のスレッドが 1 本も
+  無い時に Captain が起こしたスレッドが担当に決まりうる件（AI Review の指摘・2026-12-18。直すならスレッドの用途を DB に残す）。修正のコミットの後に AI Review を自動で回し直す（プロジェクトの設定にし、Captain が Task を出す時に
   指示する案）。会話の交代の前置きに「静観」の理由を残す（往復中に Captain を外せば、この件には要らない）
 
 ## 5. Captain
@@ -538,8 +566,8 @@ MCP だけを持たせた Captain は 3 回とも道具だけで Task を切り�
 | 操作 | Captain | 人間 | 備考 |
 |---|---|---|---|
 | Task を切る | **提案のみ**（`fleet_propose_tasks`） | ○（＋ Task） | ブランチと worktree は人間が承認した分だけ necoder が切る（§5.5）。承認で作られた Task は `⚑` 帰属 |
-| 既存 Task にエージェントを起こす（`fleet_spawn_agent`） | ○（確認なし） | ○ | worktree もビルドも増えないので自由。*2026-12-18 予定*: AI Review の往復中の Task には断る（§4.6） |
-| Task に追撃する（`fleet_send`） | ○（確認なし） | ○（介入・§5.4） | *2026-12-18 予定*: 宛先は担当のスレッド・AI Review の往復中の Task には断る（§4.6） |
+| 既存 Task にエージェントを起こす（`fleet_spawn_agent`） | ○（確認なし。review_ready / merge_ready の Task には断る） | ○ | worktree もビルドも増えないので自由。*2026-12-18*: 選択中のタブを変えない・起こしたスレッドは担当にならない・AI Review の往復中とレビュー待ち・統合待ちの Task には断る（§4.6） |
+| Task に追撃する（`fleet_send`） | ○（確認なし） | ○（介入・§5.4） | *2026-12-18*: 宛先は担当のスレッド（選択中のタブではない）・AI Review の往復中の Task には断る（§4.6） |
 | 依存を宣言（`fleet_set_depends`） | ○ | ○ | |
 | 待つ（`fleet_wait_task`） | **×** | | 席を塞ぐ。結果は知らせで届く（§5.3） |
 | レビュー実行（`fleet_review_task` = radar） | ○ | ○ | read-only |
@@ -558,12 +586,13 @@ Herdr socket 直叩き等の迂回路は Captain のツールセットに含め�
 | イベント | 起きる | 渡すもの |
 |---|---|---|
 | 人間が Captain に書いた | 即時 | 発話 + 前置き（役割・現況・直近の采配・§5.9） |
-| Task が Done / review_ready / Failed | 即時（*2026-12-18 予定*: AI Review の往復中の Task の review_ready では起こさない・§4.6） | 台帳の未読 |
+| Task が Done / review_ready / Failed | 即時（*2026-12-18*: AI Review の往復中の Task の review_ready では起こさない・台帳には残り次の wake に同乗・§4.6） | 台帳の未読 |
 | Task が Blocked | 15 秒経過後 1 回 | 台帳の未読 + 今の承認待ちの要求（推薦の案内つき・§5.5） |
 | 人間が Task に介入した（§5.4） | 次の wake に同乗（単独では起こさない） | 台帳の未読（`human_send`） |
 | Task が integrated | 即時 | 台帳の未読 |
 | 分解案が承認 / 却下された（§5.5） | 即時 | 台帳の未読（`proposal_approved` / `proposal_rejected`） |
-| AI Review が終わった（§4.5） | 即時（台帳に書けてから）。*2026-12-18 予定*: 往復中の Task では起こさない（§4.6） | 台帳の未読（`ai_review`・LGTM / CHANGES と指摘の件数） |
+| AI Review が終わった（§4.5） | 即時（台帳に書けてから）。*2026-12-18*: 往復中の Task では起こさない（§4.6） | 台帳の未読（`ai_review`・LGTM / CHANGES と指摘の件数） |
+| AI Review を始めた（§4.6・2026-12-18） | 起こさない（次の wake に同乗） | 台帳の未読（`ai_review_started`・レビュー担当） |
 | necoder の起動 | 未読があれば 1 回 | 台帳の未読 |
 
 **渡すのは「台帳の未読」**（*2026-09-24*）。Captain がどこまで読んだかの位置（台帳の通し番号）をリポジトリごとに

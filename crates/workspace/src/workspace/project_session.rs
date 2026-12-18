@@ -327,11 +327,18 @@ impl Workspace {
                     let events = storage_for_load
                         .load_recent_task_events(60)
                         .unwrap_or_default();
-                    records.map(|records| (records, events))
+                    // Task の担当（FLEET-V2 §4.6）: Task 行の「頼んだこと」が描画中に DB を読まずに引けるように。
+                    let owners = storage_for_load
+                        .load_task_owner_threads()
+                        .unwrap_or_else(|error| {
+                            eprintln!("Task の担当のスレッドを読めない: {error:#}");
+                            Vec::new()
+                        });
+                    records.map(|records| (records, events, owners))
                 })
                 .await;
             let _ = workspace.update(cx, |workspace, cx| {
-                let (records, events) = match loaded {
+                let (records, events, owners) = match loaded {
                     Ok(loaded) => loaded,
                     Err(error) => {
                         eprintln!("TaskSpace 台帳を復元できない: {error:#}");
@@ -342,6 +349,13 @@ impl Workspace {
                     .into_iter()
                     .map(|record| (record.id.clone(), record))
                     .collect();
+                let owners: HashMap<String, String> = owners.into_iter().collect();
+                for slot in &workspace.project_sessions.projects {
+                    let space = slot.task_space.id.clone();
+                    let owner = owners.get(space.as_str()).cloned();
+                    // 読んでいる間に記録した物（＋ Task の担当）は上書きしない。
+                    workspace.chrome.task_owner_threads.entry(space).or_insert(owner);
+                }
                 let mut to_persist = Vec::new();
                 for slot in &mut workspace.project_sessions.projects {
                     if let Some(record) = by_id.get(slot.task_space.id.as_str()) {
@@ -568,6 +582,11 @@ impl Workspace {
         self.schedule_control_summary(cx);
         // Dock の要対応バッジ（失敗した Task も数える・O12）。Workspace を読むので update を抜けてから。
         cx.defer(super::dock_badge::refresh_dock_badge);
+        // 統合・アーカイブで AI Review の往復は終わる（§4.6・DB は同じ遷移の書き込みが消す）。
+        if matches!(phase, TaskPhase::Integrated | TaskPhase::Archived) {
+            let space = self.project_sessions.projects[session_index].task_space.id.clone();
+            self.end_ai_review_loop(&space);
+        }
         if phase == TaskPhase::Integrated {
             self.wake_captain(session_index, cx);
         }
@@ -925,6 +944,10 @@ impl Workspace {
                 ai_review_handoffs: std::collections::HashSet::new(),
                 ai_review_replies: HashMap::new(),
                 ai_review_history: HashMap::new(),
+                task_owner_threads: HashMap::new(),
+                ai_review_loops: HashMap::new(),
+                #[cfg(test)]
+                fail_task_owner_reads: false,
                 ai_review_unrelated_prompts: std::collections::HashSet::new(),
                 ai_review_popover: None,
                 task_creations: Vec::new(),

@@ -111,6 +111,22 @@ pub(crate) fn err(message: impl std::fmt::Display) -> serde_json::Value {
     serde_json::json!({ "ok": false, "error": message.to_string() })
 }
 
+/// IPC で起こすスレッドの置き方。
+enum SpawnTarget<'a> {
+    /// 選択中にする（Task を作った時の担当）。
+    Selected,
+    /// 選択中のタブは変えない。`keep` の永続 id のスレッド（担当）は空でも使い回さない（`fleet_spawn_agent`）。
+    Background { keep: &'a [&'a str] },
+}
+
+/// Captain の席（`necoder mcp --captain`）からの要求か（`fleet_send` / `fleet_spawn_agent` の印・FLEET-V2 §4.6）。
+fn from_captain(params: &serde_json::Value) -> bool {
+    params
+        .get("captain")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn record_json(record: &storage::TaskSpaceRecord) -> serde_json::Value {
     serde_json::json!({
         "id": record.id,
@@ -317,6 +333,27 @@ impl Workspace {
         cx.notify();
     }
 
+    /// テスト: 1 要求を UI スレッドの入口（`handle_control_job`）へ渡す（socket は通さない）。応答は
+    /// `run_until_parked` の後に受け取る。
+    #[cfg(test)]
+    pub(crate) fn test_control_request(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> std::sync::mpsc::Receiver<serde_json::Value> {
+        let (respond, reply) = std::sync::mpsc::channel();
+        self.handle_control_job(
+            ControlJob {
+                method: method.to_string(),
+                params,
+                respond,
+            },
+            cx,
+        );
+        reply
+    }
+
     /// UI スレッドでの 1 仕事。メモリで済むものは即応答・DB が要るものは background へ
     /// （GUI のストレージハンドル = 単一ワーカーを使うので headless とロック衝突しない）。
     fn handle_control_job(&mut self, job: ControlJob, cx: &mut Context<Self>) {
@@ -446,9 +483,26 @@ impl Workspace {
                     .get("prompt")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string);
-                // 既に開いていれば即時。無ければ record を background で解決してから開く。
+                // AI Review の往復中の Task には Captain から起こさせない（人間と担当で進める・FLEET-V2 §4.6）。
+                // レビュー待ち・統合待ちの Task にも足させない（レビューは人間が AI Review で回す）。
+                let captain = from_captain(&params);
+                if captain {
+                    let open_phase = self
+                        .session_index_by_task(&task_id)
+                        .map(|index| self.project_sessions.projects[index].task_space.phase);
+                    let refusal = match open_phase {
+                        Some(phase) => self.captain_spawn_refusal(&task_id, phase),
+                        None => self.captain_tool_refusal(&task_id),
+                    };
+                    if let Some(reason) = refusal {
+                        let _ = respond.send(err(reason));
+                        return;
+                    }
+                }
+                // 既に開いていれば即時。無ければ record を background で解決してから開く。起こしたスレッドは担当に
+                // しない・選択中のタブも変えない（§4.6）。
                 if let Some(index) = self.session_index_by_task(&task_id) {
-                    let result = self.ipc_spawn_into(index, agent, prompt, cx);
+                    let result = self.spawn_helper_thread(index, agent, prompt, cx);
                     let _ = respond.send(ok(result));
                     return;
                 }
@@ -471,6 +525,15 @@ impl Workspace {
                     let response = match record {
                         Ok(Some(record)) => workspace
                             .update(cx, |workspace, cx| {
+                                // 読んでいる間に往復が始まっていたら起こさない（最初の判定だけでは足りない）。
+                                // 開いていない Task の phase は台帳の物で見る。
+                                if captain {
+                                    if let Some(reason) =
+                                        workspace.captain_spawn_refusal(&record.id, record.phase)
+                                    {
+                                        return err(reason);
+                                    }
+                                }
                                 workspace.open_folder_in_rail(
                                     host::LocalHost::shared(),
                                     record.root.clone(),
@@ -478,9 +541,9 @@ impl Workspace {
                                     cx,
                                 );
                                 match workspace.session_index_by_task(&record.id) {
-                                    Some(index) => {
-                                        ok(workspace.ipc_spawn_into(index, agent, prompt, cx))
-                                    }
+                                    Some(index) => ok(
+                                        workspace.spawn_helper_thread(index, agent, prompt, cx),
+                                    ),
                                     None => err(i18n::t!(
                                         "ipc.err_open_worktree",
                                         "path" => record.root.display()
@@ -504,14 +567,28 @@ impl Workspace {
                     let _ = respond.send(err(i18n::t!("ipc.err_message_required")));
                     return;
                 };
+                if from_captain(&params) {
+                    if let Some(reason) = self.captain_tool_refusal(&task_id) {
+                        let _ = respond.send(err(reason));
+                        return;
+                    }
+                }
                 let Some(index) = self.session_index_by_task(&task_id) else {
                     let _ = respond.send(err(i18n::t!("ipc.err_task_not_open_spawn")));
                     return;
                 };
-                let panel = self.project_sessions.sessions[index].fleet_agents[0].clone();
-                panel.update(cx, |panel, cx| panel.send_prompt_text(message, cx));
+                // 宛先は選択中のタブではなく Task の担当（FLEET-V2 §4.6）。作業中なら終わってから流れる。
+                let Some((panel, thread)) = self.task_owner_thread(index, cx) else {
+                    let _ = respond.send(err(i18n::t!("ipc.err_no_owner_thread", "id" => task_id)));
+                    return;
+                };
+                let thread_id = panel.read(cx).thread_id(thread);
+                panel.update(cx, |panel, cx| panel.send_prompt_text_to(thread, message, cx));
                 cx.notify();
-                let _ = respond.send(ok(serde_json::json!({ "session_index": index })));
+                let _ = respond.send(ok(serde_json::json!({
+                    "session_index": index,
+                    "thread_id": thread_id.as_ref().map(SharedString::as_ref),
+                })));
             }
             "digest" => {
                 let response = match self.session_index_by_task(&task_id) {
@@ -591,7 +668,11 @@ impl Workspace {
                     let _ = respond.send(ok(record_json(&record)));
                     return;
                 }
-                // 開いていない Task は台帳だけ進める（headless update と同じ内容を GUI の handle で）。
+                // 開いていない Task は台帳だけ進める（headless update と同じ内容を GUI の handle で）。統合・アーカイブ
+                // なら覚えている往復も終える（DB の行は遷移の書き込みが消す・前に開いていた Task の値を残さない）。
+                if matches!(phase, TaskPhase::Integrated | TaskPhase::Archived) {
+                    self.end_ai_review_loop(&SpaceId(task_id.clone()));
+                }
                 self.respond_from_storage(
                     respond,
                     move |storage| {
@@ -1248,19 +1329,55 @@ impl Workspace {
             .detach();
     }
 
-    fn session_index_by_task(&self, task_id: &str) -> Option<usize> {
+    pub(super) fn session_index_by_task(&self, task_id: &str) -> Option<usize> {
         self.project_sessions
             .projects
             .iter()
             .position(|slot| slot.task_space.id.as_str() == task_id)
     }
 
-    /// slot が開いている前提で thread を起こし（空スレッドは使い回し）、必要なら prompt を送る。
+    /// `fleet_spawn_agent`（Captain・CLI）: Task の担当を先に決めて（記録の無い古い Task はこの時点の選び方で記録）
+    /// から、別のスレッドを選択中のタブを変えずに起こす。起こしたスレッドは担当にしない（FLEET-V2 §4.6）。
+    pub(super) fn spawn_helper_thread(
+        &mut self,
+        index: usize,
+        agent: Option<String>,
+        prompt: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> serde_json::Value {
+        // 記録の無い古い Task の担当を、新しいスレッドが立つ前に決めて残す。担当は空でも使い回さない（Captain の
+        // 依頼やエージェントが担当に入らない）。
+        let owner = self
+            .task_owner_thread(index, cx)
+            .and_then(|(panel, thread)| panel.read(cx).thread_id(thread));
+        let keep: Vec<&str> = owner.iter().map(SharedString::as_ref).collect();
+        self.spawn_into(index, agent, prompt, SpawnTarget::Background { keep: &keep }, cx)
+    }
+
+    /// slot が開いている前提で thread を起こし（空スレッドは使い回し）、必要なら prompt を送る。`select` = 起こした
+    /// スレッドを選択中にする（Task を作った時の担当）。偽なら選択中のタブは変えない。
     pub(super) fn ipc_spawn_into(
         &mut self,
         index: usize,
         agent: Option<String>,
         prompt: Option<String>,
+        select: bool,
+        cx: &mut Context<Self>,
+    ) -> serde_json::Value {
+        let target = if select {
+            SpawnTarget::Selected
+        } else {
+            SpawnTarget::Background { keep: &[] }
+        };
+        self.spawn_into(index, agent, prompt, target, cx)
+    }
+
+    fn spawn_into(
+        &mut self,
+        index: usize,
+        agent: Option<String>,
+        prompt: Option<String>,
+        target: SpawnTarget<'_>,
         cx: &mut Context<Self>,
     ) -> serde_json::Value {
         // Task セルにも出す。IPC の起動先は初期パネルに固定し、UI の選択に左右されない。
@@ -1277,9 +1394,13 @@ impl Workspace {
         }
         let panel = self.project_sessions.sessions[index].fleet_agents[0].clone();
         let thread_index = panel.update(cx, |panel, cx| {
-            let thread_index = panel.acquire_thread(agent, cx);
+            let thread_index = match target {
+                SpawnTarget::Selected => panel.acquire_thread(agent, cx),
+                SpawnTarget::Background { keep } => panel.acquire_background_thread(agent, keep, cx),
+            };
             if let Some(prompt) = prompt {
-                panel.send_prompt_text(prompt, cx); // TurnStarted → 台帳 working は既存経路で遷移
+                // TurnStarted → 台帳 working は既存経路で遷移
+                panel.send_prompt_text_to(thread_index, prompt, cx);
             }
             thread_index
         });
