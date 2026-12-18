@@ -138,15 +138,13 @@ pub(crate) fn captain_wake_lines(events: &[storage::RepositoryEvent]) -> Vec<Str
     captain_wake_lines_with_backlog(events, &HashMap::new())
 }
 
-/// integrated になった Task の id（範囲外の指摘の件数を同乗させる先・FLEET-V2 §4.6）。
-fn integrated_task_ids(events: &[storage::RepositoryEvent]) -> Vec<String> {
-    let mut ids: Vec<String> = events
+/// integrated の出来事（範囲外の指摘の件数を同乗させる先・FLEET-V2 §4.6）。
+fn integrated_events(events: &[storage::RepositoryEvent]) -> Vec<&storage::TaskEventRecord> {
+    events
         .iter()
-        .filter(|event| is_integrated(&event.event))
-        .map(|event| event.event.task_id.clone())
-        .collect();
-    ids.dedup();
-    ids
+        .map(|event| &event.event)
+        .filter(|event| is_integrated(event))
+        .collect()
 }
 
 fn is_integrated(event: &storage::TaskEventRecord) -> bool {
@@ -158,10 +156,11 @@ fn is_integrated(event: &storage::TaskEventRecord) -> bool {
 }
 
 /// [`captain_wake_lines`] に、integrated の行の直後へ「範囲外として見送った指摘 N 件」を足した物（FLEET-V2 §4.6）。
-/// `backlog` = Task の id → その Task の置き場の `open` の件数（0 件・無い Task には足さない）。
+/// `backlog` = integrated の出来事の通し番号 → その世代の置き場の `open` の件数（0 件・無い物には足さない）。
+/// Task の id は使い回されるので、Task の id ではなく出来事で引く（届ける前に同じフォルダへ作り直されても混ざらない）。
 pub(crate) fn captain_wake_lines_with_backlog(
     events: &[storage::RepositoryEvent],
-    backlog: &HashMap<String, usize>,
+    backlog: &HashMap<i64, usize>,
 ) -> Vec<String> {
     let news: Vec<&storage::RepositoryEvent> = events
         .iter()
@@ -175,7 +174,7 @@ pub(crate) fn captain_wake_lines_with_backlog(
     for event in news.iter().skip(omitted) {
         lines.push(captain_event_line(event));
         if is_integrated(&event.event) {
-            let count = backlog.get(&event.event.task_id).copied().unwrap_or(0);
+            let count = backlog.get(&event.event.id).copied().unwrap_or(0);
             lines.extend(super::review_backlog::backlog_wake_line(&event.event.task_id, count));
         }
     }
@@ -538,15 +537,20 @@ impl Workspace {
                         reader.load_repository_events_since(&key, cursor, CAPTAIN_EVENT_SCAN_CAP)?;
                     // integrated の知らせに同乗させる、範囲外の指摘の件数（FLEET-V2 §4.6）。読めなければ足さない
                     // （知らせそのものは止めない）。
+                    // 数えるのは統合の時点の世代の物（`integrated_backlog_count`）。
                     let mut backlog = HashMap::new();
-                    for task in integrated_task_ids(&events) {
-                        match reader.load_task_review_backlog(&task) {
+                    let integrated = integrated_events(&events);
+                    if !integrated.is_empty() {
+                        match reader.load_review_backlog(&key, None) {
                             Ok(records) => {
-                                let open = records
-                                    .iter()
-                                    .filter(|record| record.status == storage::BacklogStatus::Open)
-                                    .count();
-                                backlog.insert(task, open);
+                                for event in integrated {
+                                    let count = super::review_backlog::integrated_backlog_count(
+                                        &records,
+                                        &event.task_id,
+                                        event.created_at,
+                                    );
+                                    backlog.insert(event.id, count);
+                                }
                             }
                             Err(error) => eprintln!("範囲外の指摘の件数を読めない: {error:#}"),
                         }
@@ -988,8 +992,9 @@ mod tests {
             event(2, "space-a", "phase_changed", serde_json::json!({"phase": "integrated"}), Some("rope")),
             event(3, "space-b", "phase_changed", serde_json::json!({"phase": "integrated"}), Some("knot")),
         ];
-        assert_eq!(integrated_task_ids(&events), ["space-a", "space-b"]);
-        let backlog = HashMap::from([("space-a".to_string(), 2), ("space-b".to_string(), 0)]);
+        let integrated: Vec<i64> = integrated_events(&events).iter().map(|event| event.id).collect();
+        assert_eq!(integrated, [2, 3]);
+        let backlog = HashMap::from([(2, 2), (3, 0)]);
         let lines = captain_wake_lines_with_backlog(&events, &backlog);
         assert_eq!(lines.len(), 4, "{lines:?}");
         assert!(lines[1].starts_with("#2 space-a rope: → integrated"), "{lines:?}");

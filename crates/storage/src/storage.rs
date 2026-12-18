@@ -1509,21 +1509,10 @@ impl Storage {
         let now = unix_ms();
         self.run(move |conn| {
             futures::executor::block_on(async {
-                let mut changed = Vec::new();
-                for id in ids {
-                    let count = conn
-                        .execute(
-                            "UPDATE review_backlog SET status = ?3, updated_at = ?4
-                             WHERE id = ?1 AND repository_id = ?2 AND status = ?5",
-                            (id, repository_id.as_str(), to.as_str(), now, BacklogStatus::Open.as_str()),
-                        )
-                        .await
-                        .context("review_backlog の更新に失敗")?;
-                    if count > 0 && !changed.contains(&id) {
-                        changed.push(id);
-                    }
-                }
-                Ok(changed)
+                // 途中で失敗しても一部だけ変わらないよう 1 トランザクションで。
+                conn.execute("BEGIN", ()).await.context("review_backlog begin")?;
+                let outcome = update_backlog_status(conn, &repository_id, &ids, to, now).await;
+                finish_transaction(conn, outcome).await
             })
         })
     }
@@ -1665,7 +1654,19 @@ impl Storage {
 
     /// 分解案を保存し、台帳に `captain_proposed` を積む（1 トランザクション）。
     pub fn insert_captain_proposal(&self, proposal: &CaptainProposalRecord) -> Result<()> {
+        self.insert_captain_proposal_with_backlog(proposal, &[]).map(|_| ())
+    }
+
+    /// 分解案を置き、行の素にした範囲外の指摘（FLEET-V2 §4.6）を `proposed` にする（**1 トランザクション**）。
+    /// 返すのは印を付けた id（別のリポジトリ・もう `open` でない・無い id は変えない）。どこかで失敗すれば案も印も残らない。
+    pub fn insert_captain_proposal_with_backlog(
+        &self,
+        proposal: &CaptainProposalRecord,
+        backlog_ids: &[i64],
+    ) -> Result<Vec<i64>> {
         let proposal = proposal.clone();
+        let backlog_ids = backlog_ids.to_vec();
+        let now = unix_ms();
         self.run(move |conn| {
             futures::executor::block_on(async {
                 conn.execute("BEGIN", ()).await.context("proposal begin")?;
@@ -1697,7 +1698,14 @@ impl Storage {
                     )
                     .await
                     .context("captain_proposed の追記に失敗")?;
-                    Ok::<(), anyhow::Error>(())
+                    update_backlog_status(
+                        conn,
+                        &proposal.repository_id,
+                        &backlog_ids,
+                        BacklogStatus::Proposed,
+                        now,
+                    )
+                    .await
                 }
                 .await;
                 finish_transaction(conn, outcome).await
@@ -4243,6 +4251,31 @@ async fn initialize_schema(conn: &turso::Connection) -> Result<()> {
     Ok(())
 }
 
+/// 置き場の `open` の物のうち `ids` を `to` にする（トランザクションは呼ぶ側が張る）。返すのは変えた id。
+async fn update_backlog_status(
+    conn: &turso::Connection,
+    repository_id: &str,
+    ids: &[i64],
+    to: BacklogStatus,
+    now: i64,
+) -> Result<Vec<i64>> {
+    let mut changed = Vec::new();
+    for &id in ids {
+        let count = conn
+            .execute(
+                "UPDATE review_backlog SET status = ?3, updated_at = ?4
+                 WHERE id = ?1 AND repository_id = ?2 AND status = ?5",
+                (id, repository_id, to.as_str(), now, BacklogStatus::Open.as_str()),
+            )
+            .await
+            .context("review_backlog の更新に失敗")?;
+        if count > 0 && !changed.contains(&id) {
+            changed.push(id);
+        }
+    }
+    Ok(changed)
+}
+
 /// `BEGIN` 済みのトランザクションを結果に応じて確定 / 取り消す。
 async fn finish_transaction<T>(conn: &turso::Connection, outcome: Result<T>) -> Result<T> {
     match outcome {
@@ -6278,9 +6311,32 @@ mod tests {
             .collect();
         assert_eq!(statuses, [BacklogStatus::Proposed, BacklogStatus::Dismissed]);
         assert_eq!(storage.load_task_review_backlog("task-a").unwrap().len(), 1);
+        // 分解案と印は 1 トランザクション: 案を置けなければ（同じ id）印も付かない。
+        let fresh = storage.insert_review_backlog(&[item("repo", "task-a", "案の素")]).unwrap();
+        assert_eq!(fresh, 1);
+        let fresh = storage.load_review_backlog("repo", Some(BacklogStatus::Open)).unwrap()[0].id;
+        let proposal = CaptainProposalRecord {
+            id: "proposal-1".into(),
+            repository_id: "repo".into(),
+            root: PathBuf::from("/repo"),
+            note: None,
+            tasks: "[]".into(),
+            status: ProposalStatus::Pending,
+            outcome: None,
+            created_at: 1,
+            resolved_at: None,
+        };
+        storage.insert_captain_proposal(&proposal).unwrap();
+        assert!(storage.insert_captain_proposal_with_backlog(&proposal, &[fresh]).is_err());
+        assert_eq!(storage.load_review_backlog("repo", Some(BacklogStatus::Open)).unwrap()[0].id, fresh);
+        let marked = storage
+            .insert_captain_proposal_with_backlog(&CaptainProposalRecord { id: "proposal-2".into(), ..proposal }, &[fresh])
+            .unwrap();
+        assert_eq!(marked, [fresh]);
+        assert!(storage.load_review_backlog("repo", Some(BacklogStatus::Open)).unwrap().is_empty());
         storage.retire_task_review_backlog("task-b").unwrap();
         assert!(storage.load_task_review_backlog("task-b").unwrap().is_empty(), "前の Task の分は数えない");
-        assert_eq!(storage.load_review_backlog("repo", None).unwrap().len(), 2, "置き場には残る");
+        assert_eq!(storage.load_review_backlog("repo", None).unwrap().len(), 3, "置き場には残る");
         assert_eq!(
             storage.insert_review_backlog(&[item("repo", "task-a", "ログの書式を揃える")]).unwrap(),
             0,

@@ -547,23 +547,28 @@ Captain が起こした 2 本目のスレッドへ届いた。原因は 3 つ:
     受ける（担当が別の言語で答えても拾う）。行頭の箇条書きの印・`**`・`` ` `` と、見出しの後の `:` / `：` は外す。要点と理由は `—`
     （無ければ ` -- ` / ` - `）で分け、要点が空なら拾わない。1 件 300 文字まで
   - 拾う時: `note_ai_review_exchanges` で `absorb` が**判定を新しく入れた回**の判定の文だけ（中断した判定は `absorb` が入れない・人間の
-    指示への報告・レビュー担当への聞き返しは判定ではない・中断したレビューは担当へ渡さない）。経緯の保存と同じくその場で DB に書く
+    指示への報告・レビュー担当への聞き返しは判定ではない・中断したレビューは担当へ渡さない）。経緯の保存と同じくその場で DB に書く。
+    書けなかった時のために、次の AI Review を送る前に保存済みの全回の判定から取り込み直す（同じ要点は重ならないので何度でも同じ結果）
   - DB `review_backlog`（`id`・`repository_id`・`task_id`・`task_title`・`point`・`point_key`・`reason`・`status`・日時）。同じ要点 =
     同じ Task で `point_key`（空白を除き小文字にした要点）が同じ物。状態を問わず重ねない（不要にした物を担当がまた書いても戻らない）
   - 次の依頼: 経緯の節の後・差分の前に「範囲外として見送り済みの指摘」（その Task の物を状態を問わず・40 件まで新しい方・担当の原文を囲む）
   - 同じフォルダに新しい Task を作ったら、前の Task の置き場は `task_id` を `<id>#retired-<ms>` に付け替えて切り離す（置き場には残り、
     `fleet_backlog` と一覧に出続ける。新しい Task の「見送り済み」と統合の件数には数えない）
-  - 統合の知らせ: Captain へ届ける時（`deliver_captain_unread`）に、未読の中の integrated の Task ごとに置き場の `open` の件数を読み、
-    integrated の行の直後に `captain.line_backlog` の 1 行を足す（0 件なら足さない）。範囲外の行が入っても Captain は起こさない
+  - 統合の知らせ: Captain へ届ける時（`deliver_captain_unread`）に、未読の中の integrated の**出来事ごと**に、その世代の `open` の件数
+    （`integrated_backlog_count`: 統合の時刻までに入った物のうち、`task_id` が同じ物と、統合の後に切り離された `<id>#retired-<ms>` の物）を
+    数え、integrated の行の直後に `captain.line_backlog` の 1 行を足す（0 件なら足さない）。Captain が読む前に同じフォルダへ Task を
+    作り直しても、旧 Task の件数が消えたり新しい Task の物が混ざったりしない。範囲外の行が入っても Captain は起こさない
   - `fleet_backlog` は `CAPTAIN_MCP_TOOLS` と `CAPTAIN_ONLY_MCP_TOOLS` の両方に載せた（Full 版の一覧・skills の本文には出ず、名前で呼んでも
     断る・remote の統合先の Captain には出す）。返すのは repo の `open` だけ（古い順・`id` `task_id` `task_title` `point` `reason`）。
     GUI が DB を握っていれば IPC `backlog`
-  - `fleet_propose_tasks` の行の `backlog_ids`（数の配列・数でなければ何も置かずに断る）: 案を置けた後に、その repo の `open` の物だけを
-    `proposed` にし、返り値の `backlog_proposed` に印を付けた id を返す（別の repo・もう `open` でない・無い id は変えない）。印を付けられ
-    なくても案は断らない（断ると Captain が同じ案を出し直す）。案が却下されても `open` には戻さない（後回し）
+  - `fleet_propose_tasks` の行の `backlog_ids`（数の配列・数でなければ何も置かずに断る・**Captain の席の版からだけ**。Full 版から付けると
+    何も置かずに断る）: 案と同じトランザクションで（`insert_captain_proposal_with_backlog`・CLI の直接の書き込みと GUI 経由で同じ）、その
+    repo の `open` の物だけを `proposed` にし、返り値の `backlog_proposed` に印を付けた id を返す（別の repo・もう `open` でない・無い id は
+    変えない）。失敗すれば案も印も残らない。案が却下されても `open` には戻さない（後回し）
   - 役割文（ja / en）に「integrated の知らせに件数が載ったら `fleet_backlog` で読み、次の提案の素にする・使った行に `backlog_ids` を付ける・
     置き場の指摘のために担当を起こしたり `fleet_send` したりしない」を足した
-- **後回し**（別の機能として検討）: 分解案が却下された時に `proposed` を `open` へ戻す。人間が担当を替える操作（UI-SPEC で決めてから）。記録の無い古い Task に普通のスレッドが 1 本も
+- **後回し**（別の機能として検討）: 分解案が却下された時に `proposed` を `open` へ戻す（どの指摘を案に使ったかを案と一緒に残す設計が要る・
+  AI Review の指摘・2026-12-18）。人間が担当を替える操作（UI-SPEC で決めてから）。記録の無い古い Task に普通のスレッドが 1 本も
   無い時に Captain が起こしたスレッドが担当に決まりうる件（AI Review の指摘・2026-12-18。直すならスレッドの用途を DB に残す）。修正のコミットの後に AI Review を自動で回し直す（プロジェクトの設定にし、Captain が Task を出す時に
   指示する案）。会話の交代の前置きに「静観」の理由を残す（往復中に Captain を外せば、この件には要らない）
 

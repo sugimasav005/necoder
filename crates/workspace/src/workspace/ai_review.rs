@@ -439,6 +439,12 @@ impl Workspace {
         };
         let (agent, model) = resolve_reviewer_model(reviewer, &owner_agent, &owner_model);
         let history = self.ai_review_rounds(&space);
+        // 前に置き場へ書けなかった範囲外の行を、保存済みの判定から取り込み直す（同じ要点は重ならない・FLEET-V2 §4.6）。
+        let judgements: Vec<String> = history
+            .iter()
+            .filter_map(|round| round.judgement().map(str::to_string))
+            .collect();
+        self.note_review_backlog(index, &judgements, cx);
         let deferred = self.task_review_backlog(&space);
         let prompt = review_prompt(
             reviewer,
@@ -1935,13 +1941,25 @@ mod tests {
         owner_event(&one, &sent, Some(&format!("{heading} ログの書式を揃える — まだ範囲外")), true, cx);
         assert_eq!(points().len(), 1, "{:?}", points());
 
+        // 置き場へ書けなかった（ここでは DB を外して取り込みを空振りさせる）判定も、次の依頼の前に保存済みの判定から
+        // 取り込み直して回復する。
+        conclude(&workspace, &one, false, "- 上限\nVERDICT: CHANGES", cx);
+        let sent = handoff(&one, cx);
+        let storage_of_window = workspace.update(cx, |workspace, _| workspace.persistence.storage.take());
+        owner_event(&one, &sent, Some(&format!("{heading} 再試行の上限 — 別の話")), true, cx);
+        workspace.update(cx, |workspace, _| workspace.persistence.storage = storage_of_window);
+        assert_eq!(points().len(), 1, "書けなかった: {:?}", points());
+        let recovered = request(&one, cx);
+        assert!(points().contains(&"再試行の上限 — 別の話".to_string()), "{:?}", points());
+        assert!(recovered.contains("再試行の上限 — 別の話"), "{recovered}");
+
         // 別の Task の依頼には載らない。同じフォルダに作り直した Task にも載らない（置き場には残る）。
         let other = request(&two, cx);
         assert!(!matches_template(&other, "fleet.ai_review_deferred_heading"), "{other}");
         workspace.update(cx, |workspace, _| workspace.forget_ai_review_history(&one));
         let fresh = request(&one, cx);
         assert!(!matches_template(&fresh, "fleet.ai_review_deferred_heading"), "{fresh}");
-        assert_eq!(points().len(), 1, "置き場には残る");
+        assert_eq!(points().len(), 2, "置き場には残る");
         std::fs::remove_dir_all(&base).ok();
     }
 

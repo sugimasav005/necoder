@@ -886,7 +886,7 @@ impl Workspace {
                     let _ = respond.send(err(i18n::t!("ipc.err_no_storage")));
                     return;
                 };
-                // 行の素にした範囲外の指摘（FLEET-V2 §4.6・MCP が確かめて添えてくる）。案を置けてから `proposed` にする。
+                // 行の素にした範囲外の指摘（FLEET-V2 §4.6・Captain の席の MCP が確かめて添えてくる）。案と同時に `proposed` にする。
                 let backlog_ids: Vec<i64> = params
                     .get("backlog_ids")
                     .and_then(serde_json::Value::as_array)
@@ -912,20 +912,9 @@ impl Workspace {
                     let stored = record.clone();
                     let saved = cx
                         .background_executor()
+                        // 案と印を 1 トランザクションで（CLI が直接書く時と同じ・失敗すれば両方残らない）。
                         .spawn(async move {
-                            storage.insert_captain_proposal(&stored)?;
-                            // 案はもう置いた。印を付けられなくても案は断らない（断ると Captain が同じ案を出し直す）。
-                            let proposed = storage
-                                .resolve_review_backlog(
-                                    &stored.repository_id,
-                                    &backlog_ids,
-                                    storage::BacklogStatus::Proposed,
-                                )
-                                .unwrap_or_else(|error| {
-                                    eprintln!("範囲外の指摘に提案の印を付けられない: {error:#}");
-                                    Vec::new()
-                                });
-                            anyhow::Ok(proposed)
+                            storage.insert_captain_proposal_with_backlog(&stored, &backlog_ids)
                         })
                         .await;
                     let response = match saved {

@@ -6576,8 +6576,15 @@ mod tests {
             ..task.clone()
         };
         workspace.update(cx, |workspace, _| workspace.end_ai_review_loop(&space));
+        let tick = || std::thread::sleep(std::time::Duration::from_millis(3));
+        tick();
         transition(&mut task, TaskPhase::Integrated);
         transition(&mut clean, TaskPhase::Integrated);
+        // Captain が読む前に同じフォルダへ新しい Task を作り直し、その Task でも範囲外の指摘が入った。統合の知らせの
+        // 件数は統合した世代の物のまま（切り離された 2 件を数え、新しい世代の物は数えない）。
+        tick();
+        workspace.update(cx, |workspace, _| workspace.retire_task_review_backlog(&space));
+        storage.insert_review_backlog(&[item("新しい世代の指摘")]).unwrap();
         wake(&workspace, cx);
         let lines = delivered(cx);
         assert_eq!(lines.len(), 3, "統合では起こす: {lines:?}");

@@ -516,6 +516,7 @@ captain:
   proposal_err_too_many: "A proposal holds at most %{max} Tasks. Splitting too finely slows work down through sequential dependencies, so combine them"
   proposal_err_field: "Row %{row} is missing %{field} (title / goal / done_when are required)"
   proposal_err_backlog_ids: "backlog_ids in row %{row} must be an array of numbers (ids from fleet_backlog)"
+  proposal_err_backlog_not_captain: "backlog_ids (marking out-of-scope findings as used in a proposal) can only be set from the Captain's seat. Remove backlog_ids and propose again"
   proposal_err_agent: "Row %{row}: agent %{agent} is not available (available: %{known})"
   proposal_err_no_integration: "The integration space (the main worktree) is not open, so the proposal cannot be handled"
   proposal_err_resolve: "Could not resolve the proposal: %{detail}"

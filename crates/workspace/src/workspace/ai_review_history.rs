@@ -94,6 +94,11 @@ impl ReviewRound {
         }
     }
 
+    /// 担当の判定（まだ・中断なら `None`）。置き場の取り込み直しに使う。
+    pub(crate) fn judgement(&self) -> Option<&str> {
+        self.judgement.as_deref()
+    }
+
     #[cfg(test)]
     pub(crate) fn owner_thread(&self) -> Option<String> {
         self.owner_thread.clone()

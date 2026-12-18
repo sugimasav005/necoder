@@ -114,6 +114,25 @@ pub(crate) fn backlog_wake_line(task_id: &str, count: usize) -> Option<String> {
     (count > 0).then(|| i18n::t!("captain.line_backlog", "task" => task_id, "count" => count))
 }
 
+/// 統合の知らせに載せる件数（純粋関数）: `task_id` の Task の、統合（`integrated_at`・台帳の時刻）の時点までに入った `open`
+/// の物。Task の id は worktree の場所から決まって使い回されるので、統合の後に同じフォルダへ作り直された時に切り離された
+/// 物（`<id>#retired-<ms>`・ms が統合以後）はこの世代として数え、作り直した Task の物（統合より後に入った）は数えない。
+pub(crate) fn integrated_backlog_count(records: &[BacklogRecord], task_id: &str, integrated_at: i64) -> usize {
+    let retired_prefix = format!("{task_id}#retired-");
+    records
+        .iter()
+        .filter(|record| record.status == BacklogStatus::Open && record.created_at <= integrated_at)
+        .filter(|record| {
+            record.task_id == task_id
+                || record
+                    .task_id
+                    .strip_prefix(&retired_prefix)
+                    .and_then(|ms| ms.parse::<i64>().ok())
+                    .is_some_and(|retired_at| retired_at >= integrated_at)
+        })
+        .count()
+}
+
 /// `fleet_propose_tasks` の行に付いた置き場の id（`tasks[].backlog_ids`）。数でない物があれば断る
 /// （エラー文はそのまま Captain へ返る）。重なりは 1 つにする。
 pub fn proposed_backlog_ids(arguments: &serde_json::Value) -> Result<Vec<i64>, String> {
@@ -393,6 +412,34 @@ mod tests {
             "別のリポジトリの物は変えない"
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 統合の件数はその世代の物だけ: 統合の後に作り直して切り離された物は数え、作り直した Task の物・前の世代の物・
+    /// open でない物は数えない。
+    #[test]
+    fn the_integrated_count_belongs_to_the_integrated_generation() {
+        let record = |task_id: &str, created_at: i64, status: BacklogStatus| BacklogRecord {
+            id: 1,
+            repository_id: "repo".into(),
+            task_id: task_id.into(),
+            task_title: "題名".into(),
+            point: "要点".into(),
+            reason: String::new(),
+            status,
+            created_at,
+        };
+        let records = [
+            record("task-a", 100, BacklogStatus::Open),
+            record("task-a#retired-250", 110, BacklogStatus::Open),
+            record("task-a#retired-90", 50, BacklogStatus::Open),
+            record("task-a", 300, BacklogStatus::Open),
+            record("task-a#retired-250", 120, BacklogStatus::Dismissed),
+            record("task-ab", 100, BacklogStatus::Open),
+        ];
+        // 統合が 200: 切り離される前の 100 と、統合の後（250）に切り離された 110。
+        assert_eq!(integrated_backlog_count(&records, "task-a", 200), 1 + 1);
+        // 統合が 400: task-a のままの物（100・300）だけ。統合より前（250）に切り離された物は前の世代。
+        assert_eq!(integrated_backlog_count(&records, "task-a", 400), 2);
     }
 
     /// 統合の知らせの行は 1 件以上の時だけ。

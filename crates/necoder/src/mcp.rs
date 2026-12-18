@@ -423,7 +423,7 @@ fn call_tool(
         "fleet_digest" => tool_fleet_digest(&arguments),
         "fleet_set_depends" => tool_fleet_set_depends(&arguments),
         "fleet_events" => tool_fleet_events(&arguments),
-        "fleet_propose_tasks" => tool_fleet_propose(&arguments, root, repository),
+        "fleet_propose_tasks" => tool_fleet_propose(&arguments, root, repository, captain),
         "fleet_recommend" => tool_fleet_recommend(&arguments),
         "fleet_backlog" => tool_fleet_backlog(root, repository),
         other => Err(format!("未知のツール: {other}")),
@@ -584,11 +584,21 @@ fn tool_fleet_create(arguments: &Value, root: &Path) -> Result<String, String> {
 }
 
 /// 分解案を出す（worktree は作らない・FLEET-V2 §5.5）。返り値は承認待ちの案の id。
+/// 行の `backlog_ids`（範囲外の指摘を `proposed` にする・FLEET-V2 §4.6）は Captain の席だけ。ほかの版からは何も置かずに断る
+/// （`fleet_backlog` を出していない版から一覧の指摘を外せないように）。
 fn tool_fleet_propose(
     arguments: &Value,
     root: &Path,
     repository: Option<&str>,
+    captain: bool,
 ) -> Result<String, String> {
+    let has_backlog_ids = arguments
+        .get("tasks")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| rows.iter().any(|row| row.get("backlog_ids").is_some()));
+    if has_backlog_ids && !captain {
+        return Err(i18n::t!("captain.proposal_err_backlog_not_captain"));
+    }
     super::fleet::propose_tasks(root, repository, arguments)
         .map_err(|error| format!("{error:#}"))
         .and_then(|result| serde_json::to_string_pretty(&result).map_err(|error| error.to_string()))
@@ -1125,6 +1135,16 @@ mod tests {
             json!({ "tasks": [ { "title": "x", "goal": "y", "done_when": "z", "backlog_ids": ["1"] } ] }),
         );
         assert!(refused && message.contains("backlog_ids"), "{message}");
+
+        // Captain の席でない版（Full）からの backlog_ids は、何も置かずに断る（指摘は open のまま）。
+        let (refused, message) = call(
+            &root,
+            &Profile::Full,
+            "fleet_propose_tasks",
+            json!({ "tasks": [ { "title": "x", "goal": "y", "done_when": "z", "backlog_ids": [ids[2]] } ] }),
+        );
+        assert!(refused && message.contains("backlog_ids"), "{message}");
+        assert_eq!(points(&storage), ["再試行"], "Full からは外せない");
         drop(storage);
         let _ = std::fs::remove_dir_all(&root);
     }

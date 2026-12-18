@@ -358,20 +358,14 @@ pub(crate) fn open_backlog(storage: &Storage, repository: &str) -> Result<Value>
     ))
 }
 
-/// 分解案を置き、行の素にした範囲外の指摘を `proposed` にする（FLEET-V2 §4.6）。返すのは印を付けた id。
-/// 案はもう置いたので、印を付けられなくても案は断らない（断ると Captain が同じ案を出し直す）。
+/// 分解案を置き、行の素にした範囲外の指摘を `proposed` にする（FLEET-V2 §4.6・1 トランザクション・GUI 経由と同じ）。
+/// 返すのは印を付けた id。失敗すれば案も印も残らない（Captain が出し直しても二重にならない）。
 pub(crate) fn store_proposal(
     storage: &Storage,
     record: &storage::CaptainProposalRecord,
     backlog_ids: &[i64],
 ) -> Result<Vec<i64>> {
-    storage.insert_captain_proposal(record)?;
-    Ok(storage
-        .resolve_review_backlog(&record.repository_id, backlog_ids, storage::BacklogStatus::Proposed)
-        .unwrap_or_else(|error| {
-            eprintln!("範囲外の指摘に提案の印を付けられない: {error:#}");
-            Vec::new()
-        }))
+    storage.insert_captain_proposal_with_backlog(record, backlog_ids)
 }
 
 /// Captain の承認待ちへの推薦（FLEET-V2 §5.5）。推薦は今の承認待ちにだけ意味があるので DB には置かず、

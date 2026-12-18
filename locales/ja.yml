@@ -517,6 +517,7 @@ captain:
   proposal_err_too_many: "1 つの提案は %{max} 本まで。分けすぎると逐次の依存で遅くなるので、まとめてください"
   proposal_err_field: "%{row} 行目の %{field} がありません（title / goal / done_when は必須）"
   proposal_err_backlog_ids: "%{row} 行目の backlog_ids は数の配列にしてください（fleet_backlog の id）"
+  proposal_err_backlog_not_captain: "backlog_ids（範囲外の指摘を提案に使った印）は Captain の席からだけ付けられます。backlog_ids を外して出し直してください"
   proposal_err_agent: "%{row} 行目のエージェント %{agent} は使えません（使える: %{known}）"
   proposal_err_no_integration: "統合先（main の worktree）が開いていないので分解案を扱えません"
   proposal_err_resolve: "分解案を裁けなかった: %{detail}"
