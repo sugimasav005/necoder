@@ -1673,9 +1673,15 @@ struct ChromeState {
     task_owner_threads: HashMap<SpaceId, Option<String>>,
     /// AI Review の往復中か（§4.6・1 回目の AI Review から統合・アーカイブまで）。正は DB の `ai_review_loops`。
     ai_review_loops: HashMap<SpaceId, bool>,
+    /// Task で終わった AI Review の回数（台帳の `ai_review` の数・カードと会話の最後の「N 回目」）。正は DB の台帳で、
+    /// review_ready / merge_ready の Task ごとに最初の描画で読む。台帳に書いたら外して読み直す。`None` = 読めなかった（出さない）。
+    ai_review_round_counts: HashMap<SpaceId, Option<usize>>,
     /// テスト: 担当の記録の読み出しを失敗させる（DB の一時的なエラーの代わり）。
     #[cfg(test)]
     fail_task_owner_reads: bool,
+    /// テスト: AI Review の結果を台帳に書くのを失敗させる（DB の一時的なエラーの代わり）。
+    #[cfg(test)]
+    fail_ai_review_ledger_writes: bool,
     /// 人がボタンで送った定型文（競合を直させる）。AI Review の指摘への返事に数えない（`HumanSend` で外す）。
     ai_review_unrelated_prompts: std::collections::HashSet<String>,
     /// AI Review の設定のポップオーバー（カードの ▾・開いている間だけ）。
@@ -2682,6 +2688,7 @@ impl Render for Workspace {
         // 呼び出し側に配らず毎 render で 1 箇所に集める＝上の native view と同じ流儀）。
         self.sync_embedded_panels(cx);
         // 会話の最後のボタン（AI Review・次へ）を、この描画の見出しと同じ状態にする。
+        self.load_ai_review_round_counts();
         self.sync_turn_actions(window, cx);
 
         if self.has_pending_shell_effects() {

@@ -692,6 +692,7 @@ fleet:
   ai_review_thread: "AI Review"
   ai_review_thread_named: "%{name} (%{who})"
   ai_review_open: "%{count} finding(s) · Open"
+  ai_review_round: "Round %{count}"
   ai_review_settings_title: "AI Review settings"
   ai_review_role_code: "Code review"
   ai_review_agent: "Agent"

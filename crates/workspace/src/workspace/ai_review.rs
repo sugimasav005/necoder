@@ -717,25 +717,56 @@ impl Workspace {
             Some(SpaceId(id.clone())),
         );
         let Some(storage) = self.persistence.storage.clone() else {
+            // DB の無い窓: 回数は起動している間だけ数える。
+            if let Some(count) = self
+                .chrome
+                .ai_review_round_counts
+                .entry(SpaceId(id))
+                .or_insert(Some(0))
+            {
+                *count += 1;
+            }
             return;
         };
+        // 「N 回目」は台帳に書き終えるまで出さない（先に描くと、新しい指摘に前の回数が付く）。
+        self.chrome
+            .ai_review_round_counts
+            .insert(SpaceId(id.clone()), None);
         let payload = serde_json::json!({
             "verdict": verdict.as_str(),
             "findings": findings,
             "reviewer": reviewer,
         })
         .to_string();
+        let task_id = id.clone();
+        #[cfg(test)]
+        let fail_write = self.chrome.fail_ai_review_ledger_writes;
+        #[cfg(not(test))]
+        let fail_write = false;
         cx.spawn(async move |workspace, cx| {
             let written = cx
                 .background_executor()
-                .spawn(async move { storage.append_task_event(&id, AI_REVIEW_EVENT, &payload) })
+                .spawn(async move {
+                    if fail_write {
+                        anyhow::bail!("試験: 台帳に書けない");
+                    }
+                    storage.append_task_event(&id, AI_REVIEW_EVENT, &payload)
+                })
                 .await;
+            // 書けなければ「N 回目」は出さないまま（台帳を読み直すと、今の指摘に前の回数が付く）。
+            // 次の AI Review の結果か再起動で読み直す。
             if let Err(error) = written {
                 eprintln!("AI Review の結果を台帳に書けない: {error:#}");
                 return;
             }
-            // 書けてから起こす（先に起こすと未読に入らない）。Err = 窓が閉じた（起こす先が無い）。
+            // 書けてから起こす（先に起こすと未読に入らない）。「N 回目」は台帳を読み直す（足し算にしない —
+            // 書いた後・ここより前の描画で読んでいれば二重に数える）。Err = 窓が閉じた（起こす先が無い）。
             if let Err(error) = workspace.update(cx, |workspace, cx| {
+                workspace
+                    .chrome
+                    .ai_review_round_counts
+                    .remove(&SpaceId(task_id));
+                cx.notify();
                 workspace.request_captain_wake(&repository, cx);
             }) {
                 eprintln!("AI Review の結果の後に窓が無い: {error:#}");
@@ -924,6 +955,15 @@ impl Workspace {
         } else {
             i18n::t!("fleet.ai_review")
         };
+        // 走っている間は出さない（終わった回数なので、走っている回より 1 つ少なく読めてしまう）。
+        let round = self
+            .chrome
+            .ai_review_round_counts
+            .get(space)
+            .copied()
+            .flatten()
+            .filter(|count| *count > 0 && !running)
+            .map(|count| SharedString::from(i18n::t!("fleet.ai_review_round", "count" => count)));
         let findings = match state {
             Some(AiReviewState::Findings(reply)) => Some(SharedString::from(
                 i18n::t!("fleet.ai_review_open", "count" => count_findings(reply)),
@@ -935,7 +975,40 @@ impl Workspace {
             running,
             emphasized: self.ai_review_emphasized(space, phase),
             menu_tip: i18n::t!("fleet.ai_review_settings_title").into(),
+            round,
             findings,
+        }
+    }
+
+    /// review_ready / merge_ready の Task のうち、AI Review の回数をまだ読んでいない物を台帳から読む（描画の前・
+    /// Task ごとに 1 回。台帳に書いた後は [`Self::record_ai_review_result`] が外して読み直させる）。
+    pub(crate) fn load_ai_review_round_counts(&mut self) {
+        let missing: Vec<SpaceId> = self
+            .project_sessions
+            .projects
+            .iter()
+            .filter(|slot| {
+                !slot.task_space.is_integration()
+                    && matches!(
+                        slot.task_space.phase,
+                        TaskPhase::ReviewReady | TaskPhase::MergeReady
+                    )
+                    && !self.chrome.ai_review_round_counts.contains_key(&slot.task_space.id)
+            })
+            .map(|slot| slot.task_space.id.clone())
+            .collect();
+        for space in missing {
+            let count = match self.persistence.storage.as_ref() {
+                Some(storage) => match storage.count_task_events(space.as_str(), AI_REVIEW_EVENT) {
+                    Ok(count) => Some(count),
+                    Err(error) => {
+                        eprintln!("AI Review の回数を台帳から読めない: {error:#}");
+                        None
+                    }
+                },
+                None => Some(0),
+            };
+            self.chrome.ai_review_round_counts.insert(space, count);
         }
     }
 
@@ -1946,6 +2019,24 @@ mod tests {
         });
         let ledger = ai_review_events(&storage, &space);
         assert_eq!(ledger.len(), 1, "台帳に 1 行: {ledger:?}");
+        // 「N 回目」は台帳から数える（1 回目も同じ書き方で、指摘の前に出る）。読むのは review_ready / merge_ready の
+        // Task だけ（試験では担当を起こせず phase が動くので、ボタンの出る phase に戻してから読む）。
+        let round_label = |workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, _window, _cx| {
+                let index = workspace.session_index_for_space(&space).expect("Task");
+                workspace.project_sessions.projects[index].task_space.phase = TaskPhase::ReviewReady;
+                workspace.load_ai_review_round_counts();
+                workspace
+                    .ai_review_button(&space, TaskPhase::ReviewReady)
+                    .round
+                    .map(|label| label.to_string())
+            })
+        };
+        let first = round_label(&workspace, cx).expect("1 回目が出る");
+        assert!(
+            matches_template(&first, "fleet.ai_review_round") && first.contains('1'),
+            "{first}"
+        );
         assert!(
             ledger[0].contains("\"changes\"") && ledger[0].contains("\"findings\":2"),
             "{ledger:?}"
@@ -1969,9 +2060,34 @@ mod tests {
             ));
         });
         assert_eq!(ai_review_events(&storage, &space).len(), 1);
+        assert_eq!(round_label(&workspace, cx), Some(first.clone()), "聞き返しは数えない");
 
         // LGTM: 指摘なしを担当へ返し（一言報告を頼む）、台帳にもう 1 行。カードの指摘は消える。
-        conclude(&workspace, &space, false, "問題なし\nVERDICT: LGTM", cx);
+        // 台帳に書き終える前（背景の書き込みがまだ）に描いても、前の回数（1 回目）は出さない。
+        workspace.update_in(cx, |workspace, _window, cx| {
+            workspace
+                .chrome
+                .ai_reviews
+                .insert(space.clone(), AiReviewState::Running);
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.conclude_ai_review(
+                index,
+                space.clone(),
+                false,
+                "AI Review（Codex）",
+                "問題なし\nVERDICT: LGTM".to_string(),
+                cx,
+            );
+            workspace.load_ai_review_round_counts();
+            assert!(
+                workspace
+                    .ai_review_button(&space, TaskPhase::ReviewReady)
+                    .round
+                    .is_none(),
+                "書き終えるまで回数を出さない"
+            );
+        });
+        cx.run_until_parked();
         workspace.update_in(cx, |workspace, _window, cx| {
             assert!(workspace.chrome.ai_reviews.get(&space).is_none());
             let sent = owner_prompts(workspace, &space, cx);
@@ -1984,6 +2100,25 @@ mod tests {
         let ledger = ai_review_events(&storage, &space);
         assert_eq!(ledger.len(), 2, "{ledger:?}");
         assert!(ledger[1].contains("\"lgtm\""), "{ledger:?}");
+        let second = round_label(&workspace, cx).expect("指摘が無くても回数は出る");
+        assert!(
+            matches_template(&second, "fleet.ai_review_round") && second.contains('2'),
+            "再レビューも 1 回: {second}"
+        );
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            workspace
+                .chrome
+                .ai_reviews
+                .insert(space.clone(), AiReviewState::Running);
+            assert!(
+                workspace
+                    .ai_review_button(&space, TaskPhase::ReviewReady)
+                    .round
+                    .is_none(),
+                "走っている間は出さない（終わった回数と食い違う）"
+            );
+            workspace.chrome.ai_reviews.remove(&space);
+        });
 
         // オレンジの強調: 衝突を確かめて merge_ready に進んでも、AI Review がまだ見ていなければ目立ったまま。
         // レビュー担当の返事が届いた所は、席のスレッドに返事を足してからターンの終わりを流して作る。
@@ -2085,6 +2220,33 @@ mod tests {
             workspace.note_task_turn_started(index);
             assert!(workspace.ai_review_emphasized(&space, TaskPhase::MergeReady));
         });
+
+        // 台帳に書けなかった回: 今の指摘に前の回数を付けない。次に書けた回は台帳の数（前の回数 + 1）。
+        let before = ai_review_events(&storage, &space).len();
+        assert!(before >= 1);
+        workspace.update(cx, |workspace, _| {
+            workspace.chrome.fail_ai_review_ledger_writes = true;
+        });
+        conclude(&workspace, &space, false, CHANGES_REPLY, cx);
+        assert_eq!(ai_review_events(&storage, &space).len(), before, "書けていない");
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            // ボタンの出る phase に戻してから読む（round_label と同じ）。
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.project_sessions.projects[index].task_space.phase = TaskPhase::ReviewReady;
+            workspace.load_ai_review_round_counts();
+            let button = workspace.ai_review_button(&space, TaskPhase::ReviewReady);
+            assert!(button.findings.is_some(), "指摘は出る");
+            assert!(button.round.is_none(), "前の回数を付けない: {:?}", button.round);
+            workspace.chrome.fail_ai_review_ledger_writes = false;
+        });
+        conclude(&workspace, &space, false, CHANGES_REPLY, cx);
+        let third = round_label(&workspace, cx).expect("書けたら出る");
+        assert_eq!(ai_review_events(&storage, &space).len(), before + 1);
+        assert!(
+            matches_template(&third, "fleet.ai_review_round")
+                && third.contains(&(before + 1).to_string()),
+            "{third}"
+        );
         std::fs::remove_dir_all(&base).ok();
     }
 
