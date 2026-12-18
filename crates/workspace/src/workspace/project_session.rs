@@ -949,8 +949,11 @@ impl Workspace {
                 review_backlog: HashMap::new(),
                 task_owner_threads: HashMap::new(),
                 ai_review_loops: HashMap::new(),
+                ai_review_round_counts: HashMap::new(),
                 #[cfg(test)]
                 fail_task_owner_reads: false,
+                #[cfg(test)]
+                fail_ai_review_ledger_writes: false,
                 ai_review_unrelated_prompts: std::collections::HashSet::new(),
                 ai_review_popover: None,
                 task_creations: Vec::new(),

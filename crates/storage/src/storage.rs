@@ -1361,6 +1361,31 @@ impl Storage {
         })
     }
 
+    /// その Task の台帳の、`kind` の出来事の数（payload は読まない・AI Review の「N 回目」）。
+    pub fn count_task_events(&self, task_id: &str, kind: &str) -> Result<usize> {
+        let (task_id, kind) = (task_id.to_string(), kind.to_string());
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                let mut rows = conn
+                    .query(
+                        "SELECT COUNT(*) FROM task_events WHERE task_id = ?1 AND kind = ?2",
+                        (task_id.as_str(), kind.as_str()),
+                    )
+                    .await
+                    .context("task_events の件数の読み出しに失敗")?;
+                let count = match rows
+                    .next()
+                    .await
+                    .context("task_events 件数行の取得に失敗")?
+                {
+                    Some(row) => row.get_value(0)?.as_integer().copied().unwrap_or(0),
+                    None => 0,
+                };
+                usize::try_from(count).context("task_events の件数が負")
+            })
+        })
+    }
+
     // ── 範囲外の指摘の置き場（FLEET-V2 §4.6） ──
 
     /// 置き場へ足す。同じ Task の同じ要点（[`backlog_point_key`]・状態を問わない）が既にあれば足さない。
@@ -5709,6 +5734,29 @@ mod tests {
             parent_of(&storage, "space-api-tests").as_deref(),
             Some("space-api")
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 台帳の件数は Task と種類で絞って数える（ほかの Task・ほかの種類は数えない）。
+    #[test]
+    fn task_events_are_counted_by_task_and_kind() {
+        let path = temp_db("count-events");
+        let _ = std::fs::remove_file(&path);
+        let storage = Storage::open(&path).unwrap();
+        assert_eq!(storage.count_task_events("space-a", "ai_review").unwrap(), 0);
+        for (task, kind) in [
+            ("space-a", "ai_review_started"),
+            ("space-a", "ai_review"),
+            ("space-b", "ai_review"),
+            ("space-a", "phase_changed"),
+            ("space-a", "ai_review"),
+            ("space-a", "ai_review"),
+        ] {
+            storage.append_task_event(task, kind, "{}").unwrap();
+        }
+        assert_eq!(storage.count_task_events("space-a", "ai_review").unwrap(), 3);
+        assert_eq!(storage.count_task_events("space-b", "ai_review").unwrap(), 1);
+        assert_eq!(storage.count_task_events("space-a", "ai_review_started").unwrap(), 1);
         let _ = std::fs::remove_file(&path);
     }
 

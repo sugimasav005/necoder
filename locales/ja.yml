@@ -697,6 +697,7 @@ fleet:
   ai_review_thread: "AI Review"
   ai_review_thread_named: "%{name}（%{who}）"
   ai_review_open: "指摘 %{count} 件 · 開く"
+  ai_review_round: "%{count} 回目"
   ai_review_settings_title: "AI Review の設定"
   ai_review_role_code: "コードレビュー"
   ai_review_agent: "エージェント"

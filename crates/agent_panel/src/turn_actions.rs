@@ -33,7 +33,7 @@ pub struct TurnActions {
     pub next: NextButton,
 }
 
-/// `AI Review │ ▾` と、指摘がある時の「指摘 N 件 · 開く」。
+/// `AI Review │ ▾` と、その Task の何回目か（「N 回目」）と、指摘がある時の「指摘 N 件 · 開く」。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReviewButton {
     pub label: SharedString,
@@ -43,6 +43,8 @@ pub struct ReviewButton {
     pub emphasized: bool,
     /// ▾ のツールチップ。
     pub menu_tip: SharedString,
+    /// 「N 回目」= その Task で終わった AI Review の回数（無ければ出さない・押せない）。
+    pub round: Option<SharedString>,
     /// 「指摘 N 件 · 開く」（無ければ出さない）。
     pub findings: Option<SharedString>,
 }
@@ -97,20 +99,27 @@ impl TurnActions {
             .flex()
             .items_center()
             // 会話の幅は狭くもなる（Editor の右のドック・2〜3 列のカード）ので、入りきらなければ折り返す。
+            // 見出し（狭いカード）も同じで、右寄せのまま折り返す（UI-SPEC の Task カード）。
+            .min_w_0()
+            .flex_wrap()
             .map(|row| {
                 if conversation {
-                    row.w_full().min_w_0().flex_wrap().gap(px(8.))
+                    row.w_full().gap(px(8.))
                 } else {
-                    row.flex_none().gap(px(7.))
+                    row.max_w_full().justify_end().gap(px(7.))
                 }
             })
             .child(
                 div()
-                    .flex_none()
                     .flex()
                     .items_center()
+                    // AI Review・N 回目・指摘の塊も、狭ければ塊の中で折り返す（見出しは右寄せ）。
+                    .min_w_0()
+                    .flex_wrap()
+                    .when(!conversation, |group| group.justify_end())
                     .gap(px(if conversation { 8. } else { 6. }))
                     .child(self.render_review(place, key, theme, on_press.clone()))
+                    .children(self.render_round(place, key, theme))
                     .children(self.render_findings(place, key, theme, on_press)),
             )
             .child(next)
@@ -200,6 +209,28 @@ impl TurnActions {
                     }),
             )
             .into_any_element()
+    }
+
+    /// 「N 回目」（fg2・押せない）。指摘の前に置く — 往復の何回目の指摘かが並びで読める。
+    fn render_round(
+        &self,
+        place: TurnActionsPlace,
+        key: usize,
+        theme: &Theme,
+    ) -> Option<gpui::AnyElement> {
+        let label = self.review.round.clone()?;
+        let conversation = place == TurnActionsPlace::Conversation;
+        Some(
+            div()
+                .debug_selector(move || selector(place, "round", key))
+                .flex_none()
+                .when(conversation, |text| text.h(px(26.)).flex().items_center())
+                .whitespace_nowrap()
+                .text_size(px(if conversation { 12. } else { 10. }))
+                .text_color(theme.fg2)
+                .child(label)
+                .into_any_element(),
+        )
     }
 
     fn render_findings(
@@ -378,6 +409,7 @@ mod tests {
                 running: false,
                 emphasized: true,
                 menu_tip: "設定".into(),
+                round: None,
                 findings: None,
             },
             next: NextButton {
@@ -613,19 +645,83 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// 狭い幅では折り返して、どのボタンもパネルの中に収まる。
+    /// カードの見出しの置き方（`fleet_stage.rs` の `render_task_header` の右側の塊と同じ）で、幅 `width` の中に描く。
+    struct HeaderProbe {
+        actions: TurnActions,
+        width: f32,
+    }
+
+    impl Render for HeaderProbe {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(self.width)).flex().child(
+                div()
+                    .ml_auto()
+                    .min_w_0()
+                    .max_w_full()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .items_center()
+                    .child(self.actions.render(
+                        TurnActionsPlace::Header,
+                        1,
+                        &Theme::dark(),
+                        |_, _, _| {},
+                    )),
+            )
+        }
+    }
+
+    /// 見出しでも、回数と指摘のある塊が狭いカードの幅に収まる（右寄せのまま折り返す）。
+    #[gpui::test]
+    fn header_buttons_wrap_inside_a_narrow_card(cx: &mut gpui::TestAppContext) {
+        let (path, panel, cx) = resting_panel("header", 1, cx);
+        let mut header = panel.read_with(cx, |panel, _| actions(panel, "Have the agent fix conflicts"));
+        header.review.round = Some("Round 12".into());
+        header.review.findings = Some("12 finding(s) · Open".into());
+        // 200 = どのボタン 1 つよりは広く、AI Review・回数・指摘の塊のままでは入らない幅。
+        for width in [400., 200.] {
+            let (_probe, cx) = cx.add_window_view(|_, _| HeaderProbe {
+                actions: header.clone(),
+                width,
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            for part in ["review", "review-menu", "round", "findings", "next"] {
+                let name = selector(TurnActionsPlace::Header, part, 1);
+                let button = cx
+                    .debug_bounds(Box::leak(name.into_boxed_str()))
+                    .expect("ボタン");
+                assert!(
+                    button.left() >= px(0.) && button.right() <= px(width),
+                    "見出しの {part} が幅 {width} からはみ出す: {button:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 狭い幅では折り返して、どのボタンもパネルの中に収まる。「N 回目」は ▾ の右・指摘の前に並ぶ。
     #[gpui::test]
     fn buttons_wrap_inside_a_narrow_panel(cx: &mut gpui::TestAppContext) {
         let (path, panel, cx) = resting_panel("narrow", 2, cx);
         panel.update(cx, |panel, cx| {
             let mut actions = actions(panel, "Have the agent fix conflicts");
+            actions.review.round = Some("Round 12".into());
             actions.review.findings = Some("12 finding(s) · Open".into());
             panel.set_turn_actions(Some(actions), cx);
         });
         let wide = bounds(&panel, "next", cx).expect("次へ");
+        let menu = bounds(&panel, "review-menu", cx).expect("▾");
+        let round = bounds(&panel, "round", cx).expect("N 回目");
+        let findings = bounds(&panel, "findings", cx).expect("指摘");
+        assert!(
+            menu.right() <= round.left() && round.right() <= findings.left(),
+            "▾ → N 回目 → 指摘 の順: {menu:?} {round:?} {findings:?}"
+        );
         for width in [600., 400., 320.] {
             cx.simulate_resize(gpui::size(px(width), px(700.)));
-            for part in ["review", "review-menu", "findings", "next"] {
+            for part in ["review", "review-menu", "round", "findings", "next"] {
                 let button = bounds(&panel, part, cx).expect("ボタン");
                 assert!(
                     button.left() >= px(0.) && button.right() <= px(width),

@@ -924,6 +924,14 @@ impl Workspace {
                 }
                 cx.notify();
             }
+            // 選択中の Task の AI Review の回数（「N 回目」）を仕込む。`ai-review-round:<N>`（台帳には書かない）。
+            "ai-review-round" => {
+                let index = self.project_sessions.active;
+                let space = self.project_sessions.projects[index].task_space.id.clone();
+                let count = argument.parse::<usize>().unwrap_or(1);
+                self.chrome.ai_review_round_counts.insert(space, Some(count));
+                cx.notify();
+            }
             // 「指摘 N 件 · 開く」を押す（レビュー担当のスレッドを前面に）。
             "ai-review-open" => {
                 let index = self.project_sessions.active;
