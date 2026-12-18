@@ -484,9 +484,17 @@ impl Workspace {
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string);
                 // AI Review の往復中の Task には Captain から起こさせない（人間と担当で進める・FLEET-V2 §4.6）。
+                // レビュー待ち・統合待ちの Task にも足させない（レビューは人間が AI Review で回す）。
                 let captain = from_captain(&params);
                 if captain {
-                    if let Some(reason) = self.captain_tool_refusal(&task_id) {
+                    let open_phase = self
+                        .session_index_by_task(&task_id)
+                        .map(|index| self.project_sessions.projects[index].task_space.phase);
+                    let refusal = match open_phase {
+                        Some(phase) => self.captain_spawn_refusal(&task_id, phase),
+                        None => self.captain_tool_refusal(&task_id),
+                    };
+                    if let Some(reason) = refusal {
                         let _ = respond.send(err(reason));
                         return;
                     }
@@ -518,8 +526,11 @@ impl Workspace {
                         Ok(Some(record)) => workspace
                             .update(cx, |workspace, cx| {
                                 // 読んでいる間に往復が始まっていたら起こさない（最初の判定だけでは足りない）。
+                                // 開いていない Task の phase は台帳の物で見る。
                                 if captain {
-                                    if let Some(reason) = workspace.captain_tool_refusal(&record.id) {
+                                    if let Some(reason) =
+                                        workspace.captain_spawn_refusal(&record.id, record.phase)
+                                    {
                                         return err(reason);
                                     }
                                 }

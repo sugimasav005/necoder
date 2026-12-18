@@ -2224,18 +2224,15 @@ mod tests {
         let panel = workspace.update(cx, |workspace, _| task_panel(workspace, &space));
         let owner = panel.read_with(cx, |panel, _| panel.thread_position(&owner_id).expect("担当"));
 
-        // 1. 担当の review_ready（往復の前）。
+        // 1. 作業中の Task に Captain が fleet_spawn_agent（作業中なので通る）。選択中のタブは担当のまま。
         workspace.update(cx, |workspace, cx| {
             let index = workspace.session_index_for_space(&space).expect("Task");
-            workspace.transition_task_space(index, TaskPhase::ReviewReady, "turn_completed", None, cx);
+            workspace.transition_task_space(index, TaskPhase::Working, "turn_started", None, cx);
         });
-        cx.run_until_parked();
-
-        // 2. Captain が fleet_spawn_agent（往復の前なので通る）。選択中のタブは担当のまま。
         let spawned = ipc(
             &workspace,
             "spawn_agent",
-            serde_json::json!({ "task_id": space.as_str(), "prompt": "再レビューして", "captain": true }),
+            serde_json::json!({ "task_id": space.as_str(), "prompt": "テストを書いて", "captain": true }),
             cx,
         );
         assert_eq!(spawned["ok"], true, "{spawned}");
@@ -2243,8 +2240,29 @@ mod tests {
         panel.read_with(cx, |panel, _| {
             assert_ne!(helper, owner, "担当とは別のスレッド");
             assert_eq!(panel.active_thread(), owner, "fleet_spawn_agent は選択中のタブを変えない");
-            assert!(received(panel, helper, "再レビューして"));
+            assert!(received(panel, helper, "テストを書いて"));
         });
+
+        // 2. 担当の review_ready（往復の前）。R-039 の 1 本目と同じく、ここで Captain がレビュー用のスレッドを
+        // 起こそうとしても断る（AI Review を押す前でも）。
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.transition_task_space(index, TaskPhase::ReviewReady, "turn_completed", None, cx);
+        });
+        cx.run_until_parked();
+        let threads = panel.read_with(cx, |panel, _| panel.thread_count());
+        let review_spawn = ipc(
+            &workspace,
+            "spawn_agent",
+            serde_json::json!({ "task_id": space.as_str(), "prompt": "再レビューして", "captain": true }),
+            cx,
+        );
+        assert_eq!(review_spawn["ok"], false, "{review_spawn}");
+        assert!(
+            matches_template(review_spawn["error"].as_str().expect("理由"), "ipc.err_review_ready_spawn"),
+            "{review_spawn}"
+        );
+        panel.read_with(cx, |panel, _| assert_eq!(panel.thread_count(), threads, "断ったら起こさない"));
         workspace.read_with(cx, |workspace, _| {
             assert_eq!(workspace.known_task_owner(&space), Some(owner_id.as_str()), "起こしたスレッドは担当にならない");
         });
@@ -2525,7 +2543,7 @@ mod tests {
                 branch: Some("task/later".into()),
                 title: "後の Task".into(),
                 kind: SpaceKind::Task,
-                phase: TaskPhase::ReviewReady,
+                phase: TaskPhase::Working,
                 base_oid: None,
                 head_oid: None,
                 result_summary: None,
@@ -2554,6 +2572,86 @@ mod tests {
         );
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.session_index_by_task(&id).is_none(), "断ったら開かない");
+        });
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// AI Review を一度も押していなくても、レビュー待ち・統合待ち（review_ready / merge_ready）の Task への Captain の
+    /// `fleet_spawn_agent` は理由つきで断る（開いている Task は今の phase・開いていない Task は台帳の phase）。
+    /// working・changes_requested・blocked へは通す。印の無い人間の CLI は phase によらず通す。
+    #[gpui::test]
+    fn the_captain_adds_no_agent_to_a_task_waiting_for_review(cx: &mut gpui::TestAppContext) {
+        let Some((base, storage, workspace, cx, space)) = owner_fixture("review_ready_spawn", cx) else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.spawn_task_owner(index, None, Some("境界を直して".to_string()), cx);
+        });
+        cx.run_until_parked();
+        let spawn = |workspace: &Entity<Workspace>, task_id: &str, captain: bool, cx: &mut gpui::VisualTestContext| {
+            ipc(
+                workspace,
+                "spawn_agent",
+                serde_json::json!({ "task_id": task_id, "captain": captain }),
+                cx,
+            )
+        };
+        let set_phase = |workspace: &Entity<Workspace>, phase: TaskPhase, cx: &mut gpui::VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let index = workspace.session_index_for_space(&space).expect("Task");
+                workspace.transition_task_space(index, phase, "turn_completed", None, cx);
+            });
+            cx.run_until_parked();
+        };
+        for phase in [TaskPhase::ReviewReady, TaskPhase::MergeReady] {
+            set_phase(&workspace, phase, cx);
+            let refused = spawn(&workspace, space.as_str(), true, cx);
+            assert_eq!(refused["ok"], false, "{phase:?}: {refused}");
+            let reason = refused["error"].as_str().expect("理由");
+            assert!(
+                reason.contains(space.as_str()) && matches_template(reason, "ipc.err_review_ready_spawn"),
+                "{reason}"
+            );
+            let human = spawn(&workspace, space.as_str(), false, cx);
+            assert_eq!(human["ok"], true, "人間の CLI は通す: {human}");
+        }
+        for phase in [TaskPhase::Working, TaskPhase::ChangesRequested, TaskPhase::Blocked] {
+            set_phase(&workspace, phase, cx);
+            let passed = spawn(&workspace, space.as_str(), true, cx);
+            assert_eq!(passed["ok"], true, "{phase:?}: {passed}");
+        }
+        // 開いていない Task は台帳の phase で見る。
+        let repository = workspace.read_with(cx, |workspace, _| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.project_sessions.projects[index].repository_key().to_string()
+        });
+        storage
+            .upsert_task_space(&storage::TaskSpaceRecord {
+                id: "space-waiting".into(),
+                repository_id: repository,
+                root: base.join("repo-worktrees/waiting"),
+                branch: Some("task/waiting".into()),
+                title: "レビュー待ちの閉じた Task".into(),
+                kind: SpaceKind::Task,
+                phase: TaskPhase::ReviewReady,
+                base_oid: None,
+                head_oid: None,
+                result_summary: None,
+                depends_on: Vec::new(),
+                parent: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .expect("台帳に書ける");
+        let closed = spawn(&workspace, "space-waiting", true, cx);
+        assert_eq!(closed["ok"], false, "{closed}");
+        assert!(
+            matches_template(closed["error"].as_str().expect("理由"), "ipc.err_review_ready_spawn"),
+            "{closed}"
+        );
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.session_index_by_task("space-waiting").is_none(), "断ったら開かない");
         });
         std::fs::remove_dir_all(&base).ok();
     }

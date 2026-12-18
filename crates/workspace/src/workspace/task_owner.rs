@@ -250,6 +250,23 @@ impl Workspace {
             .then(|| i18n::t!("ipc.err_ai_review_loop", "id" => task_id))
     }
 
+    /// Captain の `fleet_spawn_agent` を断る理由（§4.6）: AI Review の往復中か、Task がレビュー待ち・統合待ち
+    /// （review_ready / merge_ready）。レビューは人間が AI Review で回すので、その段の Task に担当を足させない
+    /// （R-039 の 1 本目は、AI Review を押す前の review_ready で Captain が起こしたレビュー用のスレッドだった）。
+    /// working・changes_requested（競合の解消など）・blocked などへは通す。`phase` は開いていれば今の phase、
+    /// 開いていなければ台帳の phase。
+    pub(crate) fn captain_spawn_refusal(
+        &mut self,
+        task_id: &str,
+        phase: TaskPhase,
+    ) -> Option<String> {
+        self.captain_tool_refusal(task_id).or_else(|| {
+            matches!(phase, TaskPhase::ReviewReady | TaskPhase::MergeReady).then(|| {
+                i18n::t!("ipc.err_review_ready_spawn", "id" => task_id, "phase" => phase.as_str())
+            })
+        })
+    }
+
     /// 台帳の 1 件が Captain を**起こさない**物か（台帳と次の wake の同乗には残る・§4.6）: AI Review の開始は
     /// いつも。往復中の Task の review_ready と `ai_review` も。
     pub(crate) fn is_quiet_for_captain(&mut self, event: &storage::TaskEventRecord) -> bool {

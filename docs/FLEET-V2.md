@@ -497,6 +497,14 @@ Captain が起こした 2 本目のスレッドへ届いた。原因は 3 つ:
   - その Task への Captain の `fleet_send` / `fleet_spawn_agent` を necoder が断る（理由を返す: 「AI Review の往復中。人間と担当で進める」）
   - その Task の review_ready と `ai_review` では Captain を**起こさない**（台帳には今までどおり残す。統合・失敗・blocked では今までどおり起こす）
   - 人間が Captain に頼んでその Task に送らせたい時の例外は作らない（人間は担当のスレッドへ直接書く）
+- **レビュー待ち・統合待ちの Task に Captain は担当を足さない**（*2026-12-18 追加*・往復の外でも常に）: R-039 の 1 本目は、
+  AI Review を押す前の review_ready で Captain が起こしたレビュー用のスレッドだった。往復中だけ外すのでは塞がらないので、
+  phase が review_ready / merge_ready の Task への Captain の `fleet_spawn_agent` を necoder が理由つきで断る（開いている Task は
+  今の phase・開いていない Task は台帳の phase）。working・changes_requested（競合の解消など）・blocked などへは今までどおり通す。
+  役割文にも「review_ready でもレビュー用のスレッドを起こさない・担当にレビューや再レビューを頼む `fleet_send` もしない・してよいのは
+  `fleet_review_task` で radar を確かめて提案するまで」を常に効く決まりとして書く。`fleet_send` は phase では断らない（往復の外の
+  追撃は采配の本分。レビューを頼む文かは necoder には見分けられないので役割文に任せる）。用途の記録（Captain が起こしたスレッドを
+  DB に残す）で断る案は、指摘 5 と同じ設計が要るので見送った（phase で足り、往復の前後でも同じ形で効く）
 - **AI Review の開始も台帳に残す**（`ai_review_started`・payload = `reviewer`）。Captain は起こさない（`fleet events` と次の wake の同乗で読める）
 - **役割文**（`captain.role`）に足す: AI Review と再レビューは人間がボタンで回す・Captain はレビュー担当を起こさない・担当が人間に尋ねて
   いる問い（「〜してよいですか？」）には答えない・往復中の Task は necoder が道具を断る
@@ -558,7 +566,7 @@ MCP だけを持たせた Captain は 3 回とも道具だけで Task を切り�
 | 操作 | Captain | 人間 | 備考 |
 |---|---|---|---|
 | Task を切る | **提案のみ**（`fleet_propose_tasks`） | ○（＋ Task） | ブランチと worktree は人間が承認した分だけ necoder が切る（§5.5）。承認で作られた Task は `⚑` 帰属 |
-| 既存 Task にエージェントを起こす（`fleet_spawn_agent`） | ○（確認なし） | ○ | worktree もビルドも増えないので自由。*2026-12-18*: 選択中のタブを変えない・起こしたスレッドは担当にならない・AI Review の往復中の Task には断る（§4.6） |
+| 既存 Task にエージェントを起こす（`fleet_spawn_agent`） | ○（確認なし。review_ready / merge_ready の Task には断る） | ○ | worktree もビルドも増えないので自由。*2026-12-18*: 選択中のタブを変えない・起こしたスレッドは担当にならない・AI Review の往復中とレビュー待ち・統合待ちの Task には断る（§4.6） |
 | Task に追撃する（`fleet_send`） | ○（確認なし） | ○（介入・§5.4） | *2026-12-18*: 宛先は担当のスレッド（選択中のタブではない）・AI Review の往復中の Task には断る（§4.6） |
 | 依存を宣言（`fleet_set_depends`） | ○ | ○ | |
 | 待つ（`fleet_wait_task`） | **×** | | 席を塞ぐ。結果は知らせで届く（§5.3） |

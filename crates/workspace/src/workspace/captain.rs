@@ -890,8 +890,10 @@ mod tests {
     #[test]
     fn role_keeps_the_captain_out_of_the_ai_review_loop_in_every_locale() {
         let rules: &[(&str, &[&str])] = &[
-            ("ja", &["AI Review と再レビューは人間がボタンで回す", "レビュー担当を起こさない", "人間に尋ねている問い", "necoder が断る", "ai_review_started"]),
-            ("en", &["run by the human with the button", "Never start a reviewer yourself", "the owner is asking the human", "necoder refuses", "ai_review_started"]),
+            ("ja", &["AI Review と再レビューは人間がボタンで回す", "レビュー担当を起こさない", "人間に尋ねている問い", "necoder が断る", "ai_review_started",
+                     "常に効く決まり", "review_ready の知らせを受けても、レビュー用のスレッドを起こさない", "レビューや再レビューを頼む fleet_send もしない", "fleet_review_task で radar を確かめて提案するまで"]),
+            ("en", &["run by the human with the button", "Never start a reviewer yourself", "the owner is asking the human", "necoder refuses", "ai_review_started",
+                     "This rule always applies", "do not start a thread to review it", "do not use fleet_send to ask the owner for a review", "check the radar with fleet_review_task and propose"]),
         ];
         let locales = i18n::available_locales();
         assert_eq!(locales.len(), rules.len(), "ロケールを足したらここにも足す: {locales:?}");
@@ -904,7 +906,7 @@ mod tests {
             for phrase in *phrases {
                 assert!(role.contains(phrase), "{locale}: {phrase} が無い\n{role}");
             }
-            for key in ["captain.line_ai_review_started", "ipc.err_ai_review_loop", "ipc.err_no_owner_thread"] {
+            for key in ["captain.line_ai_review_started", "ipc.err_ai_review_loop", "ipc.err_no_owner_thread", "ipc.err_review_ready_spawn"] {
                 assert!(i18n::translate_in(locale, key).is_some(), "{locale}: {key}");
             }
         }

@@ -4910,3 +4910,9 @@
   - 開いていない Task を GUI 経由の CLI で統合しても、覚えていた往復が残り Captain を断り続けた → 同じ分岐で消す
   - 開いていない Task への spawn が台帳を読む間に始まった往復をすり抜けた → 読んだ後に確かめ直す
   - 見送り: 記録の無い古い Task に普通のスレッドが無い時、Captain の起こしたスレッドが担当に決まりうる件（用途を DB に残す設計が要る・FLEET-V2 §4.6 の後回し）
+- 追記（同日・人間の追加の依頼・Captain 経由）: レビュー待ちの Task に Captain がレビュー用のスレッドを起こす道を、往復の外でも塞いだ（R-039 の 1 本目は AI Review を押す前の review_ready だった）
+  - phase が review_ready / merge_ready の Task への Captain の `fleet_spawn_agent` を `ipc.err_review_ready_spawn` で断る（`captain_spawn_refusal`。往復中の理由が先）。開いている Task は今の phase、開いていない Task は台帳を読んだ後の phase で見る。working・changes_requested・blocked は通す。印の無い人間の CLI は通す
+  - 役割文（ja / en）に、往復中に限らず常に効く決まりとして「review_ready でもレビュー用のスレッドを起こさない・担当にレビューや再レビューを頼む fleet_send もしない・してよいのは fleet_review_task で radar を確かめて提案するまで」を足した
+  - `fleet_send` は phase では断らない（レビューを頼む文かを necoder は見分けられない・往復の外の追撃は采配の本分）。用途の記録で断る案は指摘 5 と同じ DB の設計が要るので見送った
+  - R-039 の試験は、Captain のスレッドを作業中に起こす形に組み替え、review_ready の後の spawn が断られることを足した。直し（phase で断る・merge_ready・開いていない Task の台帳の phase・役割文）を 1 つずつ外して落ちることを確かめた
+  - 既知の不安定な試験 `approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it` は全体の実行で 2 回とも落ち（「not deterministic」）、単独で 3 回通った
