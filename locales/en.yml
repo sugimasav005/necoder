@@ -200,6 +200,13 @@ agent:
   elicitation_custom_multi: Type your own answer (added to your picks)
   subagent_steps: "Subagent · %{count} steps"
   code_show_more: "… show %{n} more lines"
+  reply_recommend_approve: Approve recommendation
+  reply_recommend_tip: Tell this thread to go ahead with its recommendation
+  reply_recommend_message: "Go ahead with your recommendation.\n> %{recommendation}"
+  reply_choices_approve: Approve
+  reply_choices_pick_first: Pick an option first
+  reply_choices_tip: Send the options you picked to this thread
+  reply_choices_message: "Go ahead with the following:\n%{choices}"
   code_collapse: Collapse code
   code_streaming_more: "… streaming (%{n} lines)"
   hint_submit_enter: "%{send} send / %{newline} newline"
