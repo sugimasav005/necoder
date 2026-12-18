@@ -886,6 +886,12 @@ impl Workspace {
                     let _ = respond.send(err(i18n::t!("ipc.err_no_storage")));
                     return;
                 };
+                // 行の素にした範囲外の指摘（FLEET-V2 §4.6・MCP が確かめて添えてくる）。案を置けてから `proposed` にする。
+                let backlog_ids: Vec<i64> = params
+                    .get("backlog_ids")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|values| values.iter().filter_map(serde_json::Value::as_i64).collect())
+                    .unwrap_or_default();
                 let record = storage::CaptainProposalRecord {
                     id: crate::workspace::new_proposal_id(),
                     repository_id: self.project_sessions.projects[integration]
@@ -906,14 +912,32 @@ impl Workspace {
                     let stored = record.clone();
                     let saved = cx
                         .background_executor()
-                        .spawn(async move { storage.insert_captain_proposal(&stored) })
+                        .spawn(async move {
+                            storage.insert_captain_proposal(&stored)?;
+                            // 案はもう置いた。印を付けられなくても案は断らない（断ると Captain が同じ案を出し直す）。
+                            let proposed = storage
+                                .resolve_review_backlog(
+                                    &stored.repository_id,
+                                    &backlog_ids,
+                                    storage::BacklogStatus::Proposed,
+                                )
+                                .unwrap_or_else(|error| {
+                                    eprintln!("範囲外の指摘に提案の印を付けられない: {error:#}");
+                                    Vec::new()
+                                });
+                            anyhow::Ok(proposed)
+                        })
                         .await;
                     let response = match saved {
                         Err(error) => err(format!("{error:#}")),
-                        Ok(()) => {
+                        Ok(proposed) => {
                             let id = record.id.clone();
                             let rows = tasks.len();
+                            let repository = record.repository_id.clone();
                             let _ = workspace.update(cx, |workspace, cx| {
+                                if !proposed.is_empty() {
+                                    workspace.refresh_review_backlog(&repository);
+                                }
                                 workspace.add_captain_proposal(
                                     super::captain_proposals::CaptainProposal {
                                         selected: vec![true; tasks.len()],
@@ -927,6 +951,7 @@ impl Workspace {
                                 "proposal_id": id,
                                 "status": "pending",
                                 "rows": rows,
+                                "backlog_proposed": proposed,
                                 "message": i18n::t!("captain.proposal_pending_reply"),
                             }))
                         }
@@ -966,6 +991,23 @@ impl Workspace {
                     },
                     cx,
                 );
+            }
+            // 範囲外の指摘の置き場（FLEET-V2 §4.6・Captain の `fleet_backlog`）。open の物だけ。
+            "backlog" => {
+                let repository = params
+                    .get("repository")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                self.respond_from_storage(respond, move |storage| {
+                    Ok(serde_json::Value::Array(
+                        storage
+                            .load_review_backlog(&repository, Some(storage::BacklogStatus::Open))?
+                            .iter()
+                            .map(crate::workspace::backlog_json)
+                            .collect(),
+                    ))
+                }, cx);
             }
             "events" => {
                 let since = params

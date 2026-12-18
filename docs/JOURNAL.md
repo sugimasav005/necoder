@@ -4916,3 +4916,28 @@
   - `fleet_send` は phase では断らない（レビューを頼む文かを necoder は見分けられない・往復の外の追撃は采配の本分）。用途の記録で断る案は指摘 5 と同じ DB の設計が要るので見送った
   - R-039 の試験は、Captain のスレッドを作業中に起こす形に組み替え、review_ready の後の spawn が断られることを足した。直し（phase で断る・merge_ready・開いていない Task の台帳の phase・役割文）を 1 つずつ外して落ちることを確かめた
   - 既知の不安定な試験 `approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it` は全体の実行で 2 回とも落ち（「not deterministic」）、単独で 3 回通った
+
+## 2026-12-18 — AI Review の範囲外の指摘を置き場に蓄え、Captain の提案の素にする（FLEET-V2 §4.6 の後半）
+- やったこと: 担当へ渡す文（`fleet.ai_review_handoff_changes`）を「直すべき（範囲内）／妥当だが範囲外／不要」の 3 分類にし、範囲外は
+  `%{heading}`（`fleet.ai_review_backlog_heading`）の行に 1 件 1 行で書かせる。新しい `workspace/review_backlog.rs` が担当の判定（`absorb` が
+  新しく入れた判定だけ）から見出しの行を拾い、DB の新しい表 `review_backlog` へ（同じ Task の同じ要点は状態を問わず 1 件）。次の AI Review の
+  依頼に「範囲外として見送り済み」を経緯の後に足す。Captain へ届ける時に integrated の Task の `open` の件数を読み、integrated の行の直後に
+  1 行（0 件なら無し）。Captain 版の MCP に `fleet_backlog`（席だけ・`open` だけ・GUI が DB を握っていれば IPC `backlog`）、
+  `fleet_propose_tasks` の行に `backlog_ids`（案を置けた後に `proposed`）。役割文に読み方を足した。人間の「不要」の操作
+  （`dismiss_review_backlog`）と窓の一覧の素（`refresh_review_backlog` / `open_review_backlog`）まで作った
+- 一覧の画面: UI-SPEC §11 のブリッジに案（トグル「見送り N」→ サイドペイン「範囲外の指摘」・元の Task ごとの塊・「不要」は確認なし）を
+  書いて会話で了承を 3 回尋ねたが返事が無く、**画面は作っていない**（決まりどおり了承の後に作る・明暗のスクショもその後）。そのため
+  `open_review_backlog` / `dismiss_review_backlog` は今は試験からだけ呼ばれ、dead_code の警告が出る
+- 学び/罠:
+  - 要点の鍵（`backlog_point_key`）は空白を「詰める」と日本語の「ログの書式を 揃える」と「ログの書式を揃える」が別物になる。空白は除く
+  - Task の id は worktree の場所から決まるので、同じフォルダに作り直すと前の Task の置き場が新しい Task の物に見える。
+    `forget_ai_review_history` で `task_id` を `<id>#retired-<ms>` に付け替えて切り離す（置き場と一覧には残す）
+  - `captain_only_tool_schemas()` の並びは推薦の試験が `schema[0]` で読むので、`fleet_backlog` は後ろに足す
+  - 分解案を置いた後に印を付けられなくても案は断らない（断ると Captain が同じ案を出し直す）
+- 検証: `cargo check -p necoder` 通過（警告は上の dead_code と既存の `embed-resource`）。`cargo test -p storage`（35）・`-p necoder --bin necoder`（32）は全部通過。
+  `-p workspace` は 409 通過・1 失敗で、落ちたのは既知の不安定な `approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it`
+  （「not deterministic」・単独では 2 回とも通過・安定化は別の行）。直し 11 個（取り込み・判定だけを拾う・重ねない・見送り済み・件数の行・open だけを
+  数える・`fleet_backlog` が open だけ・提案で proposed・Full に出さない・不要の操作・頼む文の見出し）を 1 つずつ外して、該当の試験が落ちることを確かめた
+- 次: 了承が得られたら一覧の画面（`fleet_stage.rs` のブリッジのトグルとサイドペイン）を作り、明暗で撮る。後回し: 却下された案の `proposed` を
+  `open` へ戻す
+

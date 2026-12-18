@@ -944,6 +944,7 @@ impl Workspace {
                 ai_review_handoffs: std::collections::HashSet::new(),
                 ai_review_replies: HashMap::new(),
                 ai_review_history: HashMap::new(),
+                review_backlog: HashMap::new(),
                 task_owner_threads: HashMap::new(),
                 ai_review_loops: HashMap::new(),
                 #[cfg(test)]

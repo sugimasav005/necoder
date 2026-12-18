@@ -43,6 +43,7 @@ const CAPTAIN_TOOLS: &[&str] = &[
     "fleet_set_depends",
     "fleet_review_task",
     "fleet_recommend",
+    "fleet_backlog",
     "list_files",
     "read_file",
     "search",

@@ -285,18 +285,22 @@ pub(crate) fn propose_tasks(
 ) -> Result<Value> {
     let (tasks, note) =
         workspace::validate_proposed_tasks(arguments).map_err(|message| anyhow::anyhow!(message))?;
+    // 行の素にした範囲外の指摘（FLEET-V2 §4.6）。数でなければ何も置かずに断る。
+    let backlog_ids =
+        workspace::proposed_backlog_ids(arguments).map_err(|message| anyhow::anyhow!(message))?;
     let root = match repository {
         Some(_) => root.to_path_buf(),
         None => paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
     };
     match open_storage() {
         Ok(storage) => {
+            let repository_id = match repository {
+                Some(repository) => repository.to_string(),
+                None => project::repository_id_on(LocalHost::shared().as_ref(), &root),
+            };
             let record = storage::CaptainProposalRecord {
                 id: workspace::new_proposal_id(),
-                repository_id: match repository {
-                    Some(repository) => repository.to_string(),
-                    None => project::repository_id_on(LocalHost::shared().as_ref(), &root),
-                },
+                repository_id: repository_id.clone(),
                 root,
                 note,
                 tasks: serde_json::to_string(&tasks).context("分解案を JSON にできない")?,
@@ -305,20 +309,69 @@ pub(crate) fn propose_tasks(
                 created_at: unix_ms(),
                 resolved_at: None,
             };
-            storage.insert_captain_proposal(&record)?;
+            let proposed = store_proposal(&storage, &record, &backlog_ids)?;
             Ok(json!({
                 "proposal_id": record.id,
                 "status": "pending",
                 "rows": tasks.len(),
+                "backlog_proposed": proposed,
                 "message": i18n::t!("captain.proposal_pending_reply"),
             }))
         }
         Err(error) if is_lock_error(&error) => gui_request(
             "propose_tasks",
-            json!({ "root": root, "repository": repository, "tasks": tasks, "note": note }),
+            json!({
+                "root": root,
+                "repository": repository,
+                "tasks": tasks,
+                "note": note,
+                "backlog_ids": backlog_ids,
+            }),
         ),
         Err(error) => Err(error),
     }
+}
+
+/// 範囲外の指摘の置き場の `open` の一覧（FLEET-V2 §4.6・Captain の席の `fleet_backlog`）。`repository` は remote の
+/// 統合先の Captain（無ければ `root` の git から決める）。GUI が DB を握っていれば GUI に聞く。
+pub(crate) fn backlog(root: &Path, repository: Option<&str>) -> Result<Value> {
+    let repository = match repository {
+        Some(repository) => repository.to_string(),
+        None => repository_id_of(root),
+    };
+    match open_storage().and_then(|storage| open_backlog(&storage, &repository)) {
+        Err(error) if is_lock_error(&error) => {
+            gui_request("backlog", json!({ "repository": repository }))
+        }
+        result => result,
+    }
+}
+
+/// リポジトリの置き場の `open` の物（`fleet_backlog` の返り値）。
+pub(crate) fn open_backlog(storage: &Storage, repository: &str) -> Result<Value> {
+    Ok(Value::Array(
+        storage
+            .load_review_backlog(repository, Some(storage::BacklogStatus::Open))?
+            .iter()
+            .map(workspace::backlog_json)
+            .collect(),
+    ))
+}
+
+/// 分解案を置き、行の素にした範囲外の指摘を `proposed` にする（FLEET-V2 §4.6）。返すのは印を付けた id。
+/// 案はもう置いたので、印を付けられなくても案は断らない（断ると Captain が同じ案を出し直す）。
+pub(crate) fn store_proposal(
+    storage: &Storage,
+    record: &storage::CaptainProposalRecord,
+    backlog_ids: &[i64],
+) -> Result<Vec<i64>> {
+    storage.insert_captain_proposal(record)?;
+    Ok(storage
+        .resolve_review_backlog(&record.repository_id, backlog_ids, storage::BacklogStatus::Proposed)
+        .unwrap_or_else(|error| {
+            eprintln!("範囲外の指摘に提案の印を付けられない: {error:#}");
+            Vec::new()
+        }))
 }
 
 /// Captain の承認待ちへの推薦（FLEET-V2 §5.5）。推薦は今の承認待ちにだけ意味があるので DB には置かず、
