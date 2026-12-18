@@ -94,6 +94,11 @@ impl ReviewRound {
         }
     }
 
+    /// 担当の判定（まだ・中断なら `None`）。置き場の取り込み直しに使う。
+    pub(crate) fn judgement(&self) -> Option<&str> {
+        self.judgement.as_deref()
+    }
+
     #[cfg(test)]
     pub(crate) fn owner_thread(&self) -> Option<String> {
         self.owner_thread.clone()
@@ -434,22 +439,40 @@ impl Workspace {
         self.save_ai_review_round(&space, index);
     }
 
-    /// スレッドのターンが終わった（`notifications.rs` から）。担当の判定と報告を経緯へ書き足す。
+    /// スレッドのターンが終わった（`notifications.rs` から）。担当の判定と報告を経緯へ書き足し、新しく入った判定の
+    /// 範囲外の行を置き場へ入れる（FLEET-V2 §4.6）。
     pub(crate) fn note_ai_review_exchanges(
         &mut self,
         session_index: usize,
         thread_id: &str,
         exchanges: &[agent_panel::TurnExchange],
         completed: bool,
+        cx: &mut Context<Self>,
     ) {
         let Some(space) = self.ai_review_task(session_index) else {
             return;
         };
-        let changed = self
-            .ai_review_history_mut(&space)
-            .absorb(thread_id, exchanges, completed);
+        let history = self.ai_review_history_mut(&space);
+        let before: Vec<Option<String>> = history
+            .rounds
+            .iter()
+            .map(|round| round.judgement.clone())
+            .collect();
+        let changed = history.absorb(thread_id, exchanges, completed);
+        // 判定として入った文だけ（人間の指示への報告・聞き返しの返事は拾わない）。
+        let judgements: Vec<String> = changed
+            .iter()
+            .filter_map(|index| {
+                let judgement = history.rounds[*index].judgement.as_ref()?;
+                (before.get(*index).and_then(Option::as_ref) != Some(judgement))
+                    .then(|| judgement.clone())
+            })
+            .collect();
         for index in changed {
             self.save_ai_review_round(&space, index);
+        }
+        if !judgements.is_empty() {
+            self.note_review_backlog(session_index, &judgements, cx);
         }
     }
 
@@ -457,6 +480,7 @@ impl Workspace {
     /// AI Review の往復も・FLEET-V2 §4.6）。
     pub(crate) fn forget_ai_review_history(&mut self, space: &SpaceId) {
         self.forget_task_owner_and_review_loop(space);
+        self.retire_task_review_backlog(space);
         self.chrome
             .ai_review_history
             .insert(space.clone(), ReviewHistory::default());

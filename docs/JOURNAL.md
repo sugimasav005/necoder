@@ -4925,6 +4925,48 @@
 - 検証: 直した後、全体を 20 回続けて流して 20 回とも全件緑（この試験は 1 度も落ちず、「Detected activity」の出力も 0）
 - 学び/罠: SSH の host を使う gpui の試験では、エージェントが接続先で起きると acp_client の blocking プール（`Unblock` の stdio・`startup_exit`・`with_timeout` のタイマ）が test scheduler を別スレッドから起こす。手元の試験と違い、無いコマンドでも失敗が非同期なので、エージェントを起こさない設定にしておく
 
+## 2026-12-18 — AI Review の範囲外の指摘を置き場に蓄え、Captain の提案の素にする（FLEET-V2 §4.6 の後半）
+- やったこと: 担当へ渡す文（`fleet.ai_review_handoff_changes`）を「直すべき（範囲内）／妥当だが範囲外／不要」の 3 分類にし、範囲外は
+  `%{heading}`（`fleet.ai_review_backlog_heading`）の行に 1 件 1 行で書かせる。新しい `workspace/review_backlog.rs` が担当の判定（`absorb` が
+  新しく入れた判定だけ）から見出しの行を拾い、DB の新しい表 `review_backlog` へ（同じ Task の同じ要点は状態を問わず 1 件）。次の AI Review の
+  依頼に「範囲外として見送り済み」を経緯の後に足す。Captain へ届ける時に integrated の Task の `open` の件数を読み、integrated の行の直後に
+  1 行（0 件なら無し）。Captain 版の MCP に `fleet_backlog`（席だけ・`open` だけ・GUI が DB を握っていれば IPC `backlog`）、
+  `fleet_propose_tasks` の行に `backlog_ids`（案を置けた後に `proposed`）。役割文に読み方を足した。人間の「不要」の操作
+  （`dismiss_review_backlog`）と窓の一覧の素（`refresh_review_backlog` / `open_review_backlog`）まで作った
+- 一覧の画面: UI-SPEC §11 のブリッジに案（トグル「見送り N」→ サイドペイン「範囲外の指摘」・元の Task ごとの塊・「不要」は確認なし）を
+  書いて会話で了承を 3 回尋ねたが返事が無く、**画面は作っていない**（決まりどおり了承の後に作る・明暗のスクショもその後）。そのため
+  `open_review_backlog` / `dismiss_review_backlog` は今は試験からだけ呼ばれ、dead_code の警告が出る
+- 学び/罠:
+  - 要点の鍵（`backlog_point_key`）は空白を「詰める」と日本語の「ログの書式を 揃える」と「ログの書式を揃える」が別物になる。空白は除く
+  - Task の id は worktree の場所から決まるので、同じフォルダに作り直すと前の Task の置き場が新しい Task の物に見える。
+    `forget_ai_review_history` で `task_id` を `<id>#retired-<ms>` に付け替えて切り離す（置き場と一覧には残す）
+  - `captain_only_tool_schemas()` の並びは推薦の試験が `schema[0]` で読むので、`fleet_backlog` は後ろに足す
+  - 分解案を置いた後に印を付けられなくても案は断らない（断ると Captain が同じ案を出し直す）
+- 検証: `cargo check -p necoder` 通過（警告は上の dead_code と既存の `embed-resource`）。`cargo test -p storage`（35）・`-p necoder --bin necoder`（32）は全部通過。
+  `-p workspace` は 409 通過・1 失敗で、落ちたのは既知の不安定な `approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it`
+  （「not deterministic」・単独では 2 回とも通過・安定化は別の行）。直し 11 個（取り込み・判定だけを拾う・重ねない・見送り済み・件数の行・open だけを
+  数える・`fleet_backlog` が open だけ・提案で proposed・Full に出さない・不要の操作・頼む文の見出し）を 1 つずつ外して、該当の試験が落ちることを確かめた
+- 次: 了承が得られたら一覧の画面（`fleet_stage.rs` のブリッジのトグルとサイドペイン）を作り、明暗で撮る。後回し: 却下された案の `proposed` を
+  `open` へ戻す
+- 追記（同日・AI Review の指摘 4 件への対応・人間の了承のうえ）:
+  - Full 版の `fleet_propose_tasks` でも `backlog_ids` が効き、Captain 以外が指摘を一覧から外せた → Captain の席の版からだけ受け、ほかは何も置かずに断る
+  - 案の保存と印付けが別々で、途中の失敗で一部だけ `proposed` になり `backlog_proposed: []` が返りえた → `insert_captain_proposal_with_backlog` の
+    1 トランザクションに（両経路）。`resolve_review_backlog` もトランザクションにした。案に使った id を残して照合・戻す件は範囲外（後回し）
+  - 置き場への書き込みが失敗すると、取り込みは判定が新しく入った時の 1 回だけなので欠けた → 次の AI Review の前に保存済みの判定から取り込み直す
+  - 統合の件数を届ける時の `task_id` で引いていて、Captain が読む前に作り直すと件数が消える・混ざる → 出来事の時刻と切り離しの時刻で世代を見分ける
+  - それぞれ試験を足し、直しを 1 つずつ外して落ちることを確かめた
+- 追記（同日・一覧の画面・人間の了承のうえ）: ブリッジの見出しのトグル「見送り N」とサイドペイン「範囲外の指摘」（`FleetPane::Backlog`・
+  `render_review_backlog`・元の Task ごとの塊・要点 / 理由・右上の「不要」）。件数は起動時（`refresh_review_backlogs`）・置き場が変わった時・
+  開いた時に読む。撮影用に `NECODER_FLEET_PROBE="fleet;backlog"`（`NECODER_HOME` で隔離した時だけ見本を書く）。隔離した fixture（repo +
+  worktree 2 本・`NECODER_HOME` と `HOME`）を XWayland で起こし、`_NET_WM_PID` で窓を選んで `ximagesrc` でダーク・ライト（`NECODER_THEME=necoder-light`）を撮って目視
+  （崩れ無し・色相は Task 色の ● だけ）。dead_code の警告は消えた
+
+## 2026-12-18 — AI Review の右に「N 回目」
+- やったこと: Task カードの見出しと会話の最後のボタンで、`AI Review │ ▾` の右・`指摘 N 件 · 開く` の前に `N 回目`（en `Round N`・fg2・押せない）を出す。N = その Task の台帳 `task_events` の `ai_review` の数（`Storage::count_task_events` の `COUNT(*)`・再レビューも 1 回・聞き返しは台帳に残らないので数えない）。`chrome.ai_review_round_counts` に Task ごとに覚え、review_ready / merge_ready の Task を描く前に 1 回だけ読む（`load_ai_review_round_counts`・render から）。レビューが終わったら書き終えるまで回数を出さず（`None`）、書けたら外して読み直す（足し算にすると、書いた後で先に読んだ描画と二重に数える）。書けなければ出さないまま（次の結果か再起動で読み直す）。走っている間は出さない。`agent_panel::ReviewButton` に `round` を足し、会話では AI Review・回数・指摘の塊も狭ければ折り返す。dev probe `ai-review-round:<N>`
+- 検証: `cargo test -p necoder -p workspace -p agent_panel` green（新規 `the_round_count_reads_only_finished_reviews_in_the_ledger`・AI Review の通しの試験に 1 回目 / 聞き返し / 2 回目（LGTM でも出る）/ 走っている間は出ない・`buttons_wrap_inside_a_narrow_panel` に並び順と 320px で収まること）。目視は XWayland + `ximagesrc`（`NECODER_FLEET_PROBE="adopt;fleet;graph;task:1;review-ready;ai-review-findings;ai-review-round:3"`）でダーク / ライトの見出しを確認。会話の最後のボタンは撮っていない（試験で並びだけ）
+- AI Review（Codex）の指摘 3 件のうち 2 件を直した: (1) 台帳への書き込みは背景なので、その間の描画で新しい指摘に前の回数が付いた → 書き終えるまで出さない（試験: 書き込みを流す前に描くと出ない）。(2) 描画の前に台帳の全件（payload 込み）を読んでいた → 件数だけの `COUNT(*)`（試験 `task_events_are_counted_by_task_and_kind`）。背景で読む形と、読めなかった時の読み直しは人間の判断で見送り（同期で読む前例 `ai_review_loop_active` と同じ・読めなければ再起動か次の結果まで出ない）
+- 2 回目の AI Review（Codex）の指摘 3 件のうち 2 件を直した: (1) 台帳に書けなかった時も読み直していたので、今の指摘に前の回数が付いた → 出さないまま残す（試験: `fail_ai_review_ledger_writes` で書き込みを失敗させると出ず、次に書けた回は前の回数 + 1。読み直す作りに戻すと落ちる）。(3) 見出しでは AI Review・回数・指摘・次へが折り返せないひと塊で、狭いカードではみ出しえた（回数を足して広がった・前からの作り）→ 見出しも塊の中を右寄せで折り返す（試験 `header_buttons_wrap_inside_a_narrow_card`・前の作りでは落ちる）。広いカードの見た目は変わらないのをダーク / ライトで撮って確認。(2) 前の書き込みの完了が次のレビューの「確認中」を解く件は、レビューが 1 行の書き込みより先に終わることが無いので見送り（人間の判断）
+
 ## 2026-12-18 — 返事の推奨・選択肢にクリックで答える（task-thread-recommend-and-choice-buttons）
 
 - やったこと: 担当の会話の最後の返事に推奨（`推奨: …`）があれば「推奨を承認」、A・B・C の選択肢があれば各選択肢にチェックボックスと「承認」を出し、押すと人の発話としてスレッドに送る（`agent_panel/src/reply_choices.rs`・UI-SPEC §6「返事への答え」）。見分け方はエージェントに書式を強いず、Markdown を解いた後の行の決まった書き方を読む（A/1 から 1 つずつ進む 2 つ以上の並びだけ・素の `1.` リストは手順なので除外）

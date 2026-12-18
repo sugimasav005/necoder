@@ -425,7 +425,7 @@ main からは一度も統合できず、どのファイルのせいかも出な
 - **結果を担当へ返す**（2026-12-15）: necoder が頼んだレビューのターンが終わったら、レビュー担当の返事（指摘の本文と `VERDICT:` の行）を
   **Task の担当のスレッドへ自動で送る**（`hand_ai_review_to_owner`・担当は記録で決める `task_owner_thread`・§4.6。作業中なら終わってから流れる・
   スレッドが無ければ立てる・表示中のタブは奪わない）。文面は「直して」ではなく **判定を頼む**: CHANGES なら「まだ直さない。各指摘が
-  妥当かをこの worktree のコードと照らして判定し、直すべきもの・不要なもの（誤り・好み・範囲外）とその理由を人間に説明して、指示を
+  妥当かをこの worktree のコードと照らして判定し、直すべきもの・不要なもの（誤り・好み・範囲外 — *2026-12-18*: 3 分類と範囲外の行は §4.6）とその理由を人間に説明して、指示を
   待つ。編集・コミット・統合は人間に頼まれるまでしない」、LGTM なら「指摘なしだったことを人間へ一言報告する（編集はしない）」。
   返事の全文は翻訳の差し込みに通さず後ろへ足す（`review_handoff_prompt`）。この送信は人の発話ではないので台帳の `human_send` にはしない
   （送った本文を `chrome.ai_review_handoffs` に覚え、`HumanSend` で見分けて外す）。担当のターンは普通のターンなので、その間 Task は
@@ -458,12 +458,14 @@ main からは一度も統合できず、どのファイルのせいかも出な
   レビュー担当のスレッドを前面に出す（そのパネルの選択にし、幅の足りないカードではサイドペインを閉じて会話を見せる）。指摘の全文は
   レビュー担当のスレッドの会話にそのまま残り、人がそこで読んだり聞き返したりできる（席は読み取り専用のまま。聞き返したターンの返事に
   `VERDICT:` の行があれば見分け直し、無ければ今の指摘をそのまま残す・聞き返しの失敗や中断でも消さない）
+- **回数**（2026-12-18）: `AI Review | ▾` と指摘の間に **`N 回目`**（その Task の台帳の `ai_review` の数・再レビューも 1 回・
+  走っている間は出さない）。往復の何回目の指摘かを人が一目で分かるように。正は台帳なので再起動しても残る
 - **覚え**: カードの指摘（「指摘 N 件 · 開く」）は起動している間だけ。LGTM・失敗・中断・次の AI Review の開始で消える。
   直った後はもう一度 AI Review か衝突を確かめるを押す
 - **後回し**（次の Task・レビュアーの役割を増やす時にまとめて）: 担当へ渡す指摘を人が選んだり外したりする機能
-- *2026-12-18*: 結果の渡し先と Captain との関係は §4.6 で改めた（実装済み・渡し先は記録した担当・往復中は Captain を外す）。範囲外の指摘の扱いは §4.6 で改める（未実装。実装したらこの節の該当行を直す）
+- *2026-12-18*: 結果の渡し先と Captain との関係は §4.6 で改めた（実装済み・渡し先は記録した担当・往復中は Captain を外す）。範囲外の指摘の扱いも §4.6 で改めた（担当へ渡す文の 3 分類・範囲外の行の置き場・次の回の「見送り済み」・Fleet の一覧）
 
-### 4.6 AI Review の往復を Task の中で閉じる・範囲外の指摘を提案の素にする（2026-12-18 設計・担当の記録と Captain を外す所まで実装済み・範囲外の指摘は未実装）
+### 4.6 AI Review の往復を Task の中で閉じる・範囲外の指摘を提案の素にする（2026-12-18 設計・実装済み）
 
 **きっかけ**（2026-12-18・i-sharedx-rag の R-039）: AI Review と修正を繰り返している途中で、(1) Captain が頼まれていない再レビューを
 `fleet_spawn_agent` で 2 回起こし、(2) Task に Codex のスレッドが 2 本増え、(3) 人間が押した AI Review の結果が、元の担当ではなく
@@ -541,7 +543,35 @@ Captain が起こした 2 本目のスレッドへ届いた。原因は 3 つ:
   - `ai_review_started` は依頼をレビュー担当へ送れた時に書く（payload = レビュー担当のスレッド名）。起こさない判定は**届ける時**に行う:
     台帳の未読が「開始」と「往復中の Task の review_ready / `ai_review`」だけなら起こさず、読んだ位置も進めない（次に起こす知らせへ
     同乗する）。往復の前に出た review_ready でも、届ける前に往復が始まっていれば起こさない
-- **後回し**（別の機能として検討）: 人間が担当を替える操作（UI-SPEC で決めてから）。記録の無い古い Task に普通のスレッドが 1 本も
+- **実装の記録**（2026-12-18・範囲外の指摘の置き場。コードは `workspace/review_backlog.rs`）:
+  - 見出しは i18n の `fleet.ai_review_backlog_heading`（ja `範囲外（後で検討）:` / en `Out of scope (later):`）。担当へ渡す文
+    （`fleet.ai_review_handoff_changes`）が `%{heading}` で同じ物を差し込むので、頼む文と拾う側がずれない。拾う側は**全ロケールの見出し**を
+    受ける（担当が別の言語で答えても拾う）。行頭の箇条書きの印・`**`・`` ` `` と、見出しの後の `:` / `：` は外す。要点と理由は `—`
+    （無ければ ` -- ` / ` - `）で分け、要点が空なら拾わない。1 件 300 文字まで
+  - 拾う時: `note_ai_review_exchanges` で `absorb` が**判定を新しく入れた回**の判定の文だけ（中断した判定は `absorb` が入れない・人間の
+    指示への報告・レビュー担当への聞き返しは判定ではない・中断したレビューは担当へ渡さない）。経緯の保存と同じくその場で DB に書く。
+    書けなかった時のために、次の AI Review を送る前に保存済みの全回の判定から取り込み直す（同じ要点は重ならないので何度でも同じ結果）
+  - DB `review_backlog`（`id`・`repository_id`・`task_id`・`task_title`・`point`・`point_key`・`reason`・`status`・日時）。同じ要点 =
+    同じ Task で `point_key`（空白を除き小文字にした要点）が同じ物。状態を問わず重ねない（不要にした物を担当がまた書いても戻らない）
+  - 次の依頼: 経緯の節の後・差分の前に「範囲外として見送り済みの指摘」（その Task の物を状態を問わず・40 件まで新しい方・担当の原文を囲む）
+  - 同じフォルダに新しい Task を作ったら、前の Task の置き場は `task_id` を `<id>#retired-<ms>` に付け替えて切り離す（置き場には残り、
+    `fleet_backlog` と一覧に出続ける。新しい Task の「見送り済み」と統合の件数には数えない）
+  - 統合の知らせ: Captain へ届ける時（`deliver_captain_unread`）に、未読の中の integrated の**出来事ごと**に、その世代の `open` の件数
+    （`integrated_backlog_count`: 統合の時刻までに入った物のうち、`task_id` が同じ物と、統合の後に切り離された `<id>#retired-<ms>` の物）を
+    数え、integrated の行の直後に `captain.line_backlog` の 1 行を足す（0 件なら足さない）。Captain が読む前に同じフォルダへ Task を
+    作り直しても、旧 Task の件数が消えたり新しい Task の物が混ざったりしない。範囲外の行が入っても Captain は起こさない
+  - `fleet_backlog` は `CAPTAIN_MCP_TOOLS` と `CAPTAIN_ONLY_MCP_TOOLS` の両方に載せた（Full 版の一覧・skills の本文には出ず、名前で呼んでも
+    断る・remote の統合先の Captain には出す）。返すのは repo の `open` だけ（古い順・`id` `task_id` `task_title` `point` `reason`）。
+    GUI が DB を握っていれば IPC `backlog`
+  - `fleet_propose_tasks` の行の `backlog_ids`（数の配列・数でなければ何も置かずに断る・**Captain の席の版からだけ**。Full 版から付けると
+    何も置かずに断る）: 案と同じトランザクションで（`insert_captain_proposal_with_backlog`・CLI の直接の書き込みと GUI 経由で同じ）、その
+    repo の `open` の物だけを `proposed` にし、返り値の `backlog_proposed` に印を付けた id を返す（別の repo・もう `open` でない・無い id は
+    変えない）。失敗すれば案も印も残らない。案が却下されても `open` には戻さない（後回し）
+  - 役割文（ja / en）に「integrated の知らせに件数が載ったら `fleet_backlog` で読み、次の提案の素にする・使った行に `backlog_ids` を付ける・
+    置き場の指摘のために担当を起こしたり `fleet_send` したりしない」を足した
+  - Fleet の一覧はブリッジのトグル「見送り N」とサイドペイン（UI-SPEC §11）。「不要」は `dismiss_review_backlog`（確認なし・戻す操作なし）
+- **後回し**（別の機能として検討）: 分解案が却下された時に `proposed` を `open` へ戻す（どの指摘を案に使ったかを案と一緒に残す設計が要る・
+  AI Review の指摘・2026-12-18）。人間が担当を替える操作（UI-SPEC で決めてから）。記録の無い古い Task に普通のスレッドが 1 本も
   無い時に Captain が起こしたスレッドが担当に決まりうる件（AI Review の指摘・2026-12-18。直すならスレッドの用途を DB に残す）。修正のコミットの後に AI Review を自動で回し直す（プロジェクトの設定にし、Captain が Task を出す時に
   指示する案）。会話の交代の前置きに「静観」の理由を残す（往復中に Captain を外せば、この件には要らない）
 
@@ -575,6 +605,7 @@ MCP だけを持たせた Captain は 3 回とも道具だけで Task を切り�
 | Task を終了（archived） | × | ○ | worktree は消さない |
 | **Integrate** | **×** | ○ | 人間 gate（不変） |
 | **承認待ちへの応答** | **× （推薦のみ・`fleet_recommend`）** | ○ | §5.5。推薦は要対応カードに添えるだけで、許可・拒否は人間が押す |
+| 範囲外の指摘の置き場を読む（`fleet_backlog`） | ○（この席だけ） | ○（Fleet の一覧） | §4.6。提案の行に `backlog_ids` で `proposed`。`dismissed` にするのは人間だけ |
 | worktree / ブランチの削除 | × | ○ | |
 | ファイルの編集・shell | **×** | ○ | necoder が席の決まりで断る（§5.8） |
 | 設定の変更・Captain 自身の交代 | × | ○ | |
@@ -736,7 +767,8 @@ workspace が Captain 用の中身を詰めて渡す。
    （ACP で渡すと codex-acp が `mcp_servers` を丸ごと差し込み、止める指定が上書きで消える）。
    **Claude Code** は mcpServers で渡し、`strictMcpConfig` + `settingSources` 空（`~/.claude` の許可ルール・hooks を
    持ち込まない）+ claude.ai のコネクタを止める環境変数。組み込みの道具は絞らない（MCP を読み込む `ToolSearch` まで消えうる）。道具: `fleet_list_tasks` `fleet_digest` `fleet_events` `fleet_propose_tasks` `fleet_spawn_agent`
-   `fleet_send` `fleet_set_depends` `fleet_review_task` `fleet_recommend`（承認待ちへの推薦・**この席だけ**の道具で Full 版には出さない・§5.5）と、
+   `fleet_send` `fleet_set_depends` `fleet_review_task` `fleet_recommend`（承認待ちへの推薦・**この席だけ**の道具で Full 版には出さない・§5.5）・
+   `fleet_backlog`（範囲外の指摘の置き場・**この席だけ**・§4.6）と、
    読むだけの `list_files` `read_file` `search` `git_status`。
    `write_file` `fleet_create_task` `fleet_update_task` `fleet_wait_task` `fleet_integrate_task` は一覧に出さず、呼ばれても断る。
    型つきの引数（`fleet_propose_tasks` の目的・完了条件は必須）が、そのまま委任文の型になる。

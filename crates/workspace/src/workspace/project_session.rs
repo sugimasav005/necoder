@@ -434,6 +434,8 @@ impl Workspace {
                 // 戻った Captain のスレッドは席を持たない。先張り・再開・直接の送信で起きる前に席を予約する。
                 workspace.sync_captain_seat_claims(cx);
                 workspace.resume_captains(cx);
+                // 範囲外の指摘の置き場（ブリッジの「見送り N」の件数・FLEET-V2 §4.6）。
+                workspace.refresh_review_backlogs();
                 cx.notify();
             });
         })
@@ -944,10 +946,14 @@ impl Workspace {
                 ai_review_handoffs: std::collections::HashSet::new(),
                 ai_review_replies: HashMap::new(),
                 ai_review_history: HashMap::new(),
+                review_backlog: HashMap::new(),
                 task_owner_threads: HashMap::new(),
                 ai_review_loops: HashMap::new(),
+                ai_review_round_counts: HashMap::new(),
                 #[cfg(test)]
                 fail_task_owner_reads: false,
+                #[cfg(test)]
+                fail_ai_review_ledger_writes: false,
                 ai_review_unrelated_prompts: std::collections::HashSet::new(),
                 ai_review_popover: None,
                 task_creations: Vec::new(),

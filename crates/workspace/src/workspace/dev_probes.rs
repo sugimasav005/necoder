@@ -614,6 +614,53 @@ impl Workspace {
                 self.toggle_stage_pin(space, cx);
             }
             "captain" => self.focus_captain(&FocusCaptain, window, cx),
+            // 範囲外の指摘の置き場に見本を入れ（2 つの Task・理由の長い物と無い物）、ブリッジで一覧を開く
+            // （FLEET-V2 §4.6・UI-SPEC §11）。本物の DB を汚さないよう `NECODER_HOME` で隔離している時だけ書く。
+            "backlog" => {
+                let Some(key) = self.fleet_repository_key() else {
+                    eprintln!("FLEET_PROBE: 統合先が開いていない");
+                    return;
+                };
+                if std::env::var_os("NECODER_HOME").is_none() {
+                    eprintln!("FLEET_PROBE=backlog: NECODER_HOME が無いので書かない（本物の DB を守る）");
+                } else if let Some(storage) = self.persistence.storage.as_ref() {
+                    let tasks: Vec<(String, String)> = self
+                        .project_sessions
+                        .projects
+                        .iter()
+                        .filter(|slot| !slot.task_space.is_integration())
+                        .map(|slot| (slot.task_space.id.0.clone(), slot.task_space.title.to_string()))
+                        .collect();
+                    let samples: [(usize, &str, &str); 4] = [
+                        (0, "ログの書式を揃える", "この Task の目的は検索の速度で、ログの書式は別の話。直すと差分が大きくなり、速度の変更と混ざって読みにくくなる"),
+                        (0, "設定の既定値を見直す", ""),
+                        (1, "索引の再構築を背景で行う", "起動時間の Task。索引の作り方を変えるのは別の設計が要る"),
+                        (1, "古い API の呼び出しを除く", "互換のための経路で、外すかは人間の判断"),
+                    ];
+                    let items: Vec<storage::NewBacklogItem> = samples
+                        .iter()
+                        .filter_map(|(task, point, reason)| {
+                            let (task_id, task_title) = tasks.get(*task).or_else(|| tasks.first())?.clone();
+                            Some(storage::NewBacklogItem {
+                                repository_id: key.clone(),
+                                task_id,
+                                task_title,
+                                point: point.to_string(),
+                                reason: reason.to_string(),
+                            })
+                        })
+                        .collect();
+                    if let Err(error) = storage.insert_review_backlog(&items) {
+                        eprintln!("FLEET_PROBE=backlog: 書けない: {error:#}");
+                    }
+                }
+                self.refresh_review_backlog(&key);
+                let Some(index) = self.integration_slot_for(&key) else { return; };
+                let space = self.project_sessions.projects[index].task_space.id.clone();
+                self.seed_fleet_cells(cx);
+                self.switch_project(index, window, cx);
+                self.set_stage_side(index, Some(FleetPane::Backlog { space }), cx);
+            }
             // Captain の会話に見本（人の発話・台帳の知らせの灰色のカード・采配の本文）とトークンを仕込む
             // （FLEET-V2 §3.6 のカードと §5.6 の Captain バーのトークンの見た目・エージェントには送らない）。
             // 任命済みの時だけ（`"captain_agent"` を settings.json に書いて撮る）。
@@ -891,6 +938,14 @@ impl Workspace {
                     let epoch = self.chrome.task_work_epochs.get(&space).copied().unwrap_or(0);
                     self.chrome.ai_reviewed.insert(space, epoch);
                 }
+                cx.notify();
+            }
+            // 選択中の Task の AI Review の回数（「N 回目」）を仕込む。`ai-review-round:<N>`（台帳には書かない）。
+            "ai-review-round" => {
+                let index = self.project_sessions.active;
+                let space = self.project_sessions.projects[index].task_space.id.clone();
+                let count = argument.parse::<usize>().unwrap_or(1);
+                self.chrome.ai_review_round_counts.insert(space, Some(count));
                 cx.notify();
             }
             // 「指摘 N 件 · 開く」を押す（レビュー担当のスレッドを前面に）。
