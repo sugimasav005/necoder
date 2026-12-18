@@ -1099,9 +1099,12 @@ impl Workspace {
         else {
             return false;
         };
-        panel.update(cx, |panel, cx| {
-            panel.acquire_thread(agent, cx);
-        });
+        let thread = panel.update(cx, |panel, cx| panel.acquire_thread(agent, cx));
+        // 分解案の承認で necoder が起こしたスレッド = Task の担当（FLEET-V2 §4.6）。
+        if let Some(thread_id) = panel.read(cx).thread_id(thread) {
+            let space = self.project_sessions.projects[index].task_space.id.clone();
+            self.record_task_owner(&space, &thread_id);
+        }
         cx.notify();
         true
     }
@@ -1128,7 +1131,7 @@ impl Workspace {
         if delivered {
             return false;
         }
-        self.ipc_spawn_into(index, agent, Some(prompt.to_string()), cx);
+        self.spawn_task_owner(index, agent, Some(prompt.to_string()), cx);
         true
     }
 

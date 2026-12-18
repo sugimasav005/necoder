@@ -453,8 +453,10 @@ impl Workspace {
         }
     }
 
-    /// 同じフォルダに新しい Task を作った。id は worktree の場所から決まるので、前の Task の経緯を捨てる。
+    /// 同じフォルダに新しい Task を作った。id は worktree の場所から決まるので、前の Task の経緯を捨てる（担当と
+    /// AI Review の往復も・FLEET-V2 §4.6）。
     pub(crate) fn forget_ai_review_history(&mut self, space: &SpaceId) {
+        self.forget_task_owner_and_review_loop(space);
         self.chrome
             .ai_review_history
             .insert(space.clone(), ReviewHistory::default());

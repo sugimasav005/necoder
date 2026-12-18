@@ -38,9 +38,10 @@ struct TaskRow {
     captain_origin: bool,
 }
 
-/// Task 行の 2 段目（› 頼んだこと）の元: **レビュー担当を除き、依頼（`last_prompt`）を持つ**スレッドの
-/// うち、いちばん切迫したものの `last_prompt` を 1 行に畳んだ物。依頼の無いスレッド（立てただけ等）が
-/// 上位にいても、ほかのスレッドの依頼を消さない。
+/// Task 行の 2 段目（› 頼んだこと）の元: Task の担当（`owner`・FLEET-V2 §4.6）が居ればその `last_prompt`
+/// （Captain が `fleet_spawn_agent` で起こしたスレッドの依頼を出さない）。担当の記録が無い・閉じられた Task は
+/// **レビュー担当を除き、依頼（`last_prompt`）を持つ**スレッドのうち、いちばん切迫したものの `last_prompt`。
+/// どちらも 1 行に畳む。依頼の無いスレッド（立てただけ等）が上位にいても、ほかのスレッドの依頼を消さない。
 ///
 /// レビュー担当（[`is_reviewer_thread_name`]）へのプロンプトは necoder が組んだ指示 + diff stat +
 /// パッチで、人間が頼んだことではない。AI Review 中はレビュー担当がいちばん切迫する（Working）ので、
@@ -50,7 +51,16 @@ struct TaskRow {
 /// [`is_reviewer_thread_name`]: super::ai_review::is_reviewer_thread_name
 fn task_row_asked<'a>(
     statuses: impl IntoIterator<Item = &'a agent_panel::AgentStatus>,
+    owner: Option<&str>,
 ) -> Option<SharedString> {
+    let statuses: Vec<&agent_panel::AgentStatus> = statuses.into_iter().collect();
+    if let Some(owner) = owner.and_then(|owner| {
+        statuses
+            .iter()
+            .find(|status| status.thread_id.as_ref() == owner)
+    }) {
+        return owner.last_prompt.as_deref().map(agent_panel::flatten_digest_line);
+    }
     statuses
         .into_iter()
         .filter(|status| !super::ai_review::is_reviewer_thread_name(&status.name))
@@ -814,7 +824,10 @@ impl Workspace {
                 color: slot.color,
                 branch,
                 activity: lead.map_or(ThreadActivity::Idle, |(_, _, status)| status.activity),
-                asked: task_row_asked(statuses.iter().map(|(_, _, status)| status)),
+                asked: task_row_asked(
+                    statuses.iter().map(|(_, _, status)| status),
+                    self.known_task_owner(&slot.task_space.id),
+                ),
                 digest: task_row_digest(
                     slot.task_space.result_summary.as_deref(),
                     lead.and_then(|(_, _, status)| status.digest.as_deref()),
@@ -1935,11 +1948,36 @@ mod tests {
             ),
         ];
         assert_eq!(
-            task_row_asked(&statuses).as_deref(),
+            task_row_asked(&statuses, None).as_deref(),
             Some("ログイン画面のバリデーションを直して")
         );
         // レビュー担当しかいない Task では 2 段目を出さない（人間の依頼が無い）。
-        assert_eq!(task_row_asked(&statuses[1..]), None);
+        assert_eq!(task_row_asked(&statuses[1..], None), None);
+    }
+
+    /// 担当の記録がある Task（FLEET-V2 §4.6）: Captain が `fleet_spawn_agent` で起こしたスレッドが作業中で
+    /// いちばん切迫していても、2 段目は担当に頼んだこと。担当が閉じられていれば前の選び方に戻る。
+    #[test]
+    fn task_row_asked_prefers_the_recorded_owner() {
+        use agent_panel::ThreadActivity;
+        let statuses = [
+            thread_status("Task", ThreadActivity::Done { interrupted: false }, Some("境界を直して")),
+            thread_status("Task 2", ThreadActivity::Working, Some("再レビューして")),
+        ];
+        assert_eq!(
+            task_row_asked(&statuses, Some("thread-Task")).as_deref(),
+            Some("境界を直して")
+        );
+        assert_eq!(
+            task_row_asked(&statuses, Some("thread-closed")).as_deref(),
+            Some("再レビューして")
+        );
+        // 担当がまだ何も頼まれていなければ、ほかのスレッドの依頼は出さない。
+        let statuses = [
+            thread_status("Task", ThreadActivity::Idle, None),
+            thread_status("Task 2", ThreadActivity::Working, Some("再レビューして")),
+        ];
+        assert_eq!(task_row_asked(&statuses, Some("thread-Task")), None);
     }
 
     /// 依頼の無いスレッドがいちばん切迫していても、ほかのスレッドに残る依頼を 2 段目に出す。
@@ -1952,7 +1990,7 @@ mod tests {
             thread_status("Task 3", ThreadActivity::Working, None),
         ];
         assert_eq!(
-            task_row_asked(&statuses).as_deref(),
+            task_row_asked(&statuses, None).as_deref(),
             Some("API の型を揃えて")
         );
         // 依頼を持つ物どうしでは、より切迫したほうを出す。
@@ -1966,7 +2004,7 @@ mod tests {
             thread_status("Task 3", ThreadActivity::Blocked, None),
         ];
         assert_eq!(
-            task_row_asked(&statuses).as_deref(),
+            task_row_asked(&statuses, None).as_deref(),
             Some("いま走っている依頼")
         );
     }
@@ -2002,12 +2040,12 @@ mod tests {
             ThreadActivity::Working,
             Some("  ねこの絵を直して\n細部:\n- 耳\n- しっぽ\n"),
         )];
-        let asked = task_row_asked(&statuses).expect("頼んだことがある");
+        let asked = task_row_asked(&statuses, None).expect("頼んだことがある");
         assert!(!asked.contains('\n'), "{asked}");
         assert!(asked.starts_with("ねこの絵を直して"), "{asked}");
         let long = "あ".repeat(500);
         let statuses = [thread_status("Task", ThreadActivity::Working, Some(&long))];
-        let asked = task_row_asked(&statuses).expect("頼んだことがある");
+        let asked = task_row_asked(&statuses, None).expect("頼んだことがある");
         assert!(asked.chars().count() < 120, "長すぎる依頼は切り詰める");
     }
 

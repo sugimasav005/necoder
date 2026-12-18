@@ -105,7 +105,8 @@ fn is_captain_news(event: &storage::TaskEventRecord) -> bool {
         | "proposal_approved"
         | "proposal_rejected"
         | super::captain_proposals::PROPOSAL_ROW_FAILED_EVENT
-        | super::ai_review::AI_REVIEW_EVENT => true,
+        | super::ai_review::AI_REVIEW_EVENT
+        | super::task_owner::AI_REVIEW_STARTED_EVENT => true,
         "phase_changed" => {
             let payload: serde_json::Value =
                 serde_json::from_str(&event.payload).unwrap_or_default();
@@ -197,6 +198,9 @@ fn captain_event_line(event: &storage::RepositoryEvent) -> String {
                 .unwrap_or_default(),
             &text("reviewer"),
         ),
+        super::task_owner::AI_REVIEW_STARTED_EVENT => {
+            i18n::t!("captain.line_ai_review_started", "reviewer" => text("reviewer"))
+        }
         super::captain_proposals::PROPOSAL_ROW_FAILED_EVENT => {
             // 理由は 1 行目だけ・長さも抑える（全文は fleet_events の payload にある）。
             let reason: String = text("reason")
@@ -510,6 +514,14 @@ impl Workspace {
                     return; // 未読なし
                 };
                 let lines = captain_wake_lines(&events);
+                // AI Review の開始と、往復中の Task の review_ready / 結果だけなら起こさない（§4.6）。位置も進めない
+                // ＝台帳に残り、次に起こす知らせ（統合・失敗・blocked など）に同乗する。
+                let wakes = events.iter().any(|event| {
+                    is_captain_news(&event.event) && !workspace.is_quiet_for_captain(&event.event)
+                });
+                if !lines.is_empty() && !wakes {
+                    return;
+                }
                 if lines.is_empty() {
                     // 途中経過だけ: 起こさずに位置だけ進める（次回また同じ行を読み直さない）。
                     cx.background_executor()
@@ -871,6 +883,46 @@ mod tests {
             assert!(!role.contains("fleet create"), "shell の CLI を案内しない: {locale}");
             assert!(!role.contains("%{exe}"), "実行ファイルのパスを埋めない: {locale}");
         }
+    }
+
+    /// 役割文（FLEET-V2 §4.6）: AI Review と再レビューは人間が回す・レビュー担当を起こさない・担当が人間に尋ねている
+    /// 問いに答えない・往復中の Task は necoder が道具を断る、を全ロケールで言う。開始の行と断りの文も全ロケールにある。
+    #[test]
+    fn role_keeps_the_captain_out_of_the_ai_review_loop_in_every_locale() {
+        let rules: &[(&str, &[&str])] = &[
+            ("ja", &["AI Review と再レビューは人間がボタンで回す", "レビュー担当を起こさない", "人間に尋ねている問い", "necoder が断る", "ai_review_started"]),
+            ("en", &["run by the human with the button", "Never start a reviewer yourself", "the owner is asking the human", "necoder refuses", "ai_review_started"]),
+        ];
+        let locales = i18n::available_locales();
+        assert_eq!(locales.len(), rules.len(), "ロケールを足したらここにも足す: {locales:?}");
+        for locale in locales {
+            let role = i18n::translate_in(locale, "captain.role").expect("captain.role");
+            let (_, phrases) = rules
+                .iter()
+                .find(|(name, _)| *name == locale)
+                .unwrap_or_else(|| panic!("{locale} の決まりが無い"));
+            for phrase in *phrases {
+                assert!(role.contains(phrase), "{locale}: {phrase} が無い\n{role}");
+            }
+            for key in ["captain.line_ai_review_started", "ipc.err_ai_review_loop", "ipc.err_no_owner_thread"] {
+                assert!(i18n::translate_in(locale, key).is_some(), "{locale}: {key}");
+            }
+        }
+    }
+
+    /// AI Review の開始は Captain へ渡す出来事（次の wake に同乗する）で、1 行で Task の id とレビュー担当が分かる。
+    #[test]
+    fn the_ai_review_start_rides_along_in_the_wake_lines() {
+        let lines = captain_wake_lines(&[event(
+            9,
+            "space-a",
+            super::super::task_owner::AI_REVIEW_STARTED_EVENT,
+            serde_json::json!({"reviewer": "AI Review（Codex）"}),
+            Some("境界"),
+        )]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("#9 space-a 境界: "), "{lines:?}");
+        assert!(lines[0].contains("AI Review（Codex）"), "{lines:?}");
     }
 
     /// 渡すのは采配に要る出来事だけ（§5.3）。途中経過と Captain 自身の記録は落とし、Task の id を必ず載せる。

@@ -482,7 +482,9 @@ captain:
     - 新しい Task は fleet_propose_tasks で提案する。ブランチと worktree は、人間が承認した分だけ necoder が切る。承認と却下は次の知らせで届くので、待たずにこのターンを終える。
     - 承認された Task には necoder が担当を起こし、目的と完了条件を最初の指示として送る。あなたが起こし直す必要はない（同じ Task に担当が 2 人並ぶ）。
     - 提案の各行には目的と完了条件を必ず書く。触る範囲が重なる作業は 1 本にまとめる。1 件だけの作業でも Task にして任せる。
-    - 既存の Task への追撃（fleet_send）と担当の追加（fleet_spawn_agent）は、確認なしで行ってよい。
+    - 既存の Task への追撃（fleet_send）と担当の追加（fleet_spawn_agent）は、確認なしで行ってよい。fleet_send は Task の担当（Task を作った時に necoder が起こしたスレッド）へ届く。
+    - AI Review と再レビューは人間がボタンで回す。あなたはレビュー担当を起こさない（fleet_spawn_agent でレビューを頼まない）。担当が人間に尋ねている問い（「〜してよいですか？」）には答えない。直すかどうかは人間が決める。
+    - AI Review が始まった Task（ai_review_started）は、統合・終了まで人間と担当と AI Review で進める。その間、その Task への fleet_send と fleet_spawn_agent は necoder が断る。review_ready と AI Review の結果では起こさない（台帳には残る）。
     - phase は担当エージェントが報告する。あなたは書き換えない。integrate は人間が行う。あなたは fleet_review_task で radar を確かめて提案するまで。
     - fleet 道具が見当たらなければ、使えないと言う前に ToolSearch で探す（読み込むまで呼べないことがある。接続中のサーバは ToolSearch が待つ）。
     進め方: まず fleet_list_tasks と fleet_digest で現況を読み、必要な采配だけ行い、最後に判断を 1〜3 行で要約する。何もする必要がなければ「静観」とだけ答える。
@@ -494,6 +496,7 @@ captain:
   line_human_send: "人間が直接指示した「%{text}」"
   line_approved: "分解案が承認され、necoder が Task を切って担当を起こした（最初の指示は送り済み）。切った: %{approved}／外した: %{skipped}"
   line_rejected: "分解案が却下された（何も切っていない）"
+  line_ai_review_started: "人間が AI Review を始めた（%{reviewer}）。統合・終了まで人間と担当で進める（この Task への fleet_send / fleet_spawn_agent は necoder が断る）"
   line_row_failed: "分解案の「%{title}」の Task を作れなかった（Task はまだ無い・この id は分解案の id なので fleet_digest では引けない。人間が直して「やり直す」を押すと作られ、その時に知らせが届く）: %{reason}"
   rotated: "会話を交代しました（現況と直近の采配は前置きで渡します）"
   retired_name: "Captain（%{agent}・交代前）"
@@ -1818,6 +1821,8 @@ ipc:
   err_message_required: message が必要です
   err_task_not_open_spawn: Task が GUI に開かれていません（先に spawn-agent）
   err_task_not_open: Task が GUI に開かれていません
+  err_ai_review_loop: "Task %{id} は AI Review の往復中です。統合・終了まで人間と担当で進めるので、Captain からの fleet_send / fleet_spawn_agent は断りました（静観してください）"
+  err_no_owner_thread: "Task %{id} の担当のスレッドがありません（閉じられています）。fleet_spawn_agent で起こしてください"
   err_bad_phase: 不正な phase です
   err_record_id_required: record の id が必要です
   err_root_branch_required: Task の root と branch が必要です

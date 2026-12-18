@@ -127,14 +127,14 @@ pub(crate) const FLEET_COMMANDS: &[FleetCommand] = &[
     FleetCommand {
         name: "spawn-agent",
         arguments: "<task> [agent] [prompt...]",
-        summary: "Task の worktree でエージェントのスレッドを起こし、prompt があれば送る",
+        summary: "Task の worktree でエージェントのスレッドを起こし、prompt があれば送る（選択中のタブは変えない・担当にはならない）",
         needs_gui: true,
         human_only: false,
     },
     FleetCommand {
         name: "send",
         arguments: "<task> <message...>",
-        summary: "Task のアクティブなスレッドへ追撃の prompt を送る",
+        summary: "Task の担当のスレッド（Task を作った時に起こしたスレッド）へ追撃の prompt を送る",
         needs_gui: true,
         human_only: false,
     },
@@ -419,7 +419,11 @@ pub(crate) fn create_task(
         Ok(storage) => {
             storage.upsert_task_space(&record)?;
             storage.set_task_parent(&record.id, record.parent.as_deref())?;
-            storage.clear_ai_review_rounds(&record.id)?; // 同じフォルダに前に居た Task の経緯を引き継がない
+            // 同じフォルダに前に居た Task の経緯・担当・AI Review の往復を引き継がない（FLEET-V2 §4.5 / §4.6）。
+            // 担当はこの後に GUI が起こした時に記録する（CLI だけで作った Task は最初の 1 回だけ前の選び方）。
+            storage.clear_ai_review_rounds(&record.id)?;
+            storage.set_task_owner_thread(&record.id, None)?;
+            storage.end_ai_review_loop(&record.id)?;
             storage.append_task_event(
                 &record.id,
                 "task_created",

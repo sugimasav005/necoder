@@ -5958,6 +5958,15 @@ PYEOF"#;
     }
 
     fn add_thread(&mut self, cx: &mut Context<Self>) {
+        let index = self.push_thread(cx);
+        self.switch_thread(index, cx);
+        self.schedule_prewarm(cx);
+        cx.notify();
+    }
+
+    /// 末尾に新しいスレッドを足す（選択は動かさない）。既定は [`Self::add_thread`] と同じく、既定エージェント +
+    /// 前回のモデル/思考量、権限モードは選択中のタブから引き継ぐ。返り値 = 足した位置。
+    fn push_thread(&mut self, cx: &mut Context<Self>) -> usize {
         let index = self.threads.len();
         let mut thread = Thread::empty(default_thread_name(index), index);
         // 既定エージェント + 前回のモデル/思考量（§8 の sticky）で開く。
@@ -5978,9 +5987,7 @@ PYEOF"#;
             }
         }
         self.threads.push(thread);
-        self.switch_thread(index, cx);
-        self.schedule_prewarm(cx);
-        cx.notify();
+        index
     }
 
     /// スレッド名のモーダル編集を開始する（ダブルクリック・#4）。IME 正しい `EditorView::plain` を使う。
@@ -6641,9 +6648,7 @@ PYEOF"#;
     /// IPC の spawn 用（P5）: 未使用の空スレッド（entries 無し・未実行）があれば使い回し、
     /// 無ければ新規。`agent` 指定があれば宛先エージェントを差し替える。返り値 = アクティブ化済み index。
     pub fn acquire_thread(&mut self, agent: Option<String>, cx: &mut Context<Self>) -> usize {
-        let reusable = self.threads.iter().position(|thread| {
-            thread.entries.is_empty() && !thread.running && thread.done.is_none()
-        });
+        let reusable = self.reusable_thread();
         let index = match reusable {
             Some(index) => {
                 self.switch_thread(index, cx);
@@ -6651,13 +6656,39 @@ PYEOF"#;
             }
             None => self.new_thread_index(cx),
         };
+        self.set_acquired_agent(index, agent, cx);
+        index
+    }
+
+    /// [`Self::acquire_thread`] と同じく空のスレッドを使い回すか新しく足すが、**選択中のタブは動かさない**
+    /// （Captain の `fleet_spawn_agent`・FLEET-V2 §4.6 — 台帳の知らせと同じ「表示中のタブは奪わない」）。
+    pub fn acquire_background_thread(
+        &mut self,
+        agent: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let index = match self.reusable_thread() {
+            Some(index) => index,
+            None => self.push_thread(cx),
+        };
+        self.set_acquired_agent(index, agent, cx);
+        index
+    }
+
+    /// 使い回せる空のスレッド（entries 無し・未実行・完了の印なし）。
+    fn reusable_thread(&self) -> Option<usize> {
+        self.threads.iter().position(|thread| {
+            thread.entries.is_empty() && !thread.running && thread.done.is_none()
+        })
+    }
+
+    fn set_acquired_agent(&mut self, index: usize, agent: Option<String>, cx: &mut Context<Self>) {
         if let Some(agent) = agent {
             if let Some(thread) = self.threads.get_mut(index) {
                 thread.agent = SharedString::from(agent);
             }
         }
         cx.notify();
-        index
     }
 
     fn toggle_menu(&mut self, selector: Selector, cx: &mut Context<Self>) {
@@ -8038,6 +8069,27 @@ PYEOF"#;
     /// 開発時の自動プローブ（`NECODER_ACP_PROBE`）からも使う。
     pub fn send_prompt_text(&mut self, prompt: String, cx: &mut Context<Self>) {
         self.send_prompt_entry(self.active, prompt, None, cx);
+    }
+
+    /// 表示中のタブを切り替えずに、指定のスレッドへ送る（[`Self::send_prompt_text`] の宛先つき版・`HumanSend` は
+    /// 出さない＝人の発話として台帳に残さない。Captain の `fleet_send`・`fleet_spawn_agent`）。生成中なら
+    /// そのスレッドの送信待ちに積み、ターン完了で流す。スレッドが無ければ `false`。
+    pub fn send_prompt_text_to(
+        &mut self,
+        thread_index: usize,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(thread) = self.threads.get_mut(thread_index) else {
+            return false;
+        };
+        if thread.running {
+            thread.queued_prompts.push(prompt);
+            cx.notify();
+            return true;
+        }
+        self.send_prompt_entry(thread_index, prompt, None, cx);
+        true
     }
 
     /// 表示中のタブを切り替えずに、指定のスレッドへ**人間の発話として**送る（変更レビューの注記など）。

@@ -568,7 +568,7 @@ impl Workspace {
         // 作業中への遷移は、ターンが始まった所で既存の経路（TurnStarted）が付ける。
         if !sent {
             self.chrome.ai_review_unrelated_prompts.remove(&prompt);
-            self.ipc_spawn_into(index, None, Some(prompt), cx);
+            self.ipc_spawn_into(index, None, Some(prompt), true, cx);
         }
         let accent = self.accent();
         self.push_toast(
@@ -672,7 +672,7 @@ impl Workspace {
             }
             self.transition_task_space(index, TaskPhase::Failed, "setup_failed", Some(&error), cx);
         } else if !prompt.trim().is_empty() {
-            self.ipc_spawn_into(index, task.agent.clone(), Some(prompt.to_string()), cx);
+            self.spawn_task_owner(index, task.agent.clone(), Some(prompt.to_string()), cx);
         }
         Some(space_id)
     }
@@ -801,7 +801,7 @@ impl Workspace {
         }
         let agent = self.chrome.pending_task_agents.remove(&space_id);
         if !prompt.trim().is_empty() {
-            self.ipc_spawn_into(session_index, agent, Some(prompt), cx);
+            self.spawn_task_owner(session_index, agent, Some(prompt), cx);
         }
         // Captain の分解案の行なら、委任文を渡し終えた（R09）。
         self.finish_held_proposal_row(&space_id, cx);

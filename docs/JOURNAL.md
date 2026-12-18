@@ -4891,3 +4891,16 @@
   - 交代の後の前置きの「直近の采配」は「静観」の 2 文字だけで、理由（AI Review は人間が回し、直すかは人間が決める）が残らない
 - 判断（利用者と決めた）: AI Review の往復は Task の中（人間・担当・AI Review）で閉じ、Captain は外す。範囲外の指摘はその Task では不要として扱い、necoder の置き場に蓄えて、統合の時に Captain へ件数を知らせ、提案の素にする。設計は FLEET-V2 §4.6、受入条件は ROADMAP M14。修正後の AI Review の自動の回し直しは別の機能として後で検討
 - 断定できなかったこと: 交代が回数（20 回）と文脈の量（40%）のどちらで起きたか。01:25:53 の `fleet_send` が 1 本目でなく担当に届いた理由（人がタブを選び直したと見られるが記録が無い）
+
+## 2026-12-18 — AI Review の往復を Task の中で閉じる（担当の記録・往復中は Captain を外す）
+- 何をしたか: FLEET-V2 §4.6 の前半 2 項目（ROADMAP M14）。範囲外の指摘の 3 分類・`review_backlog`・`fleet_backlog` は別の Task
+  - **担当を記録で決める**: DB に `task_owner_threads`（Task 1 つに 1 本）。＋ Task・CLI の作成・準備の後の送信・分解案の承認で necoder が起こしたスレッドを記録し（`spawn_task_owner`）、AI Review の結果・経緯の `owner_thread`・`fleet_send`・Task 行の「頼んだこと」はそれを使う（`task_owner_thread`）。記録の無い古い Task は最初の 1 回だけ前の選び方で決めて記録する
+  - `fleet_spawn_agent` は `acquire_background_thread`（空のスレッドの使い回しか末尾に足す・選択は動かさない）。送るのも宛先つきの `send_prompt_text_to`（作業中なら送信待ちに積む・`HumanSend` は出さない）
+  - **往復中は Captain を外す**: DB に `ai_review_loops`。AI Review を押した時に始め、統合・アーカイブの遷移（`commit_task_transition`）と同じフォルダの新しい Task で終わる。MCP の Captain 版（手元・remote の統合先とも）が `captain: true` を付け、GUI が往復中なら断る。台帳の未読が「開始」と「往復中の review_ready / `ai_review`」だけなら起こさず、読んだ位置も進めない（次の知らせに同乗）。`ai_review_started` を台帳に残す。役割文（ja / en）に 3 つの決まりを足した
+- 確かめたこと: R-039 の順序（担当の review_ready → Captain が spawn → 人間が spawn されたスレッドを選んだまま AI Review → 結果）の試験と、wake の試験・古い Task の試験。直しを 1 つずつ外して（担当を選択中で決める・spawn が選択を奪う・send を選択中へ・断らない・起こす・開始を残さない・役割文）それぞれ落ちること、全部外すと 3 本とも落ちることを確かめた。修正前のコードそのものでは試験が新しい口（`spawn_task_owner` 等）を使うので組めず、「全部外す」で代えた
+- 罠・決めたこと:
+  - 往復の判定は**届ける時**に行う。往復の前に出た review_ready でも、2 秒のまとめの間に人間が AI Review を押せば起こさない（R-039 で 0.4 秒差だった件にも効く）
+  - 往復は送れる前（差分を取る前）から始める。差分が空・失敗でも往復は始まったまま（人間がレビューの段に入った印として扱う）
+  - 記録があるのに担当が閉じられていたら担当は無し。AI Review の結果は necoder が起こしてそれを新しい担当に、Captain の `fleet_send` は `ipc.err_no_owner_thread` で断る（選択中のタブへ落とさない）
+  - 既知の不安定な試験 `approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it` は全体の実行で 1 度落ち、単独で 3 回通った
+- 残り: Remote SSH の統合先での実機の往復（本人の手番）。人間が担当を替える操作（UI-SPEC を先に）

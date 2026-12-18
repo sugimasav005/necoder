@@ -136,6 +136,7 @@ pub(crate) use captain::is_captain_thread;
 mod fleet_sidebar;
 mod task_creation;
 mod task_details;
+mod task_owner;
 mod todo_panel;
 pub(crate) use todo_panel::*;
 mod editor_area;
@@ -1667,6 +1668,11 @@ struct ChromeState {
     /// 終わった AI Review の経緯（次の AI Review の依頼に入れる・§4.5）。正は DB の `ai_review_rounds` で、
     /// Task ごとに最初に要る時に読む。
     ai_review_history: HashMap<SpaceId, ai_review_history::ReviewHistory>,
+    /// Task の担当のスレッドの永続 id（FLEET-V2 §4.6）。正は DB の `task_owner_threads` で、Task ごとに最初に要る時に
+    /// 読む。値の `None` = 記録の無い Task（古い Task は最初の 1 回だけ前の選び方で決めて記録する）。
+    task_owner_threads: HashMap<SpaceId, Option<String>>,
+    /// AI Review の往復中か（§4.6・1 回目の AI Review から統合・アーカイブまで）。正は DB の `ai_review_loops`。
+    ai_review_loops: HashMap<SpaceId, bool>,
     /// 人がボタンで送った定型文（競合を直させる）。AI Review の指摘への返事に数えない（`HumanSend` で外す）。
     ai_review_unrelated_prompts: std::collections::HashSet<String>,
     /// AI Review の設定のポップオーバー（カードの ▾・開いている間だけ）。
@@ -6401,6 +6407,150 @@ mod tests {
             storage.load_captain_cursor(&repository).unwrap(),
             Some(review)
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// AI Review の往復中の Task（FLEET-V2 §4.6）: 開始（`ai_review_started`）・review_ready・`ai_review` の結果では
+    /// Captain を起こさない（台帳には残り、読んだ位置も進めない）。統合・失敗・blocked では今までどおり起こし、
+    /// その 1 通に往復中の出来事も同乗する。往復の前の review_ready では起こす。
+    #[gpui::test]
+    fn the_review_loop_does_not_wake_the_captain_until_integration(cx: &mut gpui::TestAppContext) {
+        let (root, settings_path) = captain_test_home("review_loop");
+        let project = root.join("repo");
+        std::fs::create_dir_all(&project).unwrap();
+        cx.update(|cx| settings::init(Some(settings_path.clone()), None, cx));
+        let storage = storage::Storage::open(&root.join("necoder.db")).unwrap();
+        let persistence = WindowPersistence {
+            storage: Some(storage.clone()),
+            window_id: Some("w1".to_string()),
+        };
+        let (workspace, cx) = cx.add_window_view(|_window, cx| {
+            Workspace::new(vec![project.clone()], Theme::dark(), Some(persistence), cx)
+        });
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(3));
+            cx.run_until_parked();
+        };
+        settle(cx);
+        let repository = workspace.update(cx, |workspace, _| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            workspace.project_sessions.projects[0]
+                .repository_key()
+                .to_string()
+        });
+        let mut task = storage::TaskSpaceRecord {
+            id: "space-loop".into(),
+            repository_id: repository.clone(),
+            root: root.join("repo-worktrees/loop"),
+            branch: Some("task/loop".into()),
+            title: "境界の修正".into(),
+            kind: SpaceKind::Task,
+            phase: TaskPhase::Working,
+            base_oid: None,
+            head_oid: None,
+            result_summary: None,
+            depends_on: Vec::new(),
+            parent: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        storage.upsert_task_space(&task).unwrap();
+        let space = SpaceId("space-loop".to_string());
+        let wake = |workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.request_captain_wake(&repository, cx)
+            });
+            settle(cx);
+        };
+        wake(&workspace, cx); // 初めての任命: 位置を末尾に作る
+        let panel = workspace.update(cx, |workspace, _| {
+            workspace.project_sessions.sessions[0].fleet_agents[0].clone()
+        });
+        // Captain へ届いた知らせ（灰色のカード `◇`）の本文。席がまだ無ければ空。
+        let delivered = |cx: &mut gpui::VisualTestContext| {
+            panel.read_with(cx, |panel, _| {
+                panel
+                    .seat_thread(captain::CAPTAIN_SEAT)
+                    .map(|seat| {
+                        panel
+                            .transcript_lines(seat, usize::MAX)
+                            .into_iter()
+                            .filter(|(bullet, _)| bullet.as_ref() == "◇")
+                            .map(|(_, text)| text.to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+        };
+        let transition = |task: &mut storage::TaskSpaceRecord, phase: TaskPhase| {
+            task.phase = phase;
+            storage
+                .commit_task_transition(task, &format!(r#"{{"phase":"{}"}}"#, phase.as_str()))
+                .unwrap();
+        };
+
+        // 往復の前の review_ready では起こす。
+        transition(&mut task, TaskPhase::ReviewReady);
+        wake(&workspace, cx);
+        assert_eq!(delivered(cx).len(), 1, "往復の前は起こす");
+
+        // 人間が AI Review を押した: 開始は台帳に残るが起こさない。
+        workspace.update(cx, |workspace, cx| {
+            workspace.start_ai_review_loop(&space);
+            workspace.record_ai_review_started(&space, "AI Review（Codex）", cx);
+        });
+        settle(cx);
+        let cursor = storage.load_captain_cursor(&repository).unwrap();
+        wake(&workspace, cx);
+        // 往復中の review_ready と結果でも起こさない。
+        transition(&mut task, TaskPhase::Working);
+        transition(&mut task, TaskPhase::ReviewReady);
+        storage
+            .append_task_event(
+                "space-loop",
+                super::ai_review::AI_REVIEW_EVENT,
+                r#"{"verdict":"changes","findings":2,"reviewer":"AI Review（Codex）"}"#,
+            )
+            .unwrap();
+        wake(&workspace, cx);
+        assert_eq!(delivered(cx).len(), 1, "往復中は起こさない");
+        assert_eq!(
+            storage.load_captain_cursor(&repository).unwrap(),
+            cursor,
+            "読んだ位置は進めない（次の知らせに同乗する）"
+        );
+        let kinds: Vec<String> = storage
+            .load_task_events("space-loop")
+            .unwrap()
+            .into_iter()
+            .map(|event| event.kind)
+            .collect();
+        assert!(
+            kinds.iter().any(|kind| kind == task_owner::AI_REVIEW_STARTED_EVENT),
+            "開始は台帳に残る: {kinds:?}"
+        );
+
+        // 往復中でも失敗では起こす。往復中の出来事も同乗する。
+        transition(&mut task, TaskPhase::Failed);
+        wake(&workspace, cx);
+        let lines = delivered(cx);
+        assert_eq!(lines.len(), 2, "失敗では起こす: {lines:?}");
+        let latest = lines.last().expect("知らせ");
+        assert!(latest.contains("→ failed"), "{latest}");
+        assert!(latest.contains("→ review_ready"), "往復中の review_ready が同乗する: {latest}");
+        assert!(latest.contains("AI Review（Codex）"), "開始と結果が同乗する: {latest}");
+
+        // 統合で往復は終わり、起こす。
+        workspace.update(cx, |workspace, _| workspace.end_ai_review_loop(&space));
+        transition(&mut task, TaskPhase::Integrated);
+        wake(&workspace, cx);
+        let lines = delivered(cx);
+        assert_eq!(lines.len(), 3, "統合では起こす: {lines:?}");
+        assert!(lines[2].contains("→ integrated"), "{}", lines[2]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

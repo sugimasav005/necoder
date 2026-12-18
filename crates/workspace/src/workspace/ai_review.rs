@@ -305,25 +305,6 @@ impl Workspace {
             .unwrap_or_default()
     }
 
-    /// Task の担当（レビュー担当でないスレッド）: 表示中のパネルの選択中のスレッド、それがレビュー担当なら
-    /// 最初の普通のスレッド。返すのは (パネル, スレッドの添字)。
-    fn review_owner_thread(&self, index: usize, cx: &App) -> Option<(Entity<AgentPanel>, usize)> {
-        let session = self.project_sessions.sessions.get(index)?;
-        let mut panels = vec![session.agent_panel.clone()];
-        panels.extend(session.fleet_agents.iter().cloned());
-        panels.into_iter().find_map(|panel| {
-            let read = panel.read(cx);
-            let is_owner = |thread: usize| is_owner_thread(read, thread);
-            let active = read.active_thread();
-            let thread = if is_owner(active) {
-                Some(active)
-            } else {
-                (0..read.thread_count()).find(|thread| is_owner(*thread))
-            }?;
-            Some((panel.clone(), thread))
-        })
-    }
-
     /// 左ボタン: 設定のまま AI Review を始める。差分を背景で取り、レビュー担当のスレッドへ送る。
     pub(crate) fn start_ai_review(&mut self, space: SpaceId, cx: &mut Context<Self>) {
         let Some(index) = self.session_index_for_space(&space) else {
@@ -355,6 +336,9 @@ impl Workspace {
         self.chrome
             .ai_reviews
             .insert(space.clone(), AiReviewState::Preparing);
+        // 押した時から統合・アーカイブまでは往復中（Captain の道具を断り、review_ready と結果で起こさない・§4.6）。
+        // 差分を取る間（remote では数秒）に Captain が別のレビューを起こさないよう、送れる前から始める。
+        self.start_ai_review_loop(&space);
         // 差分を取り始めた時の作業の世代。依頼を送れた時に、このレビューが見た世代として覚える。
         let epoch = self.task_work_epoch(&space);
         cx.notify();
@@ -426,7 +410,7 @@ impl Workspace {
             return;
         };
         let (owner_agent, owner_model) = self
-            .review_owner_thread(index, cx)
+            .task_owner_thread(index, cx)
             .map(|(panel, thread)| {
                 let read = panel.read(cx);
                 (
@@ -476,7 +460,7 @@ impl Workspace {
                 None => panel.ensure_named_thread_quietly(&name, &[], &agent, cx),
             };
             if panel.thread_busy(thread) {
-                return false;
+                return None;
             }
             panel.set_thread_name(thread, &name, cx);
             // 毎回新しい会話で読む（前のレビューを引きずらない）。会話の無いスレッドでは区切りだけが残る。
@@ -485,13 +469,15 @@ impl Workspace {
             // エージェントを替えた後に席を付け直す（権限モードは席が決める・同じ決まりだと付け直さないので外してから）。
             panel.clear_seat(thread, cx);
             panel.assign_seat(thread, reviewer_seat(), cx);
-            panel.send_user_prompt_to(thread, prompt, cx)
+            panel.send_user_prompt_to(thread, prompt, cx).then_some(name)
         });
-        if !sent {
+        let Some(reviewer_name) = sent else {
             self.chrome.ai_reviews.remove(&space);
             self.push_toast(i18n::t!("fleet.ai_review_busy").into(), accent, cx);
             return;
-        }
+        };
+        // 開始を台帳に残す（Captain は起こさない・次の wake と `fleet events` で読める・§4.6）。
+        self.record_ai_review_started(&space, &reviewer_name, cx);
         // 送れなかった（担当が手一杯など）時は覚えない — 前のレビューの結果を新しい世代で数えないため。
         self.chrome.ai_review_epochs.insert(space.clone(), epoch);
         self.chrome.ai_reviews.insert(space, AiReviewState::Running);
@@ -668,7 +654,8 @@ impl Workspace {
     ) -> Option<String> {
         let space = self.project_sessions.projects.get(index).map(|slot| slot.task_space.id.clone());
         let mut owner = None;
-        let sent = match self.review_owner_thread(index, cx) {
+        // 担当は記録で決める（選択中のタブではない・FLEET-V2 §4.6）。
+        let sent = match self.task_owner_thread(index, cx) {
             Some((panel, thread)) => {
                 owner = panel.read(cx).thread_id(thread);
                 self.chrome.ai_review_handoffs.insert(prompt.clone());
@@ -691,7 +678,8 @@ impl Workspace {
             None => false,
         };
         if !sent {
-            let spawned = self.ipc_spawn_into(index, None, Some(prompt), cx);
+            // 担当が無い（閉じられた）: necoder が起こし、それを新しい担当にする。
+            let spawned = self.spawn_task_owner(index, None, Some(prompt), cx);
             owner = spawned
                 .get("thread_index")
                 .and_then(serde_json::Value::as_u64)
@@ -2097,6 +2085,288 @@ mod tests {
             workspace.note_task_turn_started(index);
             assert!(workspace.ai_review_emphasized(&space, TaskPhase::MergeReady));
         });
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // ── 担当のスレッドと AI Review の往復（FLEET-V2 §4.6・R-039 の直し） ──
+
+    /// 統合先 + Task 1 つ（未コミットの変更あり）の窓。Captain を任命した設定（エージェントは起動できない
+    /// コマンド＝本物の CLI を起こさない）。git が無ければ `None`。
+    fn owner_fixture<'a>(
+        label: &str,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> Option<(
+        PathBuf,
+        storage::Storage,
+        Entity<Workspace>,
+        &'a mut gpui::VisualTestContext,
+        SpaceId,
+    )> {
+        let base = std::env::temp_dir().join(format!(
+            "necoder_task_owner_{label}_{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(base.join("repo")).expect("作業フォルダを作れる");
+        let base = paths::canonicalize(&base).expect("正規化できる");
+        let repo = base.join("repo");
+        let task = base.join("repo-worktrees").join("loop");
+        let git = |dir: &Path, args: &[&str]| {
+            child_process::command("git")
+                .current_dir(dir)
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .output()
+                .expect("git を起動できる")
+        };
+        if !git(&repo, &["init", "-q", "-b", "main"]).status.success() {
+            return None;
+        }
+        std::fs::write(repo.join("a.txt"), "base\n").expect("書ける");
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let added = git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "task/loop", task.to_str().expect("パス")],
+        );
+        assert!(added.status.success(), "{added:?}");
+        std::fs::write(task.join("bound.rs"), "fn bound() {}\n").expect("書ける");
+        let settings_path = base.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"onboarded":true,"agent_prewarm":false,"captain_agent":"Claude Code",
+                "tier2_summaries":false,"agent_auto_name":false,
+                "agent_servers":{"claude":{"type":"custom","command":"/nonexistent/necoder-test-agent"}}}"#,
+        )
+        .expect("設定を書ける");
+        cx.update(|cx| settings::init(Some(settings_path), None, cx));
+        let storage = storage::Storage::open(&base.join("necoder.db")).expect("台帳を開ける");
+        let persistence = crate::persistence::WindowPersistence {
+            storage: Some(storage.clone()),
+            window_id: Some(format!("task-owner-{label}")),
+        };
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            Workspace::new(vec![repo.clone(), task.clone()], Theme::dark(), Some(persistence), cx)
+        });
+        cx.run_until_parked();
+        let space = workspace.update(cx, |workspace, _| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            workspace
+                .project_sessions
+                .projects
+                .iter()
+                .find(|slot| slot.worktree.root() == task.as_path())
+                .expect("Task がレールにある")
+                .task_space
+                .id
+                .clone()
+        });
+        Some((base, storage, workspace, cx, space))
+    }
+
+    /// 1 要求を IPC の入口へ渡して応答を受け取る（`necoder mcp` の `fleet_send` / `fleet_spawn_agent` と同じ中身）。
+    fn ipc(
+        workspace: &Entity<Workspace>,
+        method: &str,
+        params: serde_json::Value,
+        cx: &mut gpui::VisualTestContext,
+    ) -> serde_json::Value {
+        let reply = workspace.update(cx, |workspace, cx| {
+            workspace.test_control_request(method, params, cx)
+        });
+        cx.run_until_parked();
+        reply.try_recv().expect("応答がある")
+    }
+
+    /// Task のパネル（担当と Captain の起こしたスレッドが並ぶ）。
+    fn task_panel(workspace: &Workspace, space: &SpaceId) -> Entity<AgentPanel> {
+        let index = workspace.session_index_for_space(space).expect("Task");
+        workspace.project_sessions.sessions[index].fleet_agents[0].clone()
+    }
+
+    /// そのスレッドへ届いた文（送った物と、作業中で送信待ちに積まれた物）に `text` があるか。
+    fn received(panel: &AgentPanel, thread: usize, text: &str) -> bool {
+        let thread_id = panel.thread_id(thread).expect("id");
+        panel
+            .transcript_lines(thread, 500)
+            .iter()
+            .any(|(bullet, line)| bullet.as_ref() == "▸" && line.contains(text))
+            || panel.has_queued_prompt(&thread_id, text)
+    }
+
+    /// R-039 の順序（担当の review_ready → Captain が `fleet_spawn_agent` → 人間が AI Review → 結果）で、Captain の
+    /// 起こしたスレッドを人間が選択中にしたままでも、AI Review の結果と経緯の `owner_thread` は Task を作った時の
+    /// 担当になる。`fleet_send` も選択中ではなく担当に届き、`fleet_spawn_agent` は選択中のタブを変えない。
+    /// 往復中は Captain の 2 つの道具を断り（印の無い人間の CLI は通す）、往復の前と統合の後は通す。AI Review の
+    /// 開始は台帳に `ai_review_started` で残る。
+    #[gpui::test]
+    fn the_review_loop_stays_with_the_recorded_owner_and_keeps_the_captain_out(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let Some((base, storage, workspace, cx, space)) = owner_fixture("r039", cx) else {
+            return;
+        };
+        // Task を作った時に necoder が起こしたスレッド = 担当（＋ Task と同じ経路）。
+        let owner_id = workspace.update(cx, |workspace, cx| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.spawn_task_owner(index, None, Some("境界を直して".to_string()), cx);
+            workspace.known_task_owner(&space).expect("担当を記録する").to_string()
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            storage.load_task_owner_thread(space.as_str()).unwrap().as_deref(),
+            Some(owner_id.as_str()),
+            "担当は DB に残る"
+        );
+        let panel = workspace.update(cx, |workspace, _| task_panel(workspace, &space));
+        let owner = panel.read_with(cx, |panel, _| panel.thread_position(&owner_id).expect("担当"));
+
+        // 1. 担当の review_ready（往復の前）。
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.transition_task_space(index, TaskPhase::ReviewReady, "turn_completed", None, cx);
+        });
+        cx.run_until_parked();
+
+        // 2. Captain が fleet_spawn_agent（往復の前なので通る）。選択中のタブは担当のまま。
+        let spawned = ipc(
+            &workspace,
+            "spawn_agent",
+            serde_json::json!({ "task_id": space.as_str(), "prompt": "再レビューして", "captain": true }),
+            cx,
+        );
+        assert_eq!(spawned["ok"], true, "{spawned}");
+        let helper = spawned["result"]["thread_index"].as_u64().expect("添字") as usize;
+        panel.read_with(cx, |panel, _| {
+            assert_ne!(helper, owner, "担当とは別のスレッド");
+            assert_eq!(panel.active_thread(), owner, "fleet_spawn_agent は選択中のタブを変えない");
+            assert!(received(panel, helper, "再レビューして"));
+        });
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.known_task_owner(&space), Some(owner_id.as_str()), "起こしたスレッドは担当にならない");
+        });
+
+        // 人間が Captain の起こしたスレッドを選んだまま。fleet_send は担当へ届く。
+        panel.update(cx, |panel, cx| panel.select_thread(helper, cx));
+        let sent = ipc(
+            &workspace,
+            "send",
+            serde_json::json!({ "task_id": space.as_str(), "message": "テストも足して", "captain": true }),
+            cx,
+        );
+        assert_eq!(sent["ok"], true, "{sent}");
+        assert_eq!(sent["result"]["thread_id"], owner_id.as_str());
+        panel.read_with(cx, |panel, _| {
+            assert!(received(panel, owner, "テストも足して"), "担当に届く");
+            assert!(!received(panel, helper, "テストも足して"), "選択中のタブには届かない");
+        });
+
+        // 3. 人間が AI Review を押す（Captain の起こしたスレッドを選択中のまま）。開始は台帳に残る。
+        workspace.update(cx, |workspace, cx| workspace.start_ai_review(space.clone(), cx));
+        cx.run_until_parked();
+        let started: Vec<String> = storage
+            .load_task_events(space.as_str())
+            .expect("台帳を読める")
+            .into_iter()
+            .filter(|event| event.kind == super::super::task_owner::AI_REVIEW_STARTED_EVENT)
+            .map(|event| event.payload)
+            .collect();
+        assert_eq!(started.len(), 1, "{started:?}");
+        assert!(started[0].contains("AI Review"), "レビュー担当の名前を残す: {started:?}");
+
+        // 往復中: Captain の 2 つの道具は理由つきで断る（スレッドは増えない）。印の無い要求（人間の CLI）は通る。
+        let threads = panel.read_with(cx, |panel, _| panel.thread_count());
+        for (method, params) in [
+            ("send", serde_json::json!({ "task_id": space.as_str(), "message": "断られる追撃", "captain": true })),
+            ("spawn_agent", serde_json::json!({ "task_id": space.as_str(), "prompt": "もう一度レビュー", "captain": true })),
+        ] {
+            let refused = ipc(&workspace, method, params, cx);
+            assert_eq!(refused["ok"], false, "{method}: {refused}");
+            let reason = refused["error"].as_str().expect("理由");
+            assert!(
+                reason.contains(space.as_str()) && matches_template(reason, "ipc.err_ai_review_loop"),
+                "{reason}"
+            );
+        }
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.thread_count(), threads, "断ったら起こさない");
+            assert!(!received(panel, owner, "断られる追撃") && !received(panel, helper, "もう一度レビュー"));
+        });
+        let human = ipc(
+            &workspace,
+            "send",
+            serde_json::json!({ "task_id": space.as_str(), "message": "人間の CLI から" }),
+            cx,
+        );
+        assert_eq!(human["ok"], true, "{human}");
+
+        // 4. 結果: 担当にだけ届き、経緯の owner_thread も担当。
+        conclude(&workspace, &space, false, CHANGES_REPLY, cx);
+        panel.read_with(cx, |panel, _| {
+            assert!(received(panel, owner, "VERDICT: CHANGES"), "担当に届く");
+            assert!(!received(panel, helper, "VERDICT: CHANGES"), "Captain の起こしたスレッドには届かない");
+            assert_eq!(panel.active_thread(), helper, "表示中のタブは奪わない");
+        });
+        workspace.update(cx, |workspace, _| {
+            let rounds = workspace.ai_review_rounds(&space);
+            assert_eq!(
+                rounds.last().expect("回").owner_thread().as_deref(),
+                Some(owner_id.as_str())
+            );
+        });
+
+        // 統合の後は通る。
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.transition_task_space(index, TaskPhase::Integrated, "integrated", None, cx);
+        });
+        cx.run_until_parked();
+        for (method, params) in [
+            ("send", serde_json::json!({ "task_id": space.as_str(), "message": "後片付けして", "captain": true })),
+            ("spawn_agent", serde_json::json!({ "task_id": space.as_str(), "captain": true })),
+        ] {
+            let passed = ipc(&workspace, method, params, cx);
+            assert_eq!(passed["ok"], true, "{method}: {passed}");
+        }
+        assert!(!storage.ai_review_loop_active(space.as_str()).unwrap(), "統合で往復は終わる");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// 記録の無い古い Task（§4.6 の前に作った Task）: 最初に担当が要った時だけ前の選び方（選択中の普通のスレッド）で
+    /// 決めて記録し、その後に選択中のタブが替わっても動かない。
+    #[gpui::test]
+    fn an_old_task_without_a_record_decides_its_owner_once(cx: &mut gpui::TestAppContext) {
+        let Some((base, storage, workspace, cx, space)) = owner_fixture("legacy", cx) else {
+            return;
+        };
+        assert_eq!(storage.load_task_owner_thread(space.as_str()).unwrap(), None);
+        let panel = workspace.update(cx, |workspace, _| task_panel(workspace, &space));
+        let (first, second) = panel.update(cx, |panel, cx| {
+            let first = panel.new_thread_index(cx);
+            let second = panel.new_thread_index(cx);
+            panel.select_thread(first, cx);
+            (first, second)
+        });
+        let first_id = panel.read_with(cx, |panel, _| panel.thread_id(first).expect("id").to_string());
+        let decided = workspace.update(cx, |workspace, cx| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.task_owner_thread(index, cx).map(|(_, thread)| thread)
+        });
+        assert_eq!(decided, Some(first), "1 回目は前の選び方（選択中の普通のスレッド）");
+        assert_eq!(
+            storage.load_task_owner_thread(space.as_str()).unwrap().as_deref(),
+            Some(first_id.as_str()),
+            "決めたら記録する"
+        );
+        panel.update(cx, |panel, cx| panel.select_thread(second, cx));
+        let again = workspace.update(cx, |workspace, cx| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.task_owner_thread(index, cx).map(|(_, thread)| thread)
+        });
+        assert_eq!(again, Some(first), "2 回目からは記録が正（選択中のタブに付いて行かない）");
         std::fs::remove_dir_all(&base).ok();
     }
 }
