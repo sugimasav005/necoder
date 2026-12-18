@@ -1429,6 +1429,160 @@ pub fn integrate_branch_on(
     git_head_oid_on(host, integration_dir).context("統合後の HEAD を取得できない")
 }
 
+/// 統合先を Task へ取り込んだ結果（[`merge_base_into_task_on`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaseMerge {
+    /// merge コミットを作った（中身は新しい HEAD）。
+    Merged(String),
+    /// 統合先はもう取り込んであった（何もしていない）。
+    UpToDate,
+    /// git が自動で解けない衝突が残った。merge は中止して元に戻した（中身は衝突したファイル）。
+    Conflicts(Vec<String>),
+}
+
+/// Conflict Radar で衝突した Task の「マージする」: 統合先（`base_oid`・統合先の HEAD の OID。ブランチ名だと同じ
+/// 名前のタグに取り違えるので OID で渡す。`base_label` はコミットメッセージに書く名前）を Task のブランチ
+/// （`task_branch`）へ、**Task の worktree（`task_dir`）の中で** merge する。統合先のブランチと本体の checkout には
+/// 触らない（書くのは Task のブランチと Task の worktree だけ）。断るのは、worktree が `task_branch` に居ない時
+/// （別のブランチ・detached）・merge / cherry-pick / revert / rebase の途中の時（人が始めた物を中止で消さない）・
+/// 追跡しているファイルに未コミットの変更がある時（中止で戻せなくなるため）・統合先が書き込むパスに未追跡か
+/// ignore したファイルがある時（git は ignore したファイルを黙って上書きし、中止しても戻らないため）。衝突したら、この呼び出しが始めた merge を `git merge --abort` で戻し、衝突したファイルを返す
+/// （解くのは Task の担当）。
+pub fn merge_base_into_task_on(
+    host: &dyn Host,
+    task_dir: &Path,
+    task_branch: &str,
+    base_oid: &str,
+    base_label: &str,
+) -> Result<BaseMerge> {
+    let head = run_git(host, task_dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .context("Task のブランチの読み取りに失敗")?;
+    let checked_out = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    anyhow::ensure!(
+        head.success() && checked_out == task_branch,
+        "Task の worktree が {task_branch} に居ません（今: {}）",
+        if checked_out.is_empty() { "detached HEAD" } else { checked_out.as_str() }
+    );
+    for operation in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"] {
+        let found = run_git(host, task_dir, ["rev-parse", "-q", "--verify", operation])
+            .context("git rev-parse の実行に失敗")?;
+        anyhow::ensure!(
+            !found.success(),
+            "Task の worktree で git の操作が途中です（{operation}）。終えるか中止してから、もう一度押してください"
+        );
+    }
+    let local = local_changes_on(host, task_dir)?;
+    let mut uncommitted = local.staged;
+    uncommitted.extend(local.unstaged);
+    anyhow::ensure!(
+        uncommitted.is_empty(),
+        "Task の worktree にコミットしていない変更があります: {}",
+        uncommitted.join(", ")
+    );
+    // 統合先が書き込むパスに、未追跡・ignore したファイルが置いてあれば断る。git は ignore したファイルを
+    // 断らずに上書きし、衝突して中止しても元の中身は git から戻せない（未追跡は git も断るが、ここで先に名指しする）。
+    let touches = integration_touches_on(host, task_dir, base_oid)?;
+    let ignored = run_git(
+        host,
+        task_dir,
+        [
+            "--no-optional-locks",
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            // ignore したフォルダは `dir/` の 1 行にまとめる（`target/` の中を 1 つずつ並べない）。
+            "--directory",
+        ],
+    )
+    .context("ignore したファイルの読み取りに失敗")?;
+    anyhow::ensure!(
+        ignored.success(),
+        "ignore したファイルを読めない: {}",
+        git_fail_message(&ignored)
+    );
+    let ignored_text = String::from_utf8_lossy(&ignored.stdout).into_owned();
+    let mut endangered: Vec<String> = local
+        .untracked
+        .iter()
+        .map(String::as_str)
+        .chain(ignored_text.split('\0').filter(|path| !path.is_empty()))
+        .filter(|path| untracked_collides(path, &touches.paths))
+        .map(str::to_string)
+        .collect();
+    endangered.sort();
+    endangered.dedup();
+    anyhow::ensure!(
+        endangered.is_empty(),
+        "統合先が書き込むパスに、Task の worktree の未追跡・ignore したファイルがあります（上書きされると戻せないので取り込みません）: {}",
+        endangered.join(", ")
+    );
+    let before = git_head_oid_on(host, task_dir).context("Task の HEAD を取得できない")?;
+    let message = format!("Merge {base_label} into {task_branch}");
+    // `--commit` は明示する（`branch.<name>.mergeOptions` の `--no-commit` でコミットされずに成功しないように）。
+    let output = run_git(
+        host,
+        task_dir,
+        [
+            "merge",
+            "--no-ff",
+            "--commit",
+            "--no-edit",
+            "-m",
+            message.as_str(),
+            base_oid,
+        ],
+    )
+    .context("git merge の実行に失敗")?;
+    if output.success() {
+        // 成功してもコミットされずに merge が途中なら（設定やフックで止まった）、この呼び出しが始めた merge を戻して断る。
+        let pending = run_git(host, task_dir, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .context("git rev-parse の実行に失敗")?;
+        if pending.success() {
+            abort_started_merge_on(host, task_dir)
+                .context("merge がコミットされず、中止にも失敗しました")?;
+            anyhow::bail!("merge がコミットされなかったので中止しました");
+        }
+        let after = git_head_oid_on(host, task_dir).context("merge 後の HEAD を取得できない")?;
+        return Ok(if after == before {
+            BaseMerge::UpToDate
+        } else {
+            BaseMerge::Merged(after)
+        });
+    }
+    let detail = git_fail_message(&output);
+    // 衝突したファイルは中止の前に読む（中止すると消える）。読めなくても中止は必ず試みる。
+    let unmerged = run_git(
+        host,
+        task_dir,
+        ["diff", "--name-only", "--diff-filter=U", "-z"],
+    )
+    .context("衝突したファイルの読み取りに失敗")
+    .and_then(|output| {
+        anyhow::ensure!(
+            output.success(),
+            "衝突したファイルの読み取りに失敗: {}",
+            git_fail_message(&output)
+        );
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<String>>())
+    });
+    // 始める前に途中の操作が無いのを確かめたので、ここに MERGE_HEAD があればこの呼び出しが始めた merge。
+    let aborted = abort_started_merge_on(host, task_dir);
+    match (unmerged, aborted) {
+        (_, Err(abort)) => Err(abort.context(format!("merge に失敗し、中止にも失敗しました: {detail}"))),
+        (Err(read), Ok(())) => Err(read.context(format!("merge に失敗したので中止しました: {detail}"))),
+        (Ok(paths), Ok(())) if paths.is_empty() => {
+            anyhow::bail!("統合先を取り込めませんでした: {detail}")
+        }
+        (Ok(paths), Ok(())) => Ok(BaseMerge::Conflicts(paths)),
+    }
+}
+
 /// worktree を削除（`git worktree remove [--force] <path>`）。dirty だと非 force で git が拒否＝安全側。
 /// メインの作業ツリーは git が拒否する（呼び手はレールから外すへ倒す）。
 pub fn remove_worktree(dir: &Path, path: &Path, force: bool) -> Result<()> {
@@ -4357,6 +4511,140 @@ mod tests {
             "統合先は触らない"
         );
         assert!(git_status_on(&LocalHost, &root).is_empty());
+
+        remove_worktree(&root, &wt, true).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    /// 「マージする」: 統合先を Task の worktree の中で Task のブランチへ取り込む。衝突しなければ merge コミット
+    /// ができて radar が clean になり、衝突すれば中止して元に戻す。どちらでも統合先のブランチと本体の checkout は変わらない。
+    #[test]
+    fn merging_the_base_into_a_task_touches_only_the_task_worktree() {
+        let root = scratch("base_merge");
+        let wt = scratch("base_merge_wt");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&wt);
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            child_process::command("git")
+                .current_dir(dir)
+                .args(["-c", "core.autocrlf=false"])
+                .args(args)
+                .output()
+                .expect("git 実行")
+        };
+        if !git(&root, &["init", "-q"]).status.success() {
+            return;
+        }
+        git(&root, &["config", "user.email", "t@t"]);
+        git(&root, &["config", "user.name", "t"]);
+        std::fs::write(root.join("a.txt"), "base\n").unwrap();
+        std::fs::write(root.join("b.txt"), "base\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        let base_branch = String::from_utf8_lossy(&git(&root, &["branch", "--show-current"]).stdout)
+            .trim()
+            .to_string();
+        create_task_worktree_on(&LocalHost, &root, &wt, "task/base-merge").unwrap();
+        std::fs::write(wt.join("a.txt"), "task\n").unwrap();
+        git(&wt, &["commit", "-qam", "task"]);
+        // 呼び手（workspace）と同じく、統合先の HEAD の OID を取り込む。
+        let merge_base = |root: &Path, wt: &Path| {
+            let base_oid = git_head_oid_on(&LocalHost, root).unwrap();
+            merge_base_into_task_on(&LocalHost, wt, "task/base-merge", &base_oid, &base_branch)
+        };
+
+        // 衝突する: 統合先も a.txt を変えた。
+        std::fs::write(root.join("a.txt"), "main\n").unwrap();
+        git(&root, &["commit", "-qam", "main a"]);
+        let main_head = git_head_oid_on(&LocalHost, &root).unwrap();
+        let task_head = git_head_oid_on(&LocalHost, &wt).unwrap();
+        assert!(!preview_merge_on(&LocalHost, &root, "task/base-merge").unwrap().clean);
+        let result = merge_base(&root, &wt).unwrap();
+        assert_eq!(result, BaseMerge::Conflicts(vec!["a.txt".to_string()]));
+        assert_eq!(git_head_oid_on(&LocalHost, &wt).unwrap(), task_head, "中止して戻す");
+        assert!(git_status_on(&LocalHost, &wt).is_empty(), "Task の worktree も元のまま");
+        assert_eq!(git_head_oid_on(&LocalHost, &root).unwrap(), main_head, "統合先は触らない");
+        assert!(git_status_on(&LocalHost, &root).is_empty(), "本体の checkout は触らない");
+
+        // 担当が解いた後の形（ここでは統合先の a.txt を戻して衝突を消す）→ 統合先の別の変更だけを取り込む。
+        std::fs::write(root.join("a.txt"), "base\n").unwrap();
+        std::fs::write(root.join("b.txt"), "main\n").unwrap();
+        git(&root, &["commit", "-qam", "main b"]);
+        // 未コミットの変更があれば断る。
+        std::fs::write(wt.join("a.txt"), "dirty\n").unwrap();
+        assert!(merge_base(&root, &wt).is_err());
+        git(&wt, &["checkout", "--", "a.txt"]);
+        // Task で ignore しているファイル（と ignore したフォルダの中）を統合先が追跡し始めた → 上書きせずに断る。
+        std::fs::write(wt.join(".gitignore"), "local.env\ncache/\n").unwrap();
+        git(&wt, &["add", ".gitignore"]);
+        git(&wt, &["commit", "-qm", "ignore"]);
+        std::fs::write(wt.join("local.env"), "secret\n").unwrap();
+        std::fs::create_dir_all(wt.join("cache")).unwrap();
+        std::fs::write(wt.join("cache/data"), "mine\n").unwrap();
+        std::fs::write(root.join("local.env"), "tracked\n").unwrap();
+        std::fs::create_dir_all(root.join("cache")).unwrap();
+        std::fs::write(root.join("cache/data"), "tracked\n").unwrap();
+        git(&root, &["add", "local.env", "cache/data"]);
+        git(&root, &["commit", "-qm", "track local.env"]);
+        let task_head = git_head_oid_on(&LocalHost, &wt).unwrap();
+        let error = merge_base(&root, &wt).unwrap_err();
+        assert!(error.to_string().contains("local.env"), "{error:#}");
+        assert!(error.to_string().contains("cache/"), "{error:#}");
+        assert_eq!(std::fs::read_to_string(wt.join("local.env")).unwrap(), "secret\n", "元の中身が残る");
+        assert_eq!(std::fs::read_to_string(wt.join("cache/data")).unwrap(), "mine\n");
+        assert_eq!(git_head_oid_on(&LocalHost, &wt).unwrap(), task_head);
+        std::fs::remove_file(wt.join("local.env")).unwrap();
+        std::fs::remove_dir_all(wt.join("cache")).unwrap();
+        let main_head = git_head_oid_on(&LocalHost, &root).unwrap();
+        // 人が始めた merge が途中なら（差分が空でも MERGE_HEAD が残る形）断り、その merge を消さない。
+        git(&wt, &["checkout", "-q", "-b", "side"]);
+        git(&wt, &["commit", "-q", "--allow-empty", "-m", "side"]);
+        git(&wt, &["checkout", "-q", "task/base-merge"]);
+        assert!(git(&wt, &["merge", "-q", "--no-ff", "--no-commit", "side"]).status.success());
+        assert!(git_status_on(&LocalHost, &wt).is_empty(), "差分は空");
+        let error = merge_base(&root, &wt)
+            .unwrap_err();
+        assert!(error.to_string().contains("MERGE_HEAD"), "{error:#}");
+        assert!(
+            git(&wt, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).status.success(),
+            "人が始めた merge は残る"
+        );
+        git(&wt, &["merge", "--abort"]);
+        git(&wt, &["branch", "-q", "-D", "side"]);
+        // Task のブランチに居なければ（別のブランチ・detached）断り、どこにもコミットを作らない。
+        let task_head = git_head_oid_on(&LocalHost, &wt).unwrap();
+        git(&wt, &["checkout", "-q", "-b", "other"]);
+        assert!(merge_base(&root, &wt).is_err());
+        git(&wt, &["checkout", "-q", "--detach", "task/base-merge"]);
+        assert!(merge_base(&root, &wt).is_err());
+        assert_eq!(git_head_oid_on(&LocalHost, &wt).unwrap(), task_head);
+        git(&wt, &["checkout", "-q", "task/base-merge"]);
+        git(&wt, &["branch", "-q", "-D", "other"]);
+
+        // 統合先と同じ名前のタグ（古いコミット）があっても、統合先の HEAD を取り込む。`mergeOptions` の
+        // `--no-commit` があっても merge コミットを作る。
+        git(&root, &["tag", &base_branch, "HEAD~2"]);
+        git(&root, &["config", "branch.task/base-merge.mergeOptions", "--no-commit"]);
+        let BaseMerge::Merged(head) = merge_base(&root, &wt).unwrap() else {
+            panic!("merge コミットができる");
+        };
+        assert_eq!(git_head_oid_on(&LocalHost, &wt).unwrap(), head);
+        let parents = git(&wt, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+        assert_eq!(
+            String::from_utf8_lossy(&parents.stdout).split_whitespace().count(),
+            3,
+            "merge コミット（親 2 つ）"
+        );
+        assert_eq!(std::fs::read_to_string(wt.join("b.txt")).unwrap(), "main\n");
+        assert_eq!(git_head_oid_on(&LocalHost, &root).unwrap(), main_head, "統合先は触らない");
+        assert!(git_status_on(&LocalHost, &root).is_empty());
+        assert!(preview_merge_on(&LocalHost, &root, "task/base-merge").unwrap().clean, "radar は clean");
+        assert_eq!(
+            merge_base(&root, &wt).unwrap(),
+            BaseMerge::UpToDate
+        );
 
         remove_worktree(&root, &wt, true).unwrap();
         let _ = std::fs::remove_dir_all(&root);

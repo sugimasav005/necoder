@@ -4977,3 +4977,49 @@
 - AI Review（3 回目）の指摘 2 件を直した: ①深いリスト項目を深さだけで説明の小項目と見なしていたので、別の節の入れ子の A・B が飛ばされた。②記号つきの下の段の見出し（`#### B: 補足`）で外側の見出しの並びが消えた → 両方を `nested_under`（深さ・段に加えて、間のブロックが並びの最後の選択肢の配下に収まるか）にまとめた
 - AI Review（4 回目）の指摘 2 件を直した: ①見出しの選択肢の間の本文が `A:` で始まると並びが壊れた → 見出しの配下では本文（段落・リスト）の候補も説明として飛ばす。②`推奨はありません。` を推奨として拾った → 中身が「無い」と言う行（`なし` `none` `N/A` など）は推奨にしない。3 件目（`nested_under` の走査が小項目の数×間のブロック数になる）は、読み取りが返事ごとに 1 回で実害が小さいので直さないと人が決めた
 - 学び/罠: `cargo fmt -p agent_panel` は既存の未整形箇所（agent_panel.rs ほか 5 ファイル）まで書き換えるので、新しいファイルだけ `rustfmt` を掛けた。CONTROL_PROBE の 1 本目の Task は生成中なのでボタンが出ない（待機の `task:5` で撮る）
+
+## 2026-12-18 — 衝突を確かめて衝突したら「マージする」（radar-conflict-merge-button）
+
+- やったこと: 「衝突を確かめる」（Conflict Radar）で衝突した Task は、changes_requested に進めるのに加えて衝突したファイルを `chrome.task_conflicts` に覚え、
+  次へ（見出しと会話の最後のボタン・`task_turn_actions`）を **「マージする」**（`fleet.next_merge_base`）にする。clean なら今までどおり merge_ready で「統合」
+- 「マージする」= `Workspace::merge_base_into_task` → `project::merge_base_into_task_on`: 統合先（統合先の slot のブランチ名・detached なら HEAD の OID）を
+  Task のブランチへ **Task の worktree の中で** `git merge --no-ff --no-edit` する。統合先のブランチと本体の checkout には触らない
+  - merge コミットができた（または取り込み済み）→ 覚えを外して review_ready に戻す（台帳の理由 `base_merged`）。もう一度「衝突を確かめる」で merge_ready →「統合」
+  - git が自動で解けない衝突 → `git merge --abort` で戻してから、O19 の `ask_task_to_resolve_conflicts`（`conflict_prompt` =「`git merge <統合先>` して衝突を解き、コミットして」）で担当へ頼む
+  - Task の worktree に追跡しているファイルの未コミットの変更があれば断る（中止で戻せなくなるため）。下見と同じく Task ごとに 1 本（`task_conflict_checks`・走っている間は次へが押せない）
+- 担当が作業中（working）に戻ったら `task_conflicts` を外す（古い「マージする」/「競合の解消を依頼」を出さない）。`conflicts_sent` の文言は「終わったらもう一度「衝突を確かめる」」に
+  （担当が直すと review_ready に戻るので、次に押すのは統合ではなく下見）
+- 検証: 新規 `merging_the_base_into_a_task_touches_only_the_task_worktree`（project: 衝突は中止して Task も統合先も元のまま・未コミットなら断る・merge コミットは親 2 つで
+  radar が clean に・2 回目は UpToDate）と `a_conflicting_radar_offers_to_merge_the_base_into_the_task`（workspace の通し: radar 衝突で次へ =「マージする」→ 押すと担当の
+  会話に `git merge main` と `a.txt` を含む依頼が届き、main の HEAD・ブランチ・本体の status と Task の HEAD は変わらない → 解けた形でもう一度押すと merge コミット + review_ready →
+  radar で merge_ready・次へ =「統合」）。`cargo test -p necoder -p workspace -p project` は全部通過（workspace 412・project 91・necoder 32 + 3・失敗 0）。画面の撮影はしていない（ボタンの中身は試験で、見た目は既存の「統合」と同じ描画）
+- 後回し: サイドバーの要対応カード（`control_view.rs`）は changes_requested でも「Review」のまま（「マージする」は Fleet の見出しと会話の最後だけ）。CLI（`ne fleet review`）は衝突を
+  changes_requested にするだけで、取り込みは GUI の「マージする」か担当の手で行う
+- AI Review（Codex）の指摘 5 件のうち 4 件を直した（人間の了承のうえ）:
+  ①開始前の検査が差分だけで、差分が空のまま途中の merge（`MERGE_HEAD`）があると、それを `merge --abort` で消した → `MERGE_HEAD` / `CHERRY_PICK_HEAD` /
+  `REVERT_HEAD` / `REBASE_HEAD` があれば断る（中止するのは、この呼び出しが始めた merge だけになる）。
+  ②worktree の今のブランチを確かめずに merge した（別のブランチ・detached でも成功扱い）→ 下見したブランチを `chrome.task_conflict_branches` に覚え、
+  `merge_base_into_task_on` に渡して `symbolic-ref HEAD` と照らす（表示の `slot.branch` は git の状態に付いて動くので使わない）。
+  ④待っている間に担当が作業へ戻っても、遅れた結果が覚え直し・依頼・review_ready への遷移をした → 下見と同じく phase と作業の世代を照らし、違えば知らせるだけ。
+  ⑤衝突ファイルの読み取りの失敗で中止を飛ばし、終了ステータスも見ていなかった → 先に読み、結果にかかわらず中止を試みてから、それぞれの失敗を返す。
+  試験: project の試験に「途中の merge は残る」「別のブランチ / detached は断りコミットを作らない」、workspace の試験に「古い衝突の結果で頼まない」
+  「古い成功の結果で review_ready にしない」を足し、①②④の直しを 1 つずつ外すと落ちるのを確かめた（⑤は git の読み取りを失敗させる手が無く、読みで確認）。
+  ③（再起動後に「マージする」も「衝突を確かめる」も出ない）は、サイドバーの要対応カードが changes_requested でも Review（衝突を確かめる）を出し、
+  押せば覚え直せるので直さない
+- 2 回目の AI Review（Codex）の指摘 5 件のうち 2 件を直した（人間の了承のうえ）:
+  ③`branch.<task>.mergeOptions` に `--no-commit` があると、コミットされずに成功して UpToDate 扱い → review_ready になり、`MERGE_HEAD` が残った →
+  `--commit` を明示し、成功しても `MERGE_HEAD` が残っていればこの呼び出しの merge を中止して断る。
+  ⑤統合先をブランチ名で渡していたので、同じ名前のタグがあるとタグを取り込んだ（下見が比べる統合先の HEAD と食い違う）→ 統合先の HEAD の OID を渡し、
+  名前はコミットメッセージにだけ使う（`merge_base_into_task_on(host, dir, task_branch, base_oid, base_label)`）。
+  試験: project の試験に「統合先と同じ名前の古いタグ + `mergeOptions = --no-commit` でも merge コミットができる」を足し、`--commit` を外す・名前で merge する、の
+  それぞれで落ちるのを確かめた。
+  直さなかった 3 件（人間の判断）: ①検査から中止までの別プロセスの割り込み（押せるのは担当が止まっている時で、git をまたぐ排他は無い・過剰）、
+  ②下見の前に別ブランチへ切り替えていた場合（radar・統合も表示のブランチを使う前からの作り・動かない Task のブランチを持たせるのは別の Task）、
+  ④rebase などの途中の見逃し（rebase の途中は detached でブランチの照合で断る・残る cherry-pick の列の途中は失う物が無い）
+- 3 回目の AI Review（Codex）の指摘 3 件のうち 1 件を直した（人間の了承のうえ）: ①Task で ignore しているファイル（`.env` など）を統合先が追跡し始めると、git の
+  merge は断らずに上書きし、別のファイルで衝突して中止しても元の中身は戻らなかった → 統合先が merge-base から変えたパス（`integration_touches_on` を Task の
+  worktree で）と、未追跡・ignore したファイル（`ls-files --others --ignored --exclude-standard --directory`・ignore したフォルダは `dir/` の 1 行）を
+  `untracked_collides` で照らし、重なれば取り込まずに名指しして断る。試験: ignore したファイルとフォルダの中のファイルを統合先が追跡し始めた場面で断り、
+  中身が残る（照らしを外すと上書きされて落ちる）。直さなかった 2 件（人間の判断）: ②担当への依頼文がブランチ名で `git merge` させる（同名タグでも誤った成功には
+  ならず、git の警告と次の下見で分かる・OID で固定すると統合先が進んだ時に古い物を取り込ませる）、③`MERGE_HEAD` という名前のタグで途中と誤判定する（現実的でなく、
+  起きても断るだけ）
