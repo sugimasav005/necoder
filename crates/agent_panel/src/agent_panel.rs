@@ -6662,12 +6662,21 @@ PYEOF"#;
 
     /// [`Self::acquire_thread`] と同じく空のスレッドを使い回すか新しく足すが、**選択中のタブは動かさない**
     /// （Captain の `fleet_spawn_agent`・FLEET-V2 §4.6 — 台帳の知らせと同じ「表示中のタブは奪わない」）。
+    /// `keep` の永続 id のスレッド（Task の担当）と席に座っているスレッドは、空でも使い回さない。
     pub fn acquire_background_thread(
         &mut self,
         agent: Option<String>,
+        keep: &[&str],
         cx: &mut Context<Self>,
     ) -> usize {
-        let index = match self.reusable_thread() {
+        let reusable = self.threads.iter().enumerate().position(|(index, thread)| {
+            thread.entries.is_empty()
+                && !thread.running
+                && thread.done.is_none()
+                && !keep.contains(&thread.id.as_str())
+                && self.thread_seat(index).is_none()
+        });
+        let index = match reusable {
             Some(index) => index,
             None => self.push_thread(cx),
         };

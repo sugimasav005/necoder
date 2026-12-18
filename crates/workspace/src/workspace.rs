@@ -1673,6 +1673,9 @@ struct ChromeState {
     task_owner_threads: HashMap<SpaceId, Option<String>>,
     /// AI Review の往復中か（§4.6・1 回目の AI Review から統合・アーカイブまで）。正は DB の `ai_review_loops`。
     ai_review_loops: HashMap<SpaceId, bool>,
+    /// テスト: 担当の記録の読み出しを失敗させる（DB の一時的なエラーの代わり）。
+    #[cfg(test)]
+    fail_task_owner_reads: bool,
     /// 人がボタンで送った定型文（競合を直させる）。AI Review の指摘への返事に数えない（`HumanSend` で外す）。
     ai_review_unrelated_prompts: std::collections::HashSet<String>,
     /// AI Review の設定のポップオーバー（カードの ▾・開いている間だけ）。

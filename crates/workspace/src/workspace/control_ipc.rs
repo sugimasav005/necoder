@@ -111,6 +111,14 @@ pub(crate) fn err(message: impl std::fmt::Display) -> serde_json::Value {
     serde_json::json!({ "ok": false, "error": message.to_string() })
 }
 
+/// IPC で起こすスレッドの置き方。
+enum SpawnTarget<'a> {
+    /// 選択中にする（Task を作った時の担当）。
+    Selected,
+    /// 選択中のタブは変えない。`keep` の永続 id のスレッド（担当）は空でも使い回さない（`fleet_spawn_agent`）。
+    Background { keep: &'a [&'a str] },
+}
+
 /// Captain の席（`necoder mcp --captain`）からの要求か（`fleet_send` / `fleet_spawn_agent` の印・FLEET-V2 §4.6）。
 fn from_captain(params: &serde_json::Value) -> bool {
     params
@@ -476,7 +484,8 @@ impl Workspace {
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string);
                 // AI Review の往復中の Task には Captain から起こさせない（人間と担当で進める・FLEET-V2 §4.6）。
-                if from_captain(&params) {
+                let captain = from_captain(&params);
+                if captain {
                     if let Some(reason) = self.captain_tool_refusal(&task_id) {
                         let _ = respond.send(err(reason));
                         return;
@@ -508,6 +517,12 @@ impl Workspace {
                     let response = match record {
                         Ok(Some(record)) => workspace
                             .update(cx, |workspace, cx| {
+                                // 読んでいる間に往復が始まっていたら起こさない（最初の判定だけでは足りない）。
+                                if captain {
+                                    if let Some(reason) = workspace.captain_tool_refusal(&record.id) {
+                                        return err(reason);
+                                    }
+                                }
                                 workspace.open_folder_in_rail(
                                     host::LocalHost::shared(),
                                     record.root.clone(),
@@ -642,7 +657,11 @@ impl Workspace {
                     let _ = respond.send(ok(record_json(&record)));
                     return;
                 }
-                // 開いていない Task は台帳だけ進める（headless update と同じ内容を GUI の handle で）。
+                // 開いていない Task は台帳だけ進める（headless update と同じ内容を GUI の handle で）。統合・アーカイブ
+                // なら覚えている往復も終える（DB の行は遷移の書き込みが消す・前に開いていた Task の値を残さない）。
+                if matches!(phase, TaskPhase::Integrated | TaskPhase::Archived) {
+                    self.end_ai_review_loop(&SpaceId(task_id.clone()));
+                }
                 self.respond_from_storage(
                     respond,
                     move |storage| {
@@ -1299,7 +1318,7 @@ impl Workspace {
             .detach();
     }
 
-    fn session_index_by_task(&self, task_id: &str) -> Option<usize> {
+    pub(super) fn session_index_by_task(&self, task_id: &str) -> Option<usize> {
         self.project_sessions
             .projects
             .iter()
@@ -1315,19 +1334,39 @@ impl Workspace {
         prompt: Option<String>,
         cx: &mut Context<Self>,
     ) -> serde_json::Value {
-        // 記録の無い古い Task の担当を、新しいスレッドが立つ前に決めて残す（どのスレッドかはここでは使わない）。
-        self.task_owner_thread(index, cx);
-        self.ipc_spawn_into(index, agent, prompt, false, cx)
+        // 記録の無い古い Task の担当を、新しいスレッドが立つ前に決めて残す。担当は空でも使い回さない（Captain の
+        // 依頼やエージェントが担当に入らない）。
+        let owner = self
+            .task_owner_thread(index, cx)
+            .and_then(|(panel, thread)| panel.read(cx).thread_id(thread));
+        let keep: Vec<&str> = owner.iter().map(SharedString::as_ref).collect();
+        self.spawn_into(index, agent, prompt, SpawnTarget::Background { keep: &keep }, cx)
     }
 
     /// slot が開いている前提で thread を起こし（空スレッドは使い回し）、必要なら prompt を送る。`select` = 起こした
-    /// スレッドを選択中にする（Task を作った時の担当）。偽なら選択中のタブは変えない（Captain の `fleet_spawn_agent`）。
+    /// スレッドを選択中にする（Task を作った時の担当）。偽なら選択中のタブは変えない。
     pub(super) fn ipc_spawn_into(
         &mut self,
         index: usize,
         agent: Option<String>,
         prompt: Option<String>,
         select: bool,
+        cx: &mut Context<Self>,
+    ) -> serde_json::Value {
+        let target = if select {
+            SpawnTarget::Selected
+        } else {
+            SpawnTarget::Background { keep: &[] }
+        };
+        self.spawn_into(index, agent, prompt, target, cx)
+    }
+
+    fn spawn_into(
+        &mut self,
+        index: usize,
+        agent: Option<String>,
+        prompt: Option<String>,
+        target: SpawnTarget<'_>,
         cx: &mut Context<Self>,
     ) -> serde_json::Value {
         // Task セルにも出す。IPC の起動先は初期パネルに固定し、UI の選択に左右されない。
@@ -1344,10 +1383,9 @@ impl Workspace {
         }
         let panel = self.project_sessions.sessions[index].fleet_agents[0].clone();
         let thread_index = panel.update(cx, |panel, cx| {
-            let thread_index = if select {
-                panel.acquire_thread(agent, cx)
-            } else {
-                panel.acquire_background_thread(agent, cx)
+            let thread_index = match target {
+                SpawnTarget::Selected => panel.acquire_thread(agent, cx),
+                SpawnTarget::Background { keep } => panel.acquire_background_thread(agent, keep, cx),
             };
             if let Some(prompt) = prompt {
                 // TurnStarted → 台帳 working は既存経路で遷移

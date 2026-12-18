@@ -2369,4 +2369,192 @@ mod tests {
         assert_eq!(again, Some(first), "2 回目からは記録が正（選択中のタブに付いて行かない）");
         std::fs::remove_dir_all(&base).ok();
     }
+
+    /// 空の担当（分解案の承認で起こした直後・最初の指示の前）: Captain の `fleet_spawn_agent` は担当を使い回さず
+    /// 別のスレッドを起こす（Captain の依頼が担当に入らない・その後の AI Review の結果も混ざらない）。
+    #[gpui::test]
+    fn the_captain_never_reuses_an_empty_owner(cx: &mut gpui::TestAppContext) {
+        let Some((base, _storage, workspace, cx, space)) = owner_fixture("empty_owner", cx) else {
+            return;
+        };
+        let owner_id = workspace.update(cx, |workspace, cx| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.spawn_task_owner(index, None, None, cx);
+            workspace.known_task_owner(&space).expect("担当").to_string()
+        });
+        cx.run_until_parked();
+        let spawned = ipc(
+            &workspace,
+            "spawn_agent",
+            serde_json::json!({ "task_id": space.as_str(), "prompt": "再レビューして", "captain": true }),
+            cx,
+        );
+        assert_eq!(spawned["ok"], true, "{spawned}");
+        let helper = spawned["result"]["thread_index"].as_u64().expect("添字") as usize;
+        let panel = workspace.update(cx, |workspace, _| task_panel(workspace, &space));
+        panel.read_with(cx, |panel, _| {
+            let owner = panel.thread_position(&owner_id).expect("担当");
+            assert_ne!(helper, owner, "空の担当は使い回さない");
+            assert!(panel.transcript_lines(owner, 10).is_empty(), "担当に Captain の依頼が入らない");
+            assert!(received(panel, helper, "再レビューして"));
+        });
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.known_task_owner(&space), Some(owner_id.as_str()));
+        });
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// 担当の記録を DB から読めなかった時は「記録なし」と見なさない: 選択中のタブを担当に決めず、記録も上書きしない。
+    /// 読めるようになれば記録どおりの担当に戻る。
+    #[gpui::test]
+    fn a_failed_owner_read_neither_guesses_nor_overwrites(cx: &mut gpui::TestAppContext) {
+        let Some((base, storage, workspace, cx, space)) = owner_fixture("owner_read", cx) else {
+            return;
+        };
+        let owner_id = workspace.update(cx, |workspace, cx| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.spawn_task_owner(index, None, Some("境界を直して".to_string()), cx);
+            workspace.known_task_owner(&space).expect("担当").to_string()
+        });
+        cx.run_until_parked();
+        let panel = workspace.update(cx, |workspace, _| task_panel(workspace, &space));
+        let other = panel.update(cx, |panel, cx| {
+            let other = panel.new_thread_index(cx);
+            panel.select_thread(other, cx);
+            other
+        });
+        let owner_of = |workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let index = workspace.session_index_for_space(&space).expect("Task");
+                workspace.task_owner_thread(index, cx).map(|(_, thread)| thread)
+            })
+        };
+        workspace.update(cx, |workspace, _| {
+            workspace.chrome.task_owner_threads.clear();
+            workspace.chrome.fail_task_owner_reads = true;
+        });
+        assert_eq!(owner_of(&workspace, cx), None, "読めない時は担当を決めない");
+        assert_eq!(
+            storage.load_task_owner_thread(space.as_str()).unwrap().as_deref(),
+            Some(owner_id.as_str()),
+            "本来の担当を上書きしない"
+        );
+        workspace.update(cx, |workspace, _| workspace.chrome.fail_task_owner_reads = false);
+        let owner = panel.read_with(cx, |panel, _| panel.thread_position(&owner_id).expect("担当"));
+        assert_ne!(owner, other);
+        assert_eq!(owner_of(&workspace, cx), Some(owner), "読めれば記録どおり");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// 開いていない Task を GUI 経由の CLI（`update_task`）で統合したら、覚えていた往復も終わり、Captain の道具が
+    /// 断られ続けない。
+    #[gpui::test]
+    fn integrating_a_closed_task_through_the_gui_ends_its_review_loop(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let Some((base, storage, workspace, cx, space)) = owner_fixture("closed_loop", cx) else {
+            return;
+        };
+        let repository = workspace.read_with(cx, |workspace, _| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.project_sessions.projects[index].repository_key().to_string()
+        });
+        storage
+            .upsert_task_space(&storage::TaskSpaceRecord {
+                id: "space-closed".into(),
+                repository_id: repository,
+                root: base.join("repo-worktrees/closed"),
+                branch: Some("task/closed".into()),
+                title: "閉じた Task".into(),
+                kind: SpaceKind::Task,
+                phase: TaskPhase::MergeReady,
+                base_oid: None,
+                head_oid: None,
+                result_summary: None,
+                depends_on: Vec::new(),
+                parent: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .expect("台帳に書ける");
+        let closed = SpaceId("space-closed".to_string());
+        let refused = |workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext| {
+            workspace.update(cx, |workspace, _| workspace.captain_tool_refusal("space-closed").is_some())
+        };
+        workspace.update(cx, |workspace, _| workspace.start_ai_review_loop(&closed));
+        assert!(refused(&workspace, cx), "往復中は断る");
+        let integrated = ipc(
+            &workspace,
+            "update_task",
+            serde_json::json!({ "task_id": "space-closed", "phase": "integrated" }),
+            cx,
+        );
+        assert_eq!(integrated["ok"], true, "{integrated}");
+        assert!(!storage.ai_review_loop_active("space-closed").unwrap());
+        assert!(!refused(&workspace, cx), "統合の後は通す（覚えていた値を残さない）");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// 開いていない Task への Captain の `fleet_spawn_agent`: 台帳を読んでいる間に往復が始まったら、開く前に断る。
+    #[gpui::test]
+    fn a_spawn_for_a_closed_task_checks_the_loop_again_after_loading(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let Some((base, storage, workspace, cx, space)) = owner_fixture("spawn_race", cx) else {
+            return;
+        };
+        let repo = base.join("repo");
+        let later = base.join("repo-worktrees").join("later");
+        let added = child_process::command("git")
+            .current_dir(&repo)
+            .args(["worktree", "add", "-q", "-b", "task/later", later.to_str().expect("パス")])
+            .output()
+            .expect("git を起動できる");
+        assert!(added.status.success(), "{added:?}");
+        let later = paths::canonicalize(&later).expect("worktree がある");
+        let id = project::stable_worktree_id_on(host::LocalHost::shared().as_ref(), &later);
+        let repository = workspace.read_with(cx, |workspace, _| {
+            let index = workspace.session_index_for_space(&space).expect("Task");
+            workspace.project_sessions.projects[index].repository_key().to_string()
+        });
+        storage
+            .upsert_task_space(&storage::TaskSpaceRecord {
+                id: id.clone(),
+                repository_id: repository,
+                root: later.clone(),
+                branch: Some("task/later".into()),
+                title: "後の Task".into(),
+                kind: SpaceKind::Task,
+                phase: TaskPhase::ReviewReady,
+                base_oid: None,
+                head_oid: None,
+                result_summary: None,
+                depends_on: Vec::new(),
+                parent: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .expect("台帳に書ける");
+        // 要求は最初の判定を通り、台帳を読みに行く。その間に人間が AI Review を押した。
+        let reply = workspace.update(cx, |workspace, cx| {
+            let reply = workspace.test_control_request(
+                "spawn_agent",
+                serde_json::json!({ "task_id": id, "prompt": "再レビューして", "captain": true }),
+                cx,
+            );
+            workspace.start_ai_review_loop(&SpaceId(id.clone()));
+            reply
+        });
+        cx.run_until_parked();
+        let response = reply.try_recv().expect("応答がある");
+        assert_eq!(response["ok"], false, "{response}");
+        assert!(
+            matches_template(response["error"].as_str().expect("理由"), "ipc.err_ai_review_loop"),
+            "{response}"
+        );
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.session_index_by_task(&id).is_none(), "断ったら開かない");
+        });
+        std::fs::remove_dir_all(&base).ok();
+    }
 }

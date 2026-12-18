@@ -520,18 +520,21 @@ Captain が起こした 2 本目のスレッドへ届いた。原因は 3 つ:
     起こしたスレッド。同じフォルダに新しい Task を作ったら消す（経緯の `forget_ai_review_history` と同じ所・CLI の直接の作成も）
   - 記録の無い古い Task は、最初に担当が要った時（AI Review・`fleet_send`・`fleet_spawn_agent` の前）に前の選び方（選択中の普通の
     スレッド → 最初の普通のスレッド）で決めて記録する。記録があるのにそのスレッドが閉じられていたら担当は無し: AI Review の結果は
-    necoder が新しく起こしてそれを担当にし、Captain の `fleet_send` は理由を付けて断る（`fleet_spawn_agent` を案内する）
+    necoder が新しく起こしてそれを担当にし、Captain の `fleet_send` は理由を付けて断る（`fleet_spawn_agent` を案内する）。
+    DB を読めなかった時は「記録なし」と見なさない（担当を決めず・書かず・覚えない＝本来の担当を上書きしない）
   - `fleet_send` は担当が作業中なら送信待ちに積む（人の発話ではないので `human_send` にしない）。`fleet_spawn_agent` は空のスレッドを
-    使い回すか末尾に足すが、選択中のタブは変えない（`acquire_background_thread`）。Task 行の「頼んだこと」は担当の `last_prompt`
+    使い回すか末尾に足すが、選択中のタブは変えない（`acquire_background_thread`）。担当と席のスレッドは空でも使い回さない
+    （分解案の承認で起こした直後の担当に Captain の依頼が入らない）。開いていない Task へは台帳を読んだ後にも往復中かを確かめ直す。Task 行の「頼んだこと」は担当の `last_prompt`
     （担当が閉じられていれば前の選び方）
   - 往復は DB の `ai_review_loops`。**AI Review を押した時**に始める（差分を取る間に Captain が別のレビューを起こさないよう、送れる前から。
     差分が空・失敗でも往復は始まったまま）。終わりは統合・アーカイブの遷移（`commit_task_transition` が消す＝ CLI の遷移でも同じ）と、
-    同じフォルダに新しい Task を作った時。Captain の席からの要求は MCP（`--captain`・remote の統合先も同じ）が `captain: true` を付け、
+    同じフォルダに新しい Task を作った時（開いていない Task を GUI 経由の `update_task` で統合・アーカイブした時も、覚えていた値を消す）。Captain の席からの要求は MCP（`--captain`・remote の統合先も同じ）が `captain: true` を付け、
     GUI が往復中なら断る（印の無い人間の CLI `necoder fleet send` は断らない）
   - `ai_review_started` は依頼をレビュー担当へ送れた時に書く（payload = レビュー担当のスレッド名）。起こさない判定は**届ける時**に行う:
     台帳の未読が「開始」と「往復中の Task の review_ready / `ai_review`」だけなら起こさず、読んだ位置も進めない（次に起こす知らせへ
     同乗する）。往復の前に出た review_ready でも、届ける前に往復が始まっていれば起こさない
-- **後回し**（別の機能として検討）: 人間が担当を替える操作（UI-SPEC で決めてから）。修正のコミットの後に AI Review を自動で回し直す（プロジェクトの設定にし、Captain が Task を出す時に
+- **後回し**（別の機能として検討）: 人間が担当を替える操作（UI-SPEC で決めてから）。記録の無い古い Task に普通のスレッドが 1 本も
+  無い時に Captain が起こしたスレッドが担当に決まりうる件（AI Review の指摘・2026-12-18。直すならスレッドの用途を DB に残す）。修正のコミットの後に AI Review を自動で回し直す（プロジェクトの設定にし、Captain が Task を出す時に
   指示する案）。会話の交代の前置きに「静観」の理由を残す（往復中に Captain を外せば、この件には要らない）
 
 ## 5. Captain

@@ -8,27 +8,47 @@
 //!   Captain の `fleet_send` / `fleet_spawn_agent` を断り、review_ready と `ai_review` では Captain を起こさない
 use crate::workspace::*;
 
+/// 記録した担当の読み出しの結果。
+enum OwnerRecord {
+    Recorded(String),
+    /// 記録の無い Task（§4.6 の前に作った Task・CLI だけで作った Task）。
+    Missing,
+    /// DB を読めなかった。記録が無いとは限らないので、担当を決めも書きもしない（本来の担当を上書きしない）。
+    Unknown,
+}
+
 /// 台帳の種類: AI Review を始めた（payload = `reviewer`）。Captain は起こさない（次の wake に同乗する）。
 pub(crate) const AI_REVIEW_STARTED_EVENT: &str = "ai_review_started";
 
 impl Workspace {
-    /// 記録された担当の永続 id（最初に要る時に DB から読む）。`None` = 記録の無い Task。
-    fn recorded_task_owner(&mut self, space: &SpaceId) -> Option<String> {
+    /// 記録された担当の永続 id（最初に要る時に DB から読む）。読めなかった時は覚えない（次にまた読む）。
+    fn recorded_task_owner(&mut self, space: &SpaceId) -> OwnerRecord {
         if let Some(known) = self.chrome.task_owner_threads.get(space) {
-            return known.clone();
+            return match known {
+                Some(thread_id) => OwnerRecord::Recorded(thread_id.clone()),
+                None => OwnerRecord::Missing,
+            };
         }
-        let loaded = self.persistence.storage.as_ref().and_then(|storage| {
-            storage
-                .load_task_owner_thread(space.as_str())
-                .unwrap_or_else(|error| {
-                    eprintln!("Task の担当のスレッドを読めない: {error:#}");
-                    None
-                })
-        });
-        self.chrome
-            .task_owner_threads
-            .insert(space.clone(), loaded.clone());
-        loaded
+        let loaded = match self.persistence.storage.as_ref() {
+            None => Ok(None),
+            #[cfg(test)]
+            Some(_) if self.chrome.fail_task_owner_reads => {
+                Err(anyhow::anyhow!("試験: 担当の読み出しを失敗させる"))
+            }
+            Some(storage) => storage.load_task_owner_thread(space.as_str()),
+        };
+        match loaded {
+            Ok(loaded) => {
+                self.chrome
+                    .task_owner_threads
+                    .insert(space.clone(), loaded.clone());
+                loaded.map_or(OwnerRecord::Missing, OwnerRecord::Recorded)
+            }
+            Err(error) => {
+                eprintln!("Task の担当のスレッドを読めない: {error:#}");
+                OwnerRecord::Unknown
+            }
+        }
     }
 
     /// 読み込み済みの担当の永続 id（描画用・DB は読まない）。
@@ -52,7 +72,8 @@ impl Workspace {
     }
 
     /// Task の担当のスレッド（パネル, 添字）。記録があればその id のスレッド（閉じられていれば `None`）。記録の無い
-    /// 古い Task は前の選び方（[`Self::legacy_task_owner`]）で決めて、その場で記録する。
+    /// 古い Task は前の選び方（[`Self::legacy_task_owner`]）で決めて、その場で記録する。DB を読めなかった時は
+    /// `None`（選択中のタブを担当にしない・記録も書かない）。
     pub(crate) fn task_owner_thread(
         &mut self,
         index: usize,
@@ -66,8 +87,9 @@ impl Workspace {
             .id
             .clone();
         match self.recorded_task_owner(&space) {
-            Some(thread_id) => self.thread_in_task(index, &thread_id, cx),
-            None => {
+            OwnerRecord::Recorded(thread_id) => self.thread_in_task(index, &thread_id, cx),
+            OwnerRecord::Unknown => None,
+            OwnerRecord::Missing => {
                 let (panel, thread) = self.legacy_task_owner(index, cx)?;
                 if let Some(thread_id) = panel.read(cx).thread_id(thread) {
                     self.record_task_owner(&space, &thread_id);
