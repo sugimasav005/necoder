@@ -323,7 +323,8 @@ pub(crate) fn tool_schemas() -> Value {
                         "goal": { "type": "string", "description": "目的（何のために何を変えるか）" },
                         "done_when": { "type": "string", "description": "完了条件（通るべき検証コマンドや、観察できる結果）" },
                         "scope": { "type": "string", "description": "触ってよい範囲（ファイルやディレクトリ）。他の行と重ねない" },
-                        "agent": { "type": "string", "description": "担当エージェントの表示名（省略 = 既定のエージェント）" }
+                        "agent": { "type": "string", "description": "担当エージェントの表示名（省略 = 既定のエージェント）" },
+                        "backlog_ids": { "type": "array", "items": { "type": "integer" }, "description": "この行の素にした範囲外の指摘の id（fleet_backlog・Captain の席だけ）。付けた指摘は proposed になり、fleet_backlog に出なくなる" }
                     } }
                 },
                 "note": { "type": "string", "description": "この分け方にした理由（人間が承認の判断に使う）" }
@@ -360,6 +361,11 @@ fn captain_only_tool_schemas() -> Value {
                     "description": "理由を 1 行で（例: worktree の中で cargo test を走らせるだけ。書き込みなし）"
                 }
             } }
+        },
+        {
+            "name": "fleet_backlog",
+            "description": "このリポジトリの範囲外の指摘の置き場（open の物だけ・古い順）。AI Review で担当が「妥当だがこの Task の範囲外」と判定した指摘で、次の Task を提案する時の素にする。使った指摘は fleet_propose_tasks の行の backlog_ids に id を付ける（proposed になる）。不要にするのは人間。",
+            "inputSchema": { "type": "object", "properties": {} }
         }
     ])
 }
@@ -417,8 +423,9 @@ fn call_tool(
         "fleet_digest" => tool_fleet_digest(&arguments),
         "fleet_set_depends" => tool_fleet_set_depends(&arguments),
         "fleet_events" => tool_fleet_events(&arguments),
-        "fleet_propose_tasks" => tool_fleet_propose(&arguments, root, repository),
+        "fleet_propose_tasks" => tool_fleet_propose(&arguments, root, repository, captain),
         "fleet_recommend" => tool_fleet_recommend(&arguments),
+        "fleet_backlog" => tool_fleet_backlog(root, repository),
         other => Err(format!("未知のツール: {other}")),
     }
 }
@@ -577,12 +584,29 @@ fn tool_fleet_create(arguments: &Value, root: &Path) -> Result<String, String> {
 }
 
 /// 分解案を出す（worktree は作らない・FLEET-V2 §5.5）。返り値は承認待ちの案の id。
+/// 行の `backlog_ids`（範囲外の指摘を `proposed` にする・FLEET-V2 §4.6）は Captain の席だけ。ほかの版からは何も置かずに断る
+/// （`fleet_backlog` を出していない版から一覧の指摘を外せないように）。
 fn tool_fleet_propose(
     arguments: &Value,
     root: &Path,
     repository: Option<&str>,
+    captain: bool,
 ) -> Result<String, String> {
+    let has_backlog_ids = arguments
+        .get("tasks")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| rows.iter().any(|row| row.get("backlog_ids").is_some()));
+    if has_backlog_ids && !captain {
+        return Err(i18n::t!("captain.proposal_err_backlog_not_captain"));
+    }
     super::fleet::propose_tasks(root, repository, arguments)
+        .map_err(|error| format!("{error:#}"))
+        .and_then(|result| serde_json::to_string_pretty(&result).map_err(|error| error.to_string()))
+}
+
+/// 範囲外の指摘の置き場の `open` の一覧（FLEET-V2 §4.6・Captain の席だけ）。
+fn tool_fleet_backlog(root: &Path, repository: Option<&str>) -> Result<String, String> {
+    super::fleet::backlog(root, repository)
         .map_err(|error| format!("{error:#}"))
         .and_then(|result| serde_json::to_string_pretty(&result).map_err(|error| error.to_string()))
 }
@@ -1032,6 +1056,97 @@ mod tests {
         if let Err(error) = std::fs::remove_dir_all(&root) {
             eprintln!("一時フォルダを消せない: {error}");
         }
+    }
+
+    /// 範囲外の指摘の置き場（FLEET-V2 §4.6）: `fleet_backlog` は Captain の席だけ（Full 版の一覧にも skills の本文にも
+    /// 出ず、名前で呼んでも断る）。返すのは `open` だけで、分解案の行に id を付けると `proposed` になって出なくなる。
+    /// 人間が `dismissed` にした物も出ない。分解案の行の id が数でなければ何も置かずに断る。
+    #[test]
+    fn the_backlog_tool_is_the_captains_alone_and_returns_only_open_items() {
+        let root = scratch("backlog");
+        let captain = tool_names(&Profile::Captain, &root);
+        let full = tool_names(&Profile::Full, &root);
+        let remote = tool_names(&Profile::RemoteCaptain { repository: "remote:repo".into() }, &root);
+        assert!(captain.iter().any(|name| name == "fleet_backlog"));
+        assert!(remote.iter().any(|name| name == "fleet_backlog"));
+        assert!(!full.iter().any(|name| name == "fleet_backlog"));
+        assert!(!tool_schemas().as_array().unwrap().iter().any(|tool| tool["name"] == "fleet_backlog"));
+        let (refused, message) = call(&root, &Profile::Full, "fleet_backlog", json!({}));
+        assert!(refused && message.contains("Captain の席だけ"), "{message}");
+
+        let storage = storage::Storage::open(&root.join("necoder.db")).expect("DB を開ける");
+        let item = |point: &str| storage::NewBacklogItem {
+            repository_id: "repo".into(),
+            task_id: "task-a".into(),
+            task_title: "境界".into(),
+            point: point.into(),
+            reason: "範囲外".into(),
+        };
+        storage
+            .insert_review_backlog(&[item("ログ"), item("設定"), item("再試行")])
+            .unwrap();
+        let other = storage::NewBacklogItem { repository_id: "other".into(), ..item("別の repo") };
+        storage.insert_review_backlog(&[other]).unwrap();
+        let ids: Vec<i64> = storage
+            .load_review_backlog("repo", None)
+            .unwrap()
+            .iter()
+            .map(|record| record.id)
+            .collect();
+        let points = |storage: &storage::Storage| -> Vec<String> {
+            super::super::fleet::open_backlog(storage, "repo")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["point"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(points(&storage), ["ログ", "設定", "再試行"]);
+
+        // 分解案の行に置き場の id を付ける（Captain が提案に使った）→ proposed。
+        let arguments = json!({ "tasks": [
+            { "title": "ログ", "goal": "g", "done_when": "d", "backlog_ids": [ids[0]] }
+        ] });
+        let backlog_ids = workspace::proposed_backlog_ids(&arguments).unwrap();
+        let record = storage::CaptainProposalRecord {
+            id: workspace::new_proposal_id(),
+            repository_id: "repo".into(),
+            root: root.clone(),
+            note: None,
+            tasks: "[]".into(),
+            status: storage::ProposalStatus::Pending,
+            outcome: None,
+            created_at: 1,
+            resolved_at: None,
+        };
+        let proposed = super::super::fleet::store_proposal(&storage, &record, &backlog_ids).unwrap();
+        assert_eq!(proposed, [ids[0]]);
+        // 人間が不要にした → dismissed。
+        storage
+            .resolve_review_backlog("repo", &[ids[1]], storage::BacklogStatus::Dismissed)
+            .unwrap();
+        assert_eq!(points(&storage), ["再試行"], "open だけが残る");
+
+        let (refused, message) = call(
+            &root,
+            &Profile::Captain,
+            "fleet_propose_tasks",
+            json!({ "tasks": [ { "title": "x", "goal": "y", "done_when": "z", "backlog_ids": ["1"] } ] }),
+        );
+        assert!(refused && message.contains("backlog_ids"), "{message}");
+
+        // Captain の席でない版（Full）からの backlog_ids は、何も置かずに断る（指摘は open のまま）。
+        let (refused, message) = call(
+            &root,
+            &Profile::Full,
+            "fleet_propose_tasks",
+            json!({ "tasks": [ { "title": "x", "goal": "y", "done_when": "z", "backlog_ids": [ids[2]] } ] }),
+        );
+        assert!(refused && message.contains("backlog_ids"), "{message}");
+        assert_eq!(points(&storage), ["再試行"], "Full からは外せない");
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 分解案の引数は GUI や DB に触れる前に確かめる（目的と完了条件が無い案は受けない）。

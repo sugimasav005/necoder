@@ -297,6 +297,69 @@ pub struct RepositoryEvent {
     pub title: Option<String>,
 }
 
+/// 範囲外の指摘の置き場の 1 件の状態（FLEET-V2 §4.6）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BacklogStatus {
+    /// まだ誰も使っていない（Captain の `fleet_backlog` と Fleet の一覧に出る）。
+    Open,
+    /// Captain が分解案の行の素にした。
+    Proposed,
+    /// 人間が要らないとした。
+    Dismissed,
+}
+
+impl BacklogStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BacklogStatus::Open => "open",
+            BacklogStatus::Proposed => "proposed",
+            BacklogStatus::Dismissed => "dismissed",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "open" => Some(BacklogStatus::Open),
+            "proposed" => Some(BacklogStatus::Proposed),
+            "dismissed" => Some(BacklogStatus::Dismissed),
+            _ => None,
+        }
+    }
+}
+
+/// 置き場へ入れる 1 件（担当が「妥当だがこの Task の範囲外」と書いた行）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewBacklogItem {
+    pub repository_id: String,
+    pub task_id: String,
+    pub task_title: String,
+    pub point: String,
+    pub reason: String,
+}
+
+/// 置き場の 1 件（FLEET-V2 §4.6・表 `review_backlog`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BacklogRecord {
+    pub id: i64,
+    pub repository_id: String,
+    pub task_id: String,
+    pub task_title: String,
+    pub point: String,
+    pub reason: String,
+    pub status: BacklogStatus,
+    pub created_at: i64,
+}
+
+/// 同じ要点か見分けるための鍵（空白と大文字小文字の違いを無視する。日本語は語の間に空白を入れたり入れなかったり
+/// するので、空白は詰めるのではなく除く）。
+pub fn backlog_point_key(point: &str) -> String {
+    point
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 /// 分解案の裁き（FLEET-V2 §5.5）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProposalStatus {
@@ -1298,6 +1361,162 @@ impl Storage {
         })
     }
 
+    // ── 範囲外の指摘の置き場（FLEET-V2 §4.6） ──
+
+    /// 置き場へ足す。同じ Task の同じ要点（[`backlog_point_key`]・状態を問わない）が既にあれば足さない。
+    /// 返すのは新しく足した件数。要点が空の物は足さない。
+    pub fn insert_review_backlog(&self, items: &[NewBacklogItem]) -> Result<usize> {
+        let items = items.to_vec();
+        let now = unix_ms();
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                let mut inserted = 0;
+                for item in items {
+                    let key = backlog_point_key(&item.point);
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let mut rows = conn
+                        .query(
+                            "SELECT 1 FROM review_backlog WHERE task_id = ?1 AND point_key = ?2",
+                            (item.task_id.as_str(), key.as_str()),
+                        )
+                        .await
+                        .context("review_backlog の読み出しに失敗")?;
+                    if rows.next().await.context("review_backlog 行の取得に失敗")?.is_some() {
+                        continue;
+                    }
+                    drop(rows);
+                    conn.execute(
+                        "INSERT INTO review_backlog
+                         (repository_id, task_id, task_title, point, point_key, reason, status, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                        (
+                            item.repository_id.as_str(),
+                            item.task_id.as_str(),
+                            item.task_title.as_str(),
+                            item.point.trim(),
+                            key.as_str(),
+                            item.reason.trim(),
+                            BacklogStatus::Open.as_str(),
+                            now,
+                        ),
+                    )
+                    .await
+                    .context("review_backlog の追記に失敗")?;
+                    inserted += 1;
+                }
+                Ok(inserted)
+            })
+        })
+    }
+
+    /// リポジトリの置き場（古い順）。`status` を渡せばその状態だけ。
+    pub fn load_review_backlog(
+        &self,
+        repository_id: &str,
+        status: Option<BacklogStatus>,
+    ) -> Result<Vec<BacklogRecord>> {
+        let repository_id = repository_id.to_string();
+        self.query_review_backlog(
+            "SELECT id, repository_id, task_id, task_title, point, reason, status, created_at
+             FROM review_backlog WHERE repository_id = ?1 ORDER BY id ASC",
+            repository_id,
+        )
+        .map(|records| {
+            records
+                .into_iter()
+                .filter(|record| status.is_none_or(|status| record.status == status))
+                .collect()
+        })
+    }
+
+    /// Task の置き場（状態を問わず古い順）。次の AI Review の「範囲外として見送り済み」と、統合の知らせの件数に使う。
+    pub fn load_task_review_backlog(&self, task_id: &str) -> Result<Vec<BacklogRecord>> {
+        self.query_review_backlog(
+            "SELECT id, repository_id, task_id, task_title, point, reason, status, created_at
+             FROM review_backlog WHERE task_id = ?1 ORDER BY id ASC",
+            task_id.to_string(),
+        )
+    }
+
+    fn query_review_backlog(&self, sql: &'static str, key: String) -> Result<Vec<BacklogRecord>> {
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                let mut rows = conn
+                    .query(sql, (key.as_str(),))
+                    .await
+                    .context("review_backlog の読み出しに失敗")?;
+                let mut result = Vec::new();
+                while let Some(row) = rows.next().await.context("review_backlog 行の取得に失敗")? {
+                    let text = |index: usize, what: &str| -> Result<String> {
+                        Ok(row
+                            .get_value(index)?
+                            .as_text()
+                            .with_context(|| format!("review_backlog {what}"))?
+                            .clone())
+                    };
+                    let status = text(6, "status")?;
+                    result.push(BacklogRecord {
+                        id: *row.get_value(0)?.as_integer().context("review_backlog id")?,
+                        repository_id: text(1, "repository_id")?,
+                        task_id: text(2, "task_id")?,
+                        task_title: text(3, "task_title")?,
+                        point: text(4, "point")?,
+                        reason: text(5, "reason")?,
+                        status: BacklogStatus::from_str(&status)
+                            .with_context(|| format!("review_backlog の未知の状態: {status}"))?,
+                        created_at: *row
+                            .get_value(7)?
+                            .as_integer()
+                            .context("review_backlog created_at")?,
+                    });
+                }
+                Ok(result)
+            })
+        })
+    }
+
+    /// 同じフォルダに新しい Task を作った。Task の id は worktree の場所から決まるので、前の Task の置き場を
+    /// 新しい Task の物と数えないよう `task_id` を付け替える（置き場からは消さない・Captain の素として残す）。
+    pub fn retire_task_review_backlog(&self, task_id: &str) -> Result<()> {
+        let task_id = task_id.to_string();
+        let now = unix_ms();
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                conn.execute(
+                    "UPDATE review_backlog SET task_id = ?1 || '#retired-' || ?2, updated_at = ?2
+                     WHERE task_id = ?1",
+                    (task_id.as_str(), now),
+                )
+                .await
+                .context("review_backlog の切り離しに失敗")?;
+                Ok(())
+            })
+        })
+    }
+
+    /// リポジトリの `open` の物のうち `ids` を `to` にする（Captain の提案で `proposed`・人間の操作で `dismissed`）。
+    /// 返すのは変えた id（別のリポジトリ・もう `open` でない・無い id は変えない）。
+    pub fn resolve_review_backlog(
+        &self,
+        repository_id: &str,
+        ids: &[i64],
+        to: BacklogStatus,
+    ) -> Result<Vec<i64>> {
+        let repository_id = repository_id.to_string();
+        let ids = ids.to_vec();
+        let now = unix_ms();
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                // 途中で失敗しても一部だけ変わらないよう 1 トランザクションで。
+                conn.execute("BEGIN", ()).await.context("review_backlog begin")?;
+                let outcome = update_backlog_status(conn, &repository_id, &ids, to, now).await;
+                finish_transaction(conn, outcome).await
+            })
+        })
+    }
+
     // ── Captain の読んだ位置と分解案（FLEET-V2 §5.3 / §5.5） ──
 
     /// 台帳の末尾の通し番号（空なら 0）。初めて任命されたリポジトリの読んだ位置をここから始める
@@ -1435,7 +1654,19 @@ impl Storage {
 
     /// 分解案を保存し、台帳に `captain_proposed` を積む（1 トランザクション）。
     pub fn insert_captain_proposal(&self, proposal: &CaptainProposalRecord) -> Result<()> {
+        self.insert_captain_proposal_with_backlog(proposal, &[]).map(|_| ())
+    }
+
+    /// 分解案を置き、行の素にした範囲外の指摘（FLEET-V2 §4.6）を `proposed` にする（**1 トランザクション**）。
+    /// 返すのは印を付けた id（別のリポジトリ・もう `open` でない・無い id は変えない）。どこかで失敗すれば案も印も残らない。
+    pub fn insert_captain_proposal_with_backlog(
+        &self,
+        proposal: &CaptainProposalRecord,
+        backlog_ids: &[i64],
+    ) -> Result<Vec<i64>> {
         let proposal = proposal.clone();
+        let backlog_ids = backlog_ids.to_vec();
+        let now = unix_ms();
         self.run(move |conn| {
             futures::executor::block_on(async {
                 conn.execute("BEGIN", ()).await.context("proposal begin")?;
@@ -1467,7 +1698,14 @@ impl Storage {
                     )
                     .await
                     .context("captain_proposed の追記に失敗")?;
-                    Ok::<(), anyhow::Error>(())
+                    update_backlog_status(
+                        conn,
+                        &proposal.repository_id,
+                        &backlog_ids,
+                        BacklogStatus::Proposed,
+                        now,
+                    )
+                    .await
                 }
                 .await;
                 finish_transaction(conn, outcome).await
@@ -3985,7 +4223,57 @@ async fn initialize_schema(conn: &turso::Connection) -> Result<()> {
     )
     .await
     .context("ai_review_loops 作成に失敗")?;
+    // 範囲外の指摘の置き場（FLEET-V2 §4.6）。担当が「妥当だがこの Task の範囲外」と書いた行だけ。Captain の会話ではなく
+    // ここに持つ（会話を交代しても失われない）。同じ Task の同じ要点（`point_key`）は 1 件。
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS review_backlog (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            repository_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            task_title TEXT NOT NULL,
+            point TEXT NOT NULL,
+            point_key TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )",
+        (),
+    )
+    .await
+    .context("review_backlog 作成に失敗")?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS review_backlog_task ON review_backlog (task_id, point_key)",
+        (),
+    )
+    .await
+    .context("review_backlog index 作成に失敗")?;
     Ok(())
+}
+
+/// 置き場の `open` の物のうち `ids` を `to` にする（トランザクションは呼ぶ側が張る）。返すのは変えた id。
+async fn update_backlog_status(
+    conn: &turso::Connection,
+    repository_id: &str,
+    ids: &[i64],
+    to: BacklogStatus,
+    now: i64,
+) -> Result<Vec<i64>> {
+    let mut changed = Vec::new();
+    for &id in ids {
+        let count = conn
+            .execute(
+                "UPDATE review_backlog SET status = ?3, updated_at = ?4
+                 WHERE id = ?1 AND repository_id = ?2 AND status = ?5",
+                (id, repository_id, to.as_str(), now, BacklogStatus::Open.as_str()),
+            )
+            .await
+            .context("review_backlog の更新に失敗")?;
+        if count > 0 && !changed.contains(&id) {
+            changed.push(id);
+        }
+    }
+    Ok(changed)
 }
 
 /// `BEGIN` 済みのトランザクションを結果に応じて確定 / 取り消す。
@@ -5957,6 +6245,102 @@ mod tests {
         assert_eq!(
             storage.load_task_owner_thread("space-b").unwrap().as_deref(),
             Some("thread-9")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 範囲外の指摘の置き場: 同じ Task の同じ要点は 1 件（状態を問わない）。`open` だけを読め、提案と人間の操作で
+    /// `open` から外れる（別のリポジトリ・もう `open` でない物は変えない）。開き直しを越える。
+    #[test]
+    fn review_backlog_keeps_one_item_per_point_and_resolves_only_open_ones() {
+        let path = temp_db("review_backlog");
+        let _ = std::fs::remove_file(&path);
+        let item = |repository: &str, task: &str, point: &str| NewBacklogItem {
+            repository_id: repository.into(),
+            task_id: task.into(),
+            task_title: format!("{task} の題名"),
+            point: point.into(),
+            reason: "範囲外".into(),
+        };
+        {
+            let storage = Storage::open(&path).expect("DB を開ける");
+            let inserted = storage
+                .insert_review_backlog(&[
+                    item("repo", "task-a", "ログの書式を揃える"),
+                    item("repo", "task-a", "  ログの書式を  揃える "),
+                    item("repo", "task-a", " "),
+                    item("repo", "task-b", "ログの書式を揃える"),
+                    item("other", "task-c", "別の repo"),
+                ])
+                .unwrap();
+            assert_eq!(inserted, 3, "同じ Task の同じ要点と空の要点は足さない");
+            assert_eq!(
+                storage.insert_review_backlog(&[item("repo", "task-a", "ログの書式を揃える")]).unwrap(),
+                0,
+                "2 回目の書き込みでも 1 件"
+            );
+        }
+        let storage = Storage::open(&path).expect("再オープンできる");
+        let open = storage.load_review_backlog("repo", Some(BacklogStatus::Open)).unwrap();
+        assert_eq!(open.len(), 2);
+        assert_eq!(open[0].task_title, "task-a の題名");
+        let other = storage.load_review_backlog("other", None).unwrap()[0].id;
+        assert_eq!(
+            storage
+                .resolve_review_backlog("repo", &[open[0].id, other, 999], BacklogStatus::Proposed)
+                .unwrap(),
+            [open[0].id],
+            "別のリポジトリと無い id は変えない"
+        );
+        assert!(
+            storage
+                .resolve_review_backlog("repo", &[open[0].id], BacklogStatus::Dismissed)
+                .unwrap()
+                .is_empty(),
+            "もう open でない物は変えない"
+        );
+        storage
+            .resolve_review_backlog("repo", &[open[1].id], BacklogStatus::Dismissed)
+            .unwrap();
+        assert!(storage.load_review_backlog("repo", Some(BacklogStatus::Open)).unwrap().is_empty());
+        let statuses: Vec<_> = storage
+            .load_review_backlog("repo", None)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.status)
+            .collect();
+        assert_eq!(statuses, [BacklogStatus::Proposed, BacklogStatus::Dismissed]);
+        assert_eq!(storage.load_task_review_backlog("task-a").unwrap().len(), 1);
+        // 分解案と印は 1 トランザクション: 案を置けなければ（同じ id）印も付かない。
+        let fresh = storage.insert_review_backlog(&[item("repo", "task-a", "案の素")]).unwrap();
+        assert_eq!(fresh, 1);
+        let fresh = storage.load_review_backlog("repo", Some(BacklogStatus::Open)).unwrap()[0].id;
+        let proposal = CaptainProposalRecord {
+            id: "proposal-1".into(),
+            repository_id: "repo".into(),
+            root: PathBuf::from("/repo"),
+            note: None,
+            tasks: "[]".into(),
+            status: ProposalStatus::Pending,
+            outcome: None,
+            created_at: 1,
+            resolved_at: None,
+        };
+        storage.insert_captain_proposal(&proposal).unwrap();
+        assert!(storage.insert_captain_proposal_with_backlog(&proposal, &[fresh]).is_err());
+        assert_eq!(storage.load_review_backlog("repo", Some(BacklogStatus::Open)).unwrap()[0].id, fresh);
+        let marked = storage
+            .insert_captain_proposal_with_backlog(&CaptainProposalRecord { id: "proposal-2".into(), ..proposal }, &[fresh])
+            .unwrap();
+        assert_eq!(marked, [fresh]);
+        assert!(storage.load_review_backlog("repo", Some(BacklogStatus::Open)).unwrap().is_empty());
+        storage.retire_task_review_backlog("task-b").unwrap();
+        assert!(storage.load_task_review_backlog("task-b").unwrap().is_empty(), "前の Task の分は数えない");
+        assert_eq!(storage.load_review_backlog("repo", None).unwrap().len(), 3, "置き場には残る");
+        assert_eq!(
+            storage.insert_review_backlog(&[item("repo", "task-a", "ログの書式を揃える")]).unwrap(),
+            0,
+            "見送った・消した要点も重ねない"
         );
         let _ = std::fs::remove_file(&path);
     }

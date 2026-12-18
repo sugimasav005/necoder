@@ -133,7 +133,35 @@ fn is_captain_news(event: &storage::TaskEventRecord) -> bool {
 }
 
 /// 1 通の本文（台帳の未読を古い順に 1 行ずつ・新しい方から最大 40 件）。渡すものが無ければ空。
+#[cfg(test)]
 pub(crate) fn captain_wake_lines(events: &[storage::RepositoryEvent]) -> Vec<String> {
+    captain_wake_lines_with_backlog(events, &HashMap::new())
+}
+
+/// integrated の出来事（範囲外の指摘の件数を同乗させる先・FLEET-V2 §4.6）。
+fn integrated_events(events: &[storage::RepositoryEvent]) -> Vec<&storage::TaskEventRecord> {
+    events
+        .iter()
+        .map(|event| &event.event)
+        .filter(|event| is_integrated(event))
+        .collect()
+}
+
+fn is_integrated(event: &storage::TaskEventRecord) -> bool {
+    event.kind == "phase_changed"
+        && serde_json::from_str::<serde_json::Value>(&event.payload)
+            .ok()
+            .and_then(|payload| payload.get("phase")?.as_str().map(|phase| phase == "integrated"))
+            .unwrap_or(false)
+}
+
+/// [`captain_wake_lines`] に、integrated の行の直後へ「範囲外として見送った指摘 N 件」を足した物（FLEET-V2 §4.6）。
+/// `backlog` = integrated の出来事の通し番号 → その世代の置き場の `open` の件数（0 件・無い物には足さない）。
+/// Task の id は使い回されるので、Task の id ではなく出来事で引く（届ける前に同じフォルダへ作り直されても混ざらない）。
+pub(crate) fn captain_wake_lines_with_backlog(
+    events: &[storage::RepositoryEvent],
+    backlog: &HashMap<i64, usize>,
+) -> Vec<String> {
     let news: Vec<&storage::RepositoryEvent> = events
         .iter()
         .filter(|event| is_captain_news(&event.event))
@@ -143,7 +171,13 @@ pub(crate) fn captain_wake_lines(events: &[storage::RepositoryEvent]) -> Vec<Str
     if omitted > 0 {
         lines.push(i18n::t!("captain.wake_omitted", "n" => omitted));
     }
-    lines.extend(news.iter().skip(omitted).map(|event| captain_event_line(event)));
+    for event in news.iter().skip(omitted) {
+        lines.push(captain_event_line(event));
+        if is_integrated(&event.event) {
+            let count = backlog.get(&event.event.id).copied().unwrap_or(0);
+            lines.extend(super::review_backlog::backlog_wake_line(&event.event.task_id, count));
+        }
+    }
     lines
 }
 
@@ -499,12 +533,34 @@ impl Workspace {
                             latest
                         }
                     };
-                    reader.load_repository_events_since(&key, cursor, CAPTAIN_EVENT_SCAN_CAP)
+                    let events =
+                        reader.load_repository_events_since(&key, cursor, CAPTAIN_EVENT_SCAN_CAP)?;
+                    // integrated の知らせに同乗させる、範囲外の指摘の件数（FLEET-V2 §4.6）。読めなければ足さない
+                    // （知らせそのものは止めない）。
+                    // 数えるのは統合の時点の世代の物（`integrated_backlog_count`）。
+                    let mut backlog = HashMap::new();
+                    let integrated = integrated_events(&events);
+                    if !integrated.is_empty() {
+                        match reader.load_review_backlog(&key, None) {
+                            Ok(records) => {
+                                for event in integrated {
+                                    let count = super::review_backlog::integrated_backlog_count(
+                                        &records,
+                                        &event.task_id,
+                                        event.created_at,
+                                    );
+                                    backlog.insert(event.id, count);
+                                }
+                            }
+                            Err(error) => eprintln!("範囲外の指摘の件数を読めない: {error:#}"),
+                        }
+                    }
+                    anyhow::Ok((events, backlog))
                 })
                 .await;
             let _ = workspace.update(cx, |workspace, cx| {
-                let events = match loaded {
-                    Ok(events) => events,
+                let (events, backlog) = match loaded {
+                    Ok(loaded) => loaded,
                     Err(error) => {
                         eprintln!("Captain へ渡す台帳を読めない: {error:#}");
                         return;
@@ -513,7 +569,7 @@ impl Workspace {
                 let Some(last) = events.last().map(|event| event.event.id) else {
                     return; // 未読なし
                 };
-                let lines = captain_wake_lines(&events);
+                let lines = captain_wake_lines_with_backlog(&events, &backlog);
                 // AI Review の開始と、往復中の Task の review_ready / 結果だけなら起こさない（§4.6）。位置も進めない
                 // ＝台帳に残り、次に起こす知らせ（統合・失敗・blocked など）に同乗する。
                 let wakes = events.iter().any(|event| {
@@ -891,9 +947,9 @@ mod tests {
     fn role_keeps_the_captain_out_of_the_ai_review_loop_in_every_locale() {
         let rules: &[(&str, &[&str])] = &[
             ("ja", &["AI Review と再レビューは人間がボタンで回す", "レビュー担当を起こさない", "人間に尋ねている問い", "necoder が断る", "ai_review_started",
-                     "常に効く決まり", "review_ready の知らせを受けても、レビュー用のスレッドを起こさない", "レビューや再レビューを頼む fleet_send もしない", "fleet_review_task で radar を確かめて提案するまで"]),
+                     "常に効く決まり", "fleet_backlog で中身を読み", "backlog_ids", "review_ready の知らせを受けても、レビュー用のスレッドを起こさない", "レビューや再レビューを頼む fleet_send もしない", "fleet_review_task で radar を確かめて提案するまで"]),
             ("en", &["run by the human with the button", "Never start a reviewer yourself", "the owner is asking the human", "necoder refuses", "ai_review_started",
-                     "This rule always applies", "do not start a thread to review it", "do not use fleet_send to ask the owner for a review", "check the radar with fleet_review_task and propose"]),
+                     "This rule always applies", "read them with fleet_backlog", "backlog_ids", "do not start a thread to review it", "do not use fleet_send to ask the owner for a review", "check the radar with fleet_review_task and propose"]),
         ];
         let locales = i18n::available_locales();
         assert_eq!(locales.len(), rules.len(), "ロケールを足したらここにも足す: {locales:?}");
@@ -925,6 +981,36 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].starts_with("#9 space-a 境界: "), "{lines:?}");
         assert!(lines[0].contains("AI Review（Codex）"), "{lines:?}");
+    }
+
+    /// integrated の知らせには、その Task で範囲外として蓄えた件数の 1 行が続く（FLEET-V2 §4.6）。0 件・ほかの
+    /// phase・ほかの Task には足さない。
+    #[test]
+    fn the_integrated_line_carries_the_backlog_count() {
+        let events = vec![
+            event(1, "space-a", "phase_changed", serde_json::json!({"phase": "review_ready"}), Some("rope")),
+            event(2, "space-a", "phase_changed", serde_json::json!({"phase": "integrated"}), Some("rope")),
+            event(3, "space-b", "phase_changed", serde_json::json!({"phase": "integrated"}), Some("knot")),
+        ];
+        let integrated: Vec<i64> = integrated_events(&events).iter().map(|event| event.id).collect();
+        assert_eq!(integrated, [2, 3]);
+        let backlog = HashMap::from([(2, 2), (3, 0)]);
+        let lines = captain_wake_lines_with_backlog(&events, &backlog);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[1].starts_with("#2 space-a rope: → integrated"), "{lines:?}");
+        let says_backlog = |line: &str| {
+            i18n::available_locales().into_iter().any(|locale| {
+                let template = i18n::translate_in(locale, "captain.line_backlog").expect("行");
+                template
+                    .split("%{")
+                    .map(|piece| piece.split_once('}').map_or(piece, |(_, literal)| literal))
+                    .all(|literal| line.contains(literal))
+            })
+        };
+        assert!(says_backlog(&lines[2]) && lines[2].contains("space-a") && lines[2].contains('2'), "{lines:?}");
+        assert!(lines[3].starts_with("#3 space-b knot"), "0 件なら載らない: {lines:?}");
+        assert!(!lines.iter().any(|line| line.contains("fleet_backlog") && line.contains("space-b")));
+        assert_eq!(captain_wake_lines(&events).len(), 3, "置き場を読まなければ足さない");
     }
 
     /// 渡すのは采配に要る出来事だけ（§5.3）。途中経過と Captain 自身の記録は落とし、Task の id を必ず載せる。

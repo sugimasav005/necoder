@@ -184,6 +184,7 @@ fn truncate_patch(patch: &str, limit: usize) -> (&str, bool) {
 /// レビュー担当へ送る依頼（役割の観点・差分の範囲・返し方 + 追加の指示 + stat + パッチ）。
 /// 差分と追加の指示は翻訳の差し込みに入れない（`%{…}` を含んでいても崩れないよう後ろへ足す）。
 /// `history` = 前回までの経緯。空（1 回目）なら何も足さない。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn review_prompt(
     reviewer: &settings::ReviewerSetting,
     base: &str,
@@ -192,6 +193,7 @@ pub(crate) fn review_prompt(
     stat: &str,
     patch: &str,
     history: &[ReviewRound],
+    deferred: &[storage::BacklogRecord],
 ) -> String {
     let focus = if reviewer.role == settings::AI_REVIEW_ROLE_CODE {
         i18n::t!("fleet.ai_review_role_code_focus")
@@ -216,6 +218,11 @@ pub(crate) fn review_prompt(
     if let Some(history) = history_section(history, REVIEW_HISTORY_LIMIT) {
         prompt.push_str("\n\n");
         prompt.push_str(&history);
+        // 担当が範囲外と判定して置き場へ送った指摘（FLEET-V2 §4.6）。同じ指摘を繰り返させない。
+        if let Some(deferred) = super::review_backlog::deferred_section(deferred) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&deferred);
+        }
         prompt.push_str("\n\n");
         prompt.push_str(&i18n::t!("fleet.ai_review_history_diff_heading"));
     }
@@ -249,7 +256,9 @@ pub(crate) fn review_handoff_prompt(
         ReviewVerdict::Changes => i18n::t!(
             "fleet.ai_review_handoff_changes",
             "reviewer" => reviewer,
-            "count" => findings
+            "count" => findings,
+            // 範囲外の行の見出し（necoder はこの見出しの行だけを置き場へ拾う・FLEET-V2 §4.6）。
+            "heading" => i18n::t!("fleet.ai_review_backlog_heading")
         ),
     };
     let reply = reply.trim();
@@ -430,7 +439,23 @@ impl Workspace {
         };
         let (agent, model) = resolve_reviewer_model(reviewer, &owner_agent, &owner_model);
         let history = self.ai_review_rounds(&space);
-        let prompt = review_prompt(reviewer, base, branch, &merge_base, &stat, &patch, &history);
+        // 前に置き場へ書けなかった範囲外の行を、保存済みの判定から取り込み直す（同じ要点は重ならない・FLEET-V2 §4.6）。
+        let judgements: Vec<String> = history
+            .iter()
+            .filter_map(|round| round.judgement().map(str::to_string))
+            .collect();
+        self.note_review_backlog(index, &judgements, cx);
+        let deferred = self.task_review_backlog(&space);
+        let prompt = review_prompt(
+            reviewer,
+            base,
+            branch,
+            &merge_base,
+            &stat,
+            &patch,
+            &history,
+            &deferred,
+        );
         let Some(panel) = self.project_sessions.sessions[index]
             .fleet_agents
             .first()
@@ -1269,6 +1294,7 @@ mod tests {
             " 2 files changed\n",
             &patch,
             &[],
+            &[],
         );
         assert!(prompt.contains("main"));
         assert!(prompt.contains("task/x"));
@@ -1336,10 +1362,31 @@ mod tests {
         assert!(changes.contains("AI Review（Codex）"), "{changes}");
         // 文面そのもの（ロケールに依らず ja で確かめる）: 判定・説明・指示待ち・直さない。「直して」とは頼まない。
         let ja = i18n::translate_in("ja", "fleet.ai_review_handoff_changes").expect("ja");
-        for phrase in ["判定", "人間に説明", "指示を待って", "まだ直さないでください"] {
+        for phrase in [
+            "判定",
+            "人間に説明",
+            "指示を待って",
+            "まだ直さないでください",
+            "直すべき（この Task の範囲内）",
+            "妥当だがこの Task の範囲外",
+            "不要（誤り・好みの問題）",
+            "1 件 1 行",
+        ] {
             assert!(ja.contains(phrase), "{phrase}: {ja}");
         }
         assert!(!ja.contains("直してコミット"), "{ja}");
+        // 範囲外の行の見出しは、拾う側（`review_backlog::parse_backlog_lines`）と同じ物を全ロケールで渡す。
+        for locale in i18n::available_locales() {
+            let heading = i18n::translate_in(locale, "fleet.ai_review_backlog_heading").expect("見出し");
+            let template = i18n::translate_in(locale, "fleet.ai_review_handoff_changes").expect("文");
+            assert!(template.contains("%{heading}"), "{locale}: {template}");
+            let line = format!("{heading} 要点 — 理由");
+            assert_eq!(
+                super::super::review_backlog::parse_backlog_lines(&line),
+                [("要点".to_string(), "理由".to_string())],
+                "{locale}"
+            );
+        }
         assert!(
             changes.ends_with("- a.rs:3 境界 %{count}\nVERDICT: CHANGES"),
             "返事の全文を差し込みに通さず後ろへ: {changes}"
@@ -1716,6 +1763,203 @@ mod tests {
         let workspace = open_window(cx);
         let fresh = request(&workspace, &one, cx);
         assert!(!matches_template(&fresh, "fleet.ai_review_history_heading"), "{fresh}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// 範囲外の指摘の置き場（FLEET-V2 §4.6）: 担当の判定（渡した文への走り切った返事）の見出しの行だけが入り、同じ要点は
+    /// 1 件。見出しの無い判定・人間の問いへの返事・レビュー担当への聞き返し・中断した判定や中断したレビューからは入らない。
+    /// 2 回目からの依頼には「範囲外として見送り済み」が載り、別の Task や作り直した Task には載らない（置き場には残る）。
+    #[gpui::test]
+    fn out_of_scope_findings_are_kept_and_the_next_review_skips_them(cx: &mut gpui::TestAppContext) {
+        let base = std::env::temp_dir().join(format!("necoder_ai_backlog_{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(base.join("repo")).expect("作業フォルダを作れる");
+        let base = paths::canonicalize(&base).expect("正規化できる");
+        let repo = base.join("repo");
+        let git = |args: &[&str]| {
+            child_process::command("git")
+                .current_dir(&repo)
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .output()
+                .expect("git を起動できる")
+        };
+        if !git(&["init", "-q", "-b", "main"]).status.success() {
+            return;
+        }
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let roots = ["one", "two"].map(|name| base.join("repo-worktrees").join(name));
+        for (name, root) in ["task/one", "task/two"].iter().zip(&roots) {
+            let added = git(&["worktree", "add", "-q", "-b", name, root.to_str().expect("パス")]);
+            assert!(added.status.success(), "{added:?}");
+        }
+        let settings_path = base.join("settings.json");
+        std::fs::write(&settings_path, r#"{"onboarded":true,"agent_prewarm":false}"#)
+            .expect("設定を書ける");
+        cx.update(|cx| settings::init(Some(settings_path), None, cx));
+        let storage = storage::Storage::open(&base.join("necoder.db")).expect("台帳を開ける");
+        let cx = cx.add_empty_window();
+        let persistence = crate::persistence::WindowPersistence {
+            storage: Some(storage.clone()),
+            window_id: Some("ai-backlog".to_string()),
+        };
+        let sources = vec![repo.clone(), roots[0].clone(), roots[1].clone()];
+        let workspace = cx.update(|_, cx| {
+            cx.new(|cx| Workspace::new(sources, Theme::dark(), Some(persistence), cx))
+        });
+        cx.run_until_parked();
+        let (one, two, repository) = workspace.update(cx, |workspace, _| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            let space = |root: &Path| {
+                let slot = workspace
+                    .project_sessions
+                    .projects
+                    .iter()
+                    .find(|slot| slot.worktree.root() == root);
+                slot.expect("Task がレールにある").task_space.id.clone()
+            };
+            (
+                space(&roots[0]),
+                space(&roots[1]),
+                workspace.project_sessions.projects[0].repository_key().to_string(),
+            )
+        });
+        let heading = i18n::t!("fleet.ai_review_backlog_heading");
+        let points = || -> Vec<String> {
+            storage
+                .load_review_backlog(&repository, None)
+                .expect("置き場を読める")
+                .into_iter()
+                .map(|record| format!("{} — {}", record.point, record.reason))
+                .collect()
+        };
+        let request = |space: &SpaceId, cx: &mut gpui::VisualTestContext| {
+            let prompt = workspace.update_in(cx, |workspace, _window, cx| {
+                let diff = Ok((
+                    "0123456789abc".to_string(),
+                    " cache.rs | 1 +".to_string(),
+                    "diff --git a/cache.rs b/cache.rs\n+fn cache() {}\n".to_string(),
+                ));
+                let reviewer = settings::ReviewerSetting::default();
+                workspace.chrome.ai_reviews.remove(space);
+                workspace.send_ai_review(space.clone(), 0, &reviewer, "main", "task/one", diff, cx);
+                let index = workspace.session_index_for_space(space).expect("Task");
+                let panel = workspace.project_sessions.sessions[index].fleet_agents[0].read(cx);
+                let thread = panel.seat_thread(AI_REVIEW_SEAT).expect("レビュー担当");
+                let sent = panel
+                    .transcript_lines(thread, 200)
+                    .into_iter()
+                    .rfind(|(bullet, _)| bullet.as_ref() == "▸");
+                sent.expect("依頼").1.to_string()
+            });
+            cx.run_until_parked();
+            prompt
+        };
+        // 担当のスレッドの出来事（`reply` が `None` なら人間の送信・あれば終わったターン）。
+        let owner_event = |space: &SpaceId,
+                           prompt: &str,
+                           reply: Option<&str>,
+                           completed: bool,
+                           cx: &mut gpui::VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                let thread_id = workspace.ai_review_rounds(space).last().expect("回").owner_thread();
+                let thread_id = SharedString::from(thread_id.expect("担当"));
+                let index = workspace.session_index_for_space(space).expect("Task");
+                let panel = workspace.project_sessions.sessions[index].fleet_agents[0].clone();
+                panel.update(cx, |_, cx| {
+                    cx.emit(match reply {
+                        None => agent_panel::PanelEvent::HumanSend {
+                            thread: "担当".into(),
+                            thread_id,
+                            text: prompt.to_string(),
+                        },
+                        Some(reply) => agent_panel::PanelEvent::TurnExchanges {
+                            thread_id,
+                            exchanges: vec![agent_panel::TurnExchange {
+                                prompt: prompt.to_string().into(),
+                                automatic: false,
+                                reply: reply.to_string(),
+                            }],
+                            completed,
+                        },
+                    });
+                });
+            });
+            cx.run_until_parked();
+        };
+        let handoff = |space: &SpaceId, cx: &mut gpui::VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                owner_prompts(workspace, space, cx).pop().expect("担当へ渡した文")
+            })
+        };
+
+        let first = request(&one, cx);
+        assert!(!matches_template(&first, "fleet.ai_review_deferred_heading"), "{first}");
+        conclude(&workspace, &one, false, "1. 境界の誤り\n2. ログの書式\nVERDICT: CHANGES", cx);
+        let sent = handoff(&one, cx);
+        let judgement = format!(
+            "1 は直すべき。2 は範囲外。\n{heading} ログの書式を揃える — この Task は速度の話\n- {heading} ログの書式を 揃える — 同じ要点"
+        );
+        // 中断した判定からは入らない。
+        owner_event(&one, &sent, Some(&judgement), false, cx);
+        assert!(points().is_empty(), "{:?}", points());
+        // 走り切った判定から入る。同じ要点を 2 回書いても 1 件。
+        owner_event(&one, &sent, Some(&judgement), true, cx);
+        assert_eq!(points(), ["ログの書式を揃える — この Task は速度の話"]);
+
+        // 2 回目の依頼: 経緯の後・差分の前に「見送り済み」が載る。
+        let second = request(&one, cx);
+        let deferred = second
+            .find(&i18n::t!("fleet.ai_review_deferred_heading"))
+            .unwrap_or_else(|| panic!("見送り済みが無い: {second}"));
+        let history = second.find(&i18n::t!("fleet.ai_review_history_heading")).expect("経緯");
+        let diff = second.find("diff --git a/cache.rs").expect("差分");
+        assert!(history < deferred && deferred < diff, "{second}");
+        assert!(second[deferred..diff].contains("ログの書式を揃える — この Task は速度の話"), "{second}");
+
+        // 見出しの無い判定・人間の問いへの返事・レビュー担当への聞き返し・中断したレビューからは入らない。
+        conclude(&workspace, &one, false, "- 名前が曖昧\nVERDICT: CHANGES", cx);
+        let sent = handoff(&one, cx);
+        owner_event(&one, &sent, Some("名前は不要（既存の流儀どおり）。設定は範囲外だと思う"), true, cx);
+        owner_event(&one, "設定は何が問題?", None, true, cx);
+        owner_event(&one, "設定は何が問題?", Some(&format!("{heading} 設定の既定値 — 別の機能")), true, cx);
+        conclude(&workspace, &one, true, &format!("{heading} 再試行 — 聞き返し\nVERDICT: CHANGES"), cx);
+        workspace.update_in(cx, |workspace, _window, cx| {
+            workspace.chrome.ai_reviews.insert(one.clone(), AiReviewState::Running);
+            let index = workspace.session_index_for_space(&one).expect("Task");
+            let panel = workspace.project_sessions.sessions[index].fleet_agents[0].clone();
+            workspace.finish_ai_review(index, &panel, false, None, cx);
+        });
+        assert_eq!(points(), ["ログの書式を揃える — この Task は速度の話"]);
+
+        // 後の回で同じ要点をまた書いても 1 件のまま。
+        conclude(&workspace, &one, false, "- ログの書式\nVERDICT: CHANGES", cx);
+        let sent = handoff(&one, cx);
+        owner_event(&one, &sent, Some(&format!("{heading} ログの書式を揃える — まだ範囲外")), true, cx);
+        assert_eq!(points().len(), 1, "{:?}", points());
+
+        // 置き場へ書けなかった（ここでは DB を外して取り込みを空振りさせる）判定も、次の依頼の前に保存済みの判定から
+        // 取り込み直して回復する。
+        conclude(&workspace, &one, false, "- 上限\nVERDICT: CHANGES", cx);
+        let sent = handoff(&one, cx);
+        let storage_of_window = workspace.update(cx, |workspace, _| workspace.persistence.storage.take());
+        owner_event(&one, &sent, Some(&format!("{heading} 再試行の上限 — 別の話")), true, cx);
+        workspace.update(cx, |workspace, _| workspace.persistence.storage = storage_of_window);
+        assert_eq!(points().len(), 1, "書けなかった: {:?}", points());
+        let recovered = request(&one, cx);
+        assert!(points().contains(&"再試行の上限 — 別の話".to_string()), "{:?}", points());
+        assert!(recovered.contains("再試行の上限 — 別の話"), "{recovered}");
+
+        // 別の Task の依頼には載らない。同じフォルダに作り直した Task にも載らない（置き場には残る）。
+        let other = request(&two, cx);
+        assert!(!matches_template(&other, "fleet.ai_review_deferred_heading"), "{other}");
+        workspace.update(cx, |workspace, _| workspace.forget_ai_review_history(&one));
+        let fresh = request(&one, cx);
+        assert!(!matches_template(&fresh, "fleet.ai_review_deferred_heading"), "{fresh}");
+        assert_eq!(points().len(), 2, "置き場には残る");
         std::fs::remove_dir_all(&base).ok();
     }
 
