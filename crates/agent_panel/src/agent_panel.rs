@@ -34,6 +34,7 @@ mod idle;
 mod link_menu;
 mod recipes;
 mod remote;
+mod reply_choices;
 mod search;
 mod seat;
 mod shell;
@@ -101,7 +102,7 @@ use gpui::{
 };
 use host::{Host, LocalHost};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -2599,6 +2600,12 @@ pub struct AgentPanel {
     turn_actions: Option<TurnActions>,
     /// 最後に並べたボタン（中身が変わったら末尾の項目の高さを測り直す）。
     laid_out_turn_actions: Option<TurnActions>,
+    /// 返事の推奨・選択肢（`reply_choices.rs`）で選んでいる選択肢。キー = (スレッド id, Entry の番号)。
+    reply_choice_picks: HashMap<(String, usize), BTreeSet<usize>>,
+    /// 前の描画で答えのボタンを出した返事（変わったら、その返事の高さを測り直す）。
+    laid_out_reply_prompts: Option<(String, usize)>,
+    /// 最後に読んだ返事の推奨・選択肢（解いたブロック列の `Arc` が同じ間は読み直さない）。
+    reply_prompts_cache: RefCell<Option<(Arc<Vec<markdown::Block>>, reply_choices::ReplyPrompts)>>,
     /// スレッド名モーダルの (対象 index, 入力欄)。ダブルクリックで開く・IME 正しい EditorView::plain（#4）。
     renaming: Option<(usize, Entity<EditorView>)>,
     /// transcript のスクロール（M13 UX: ホイールで遡れる。ストリーミング中は底に居る時だけ追従）。
@@ -3263,6 +3270,9 @@ PYEOF"#;
             live_rendered_at: None,
             turn_actions: None,
             laid_out_turn_actions: None,
+            reply_choice_picks: HashMap::new(),
+            laid_out_reply_prompts: None,
+            reply_prompts_cache: RefCell::new(None),
             renaming: None,
             transcript_list,
             transcript_font_sizes: settings::get(cx).agent_font_sizes(),
@@ -11311,6 +11321,21 @@ PYEOF"#;
             }
             self.laid_out_turn_actions = turn_actions;
         }
+        // 返事の下の答えのボタン（`reply_choices.rs`）はターンが止まった時に足され、人が返すと消える。
+        // 件数は変わらないので、出す返事が変わったら前後の返事を測り直す。
+        let reply_prompts = self.reply_prompt_layout();
+        if reply_prompts != self.laid_out_reply_prompts {
+            for (_, entry_index) in [&reply_prompts, &self.laid_out_reply_prompts]
+                .into_iter()
+                .flatten()
+            {
+                if *entry_index < item_count {
+                    self.transcript_list
+                        .remeasure_items(*entry_index..*entry_index + 1);
+                }
+            }
+            self.laid_out_reply_prompts = reply_prompts;
+        }
         // 選択リージョンは可視 Entry だけをフレーム毎に作り直す。巨大 transcript でも offscreen の
         // StyledText/TextLayout を構築しない（ドラッグ選択は現在のビューポート内を対象にする）。
         self.transcript_regions.borrow_mut().clear();
@@ -11993,6 +12018,10 @@ PYEOF"#;
                             .py(px(6.))
                     })
                     .children(self.render_markdown(index, shown.as_ref(), cx))
+                    .children(
+                        self.reply_prompts_at(index)
+                            .map(|prompts| self.render_reply_answers(index, &prompts, cx)),
+                    )
                     .into_any_element()
             }
         }
@@ -12098,194 +12127,202 @@ PYEOF"#;
     ) -> Vec<gpui::AnyElement> {
         let theme = &self.theme;
         let blocks = self.markdown_cache.borrow_mut().parse(text);
+        // 会話の最後の返事の推奨・選択肢（選択肢の行にチェックボックスを置く・`reply_choices.rs`）。
+        let prompts = self.reply_prompts_at(entry_index);
         blocks
             .iter()
             .cloned()
             .enumerate()
-            .map(|(block_index, block)| match block {
-                markdown::Block::Heading { level, text, spans } => {
-                    let size = self.transcript_font_sizes.1
-                        + match level {
-                            1 => 3.5,
-                            2 => 2.0,
-                            3 => 1.0,
-                            _ => 0.0,
-                        };
-                    div()
-                        .pt(px(2.))
-                        .text_size(px(size))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg0)
-                        .child(self.push_markdown_text(text, &spans, cx))
-                        .into_any_element()
+            .map(|(block_index, block)| {
+                if let Some(element) = self.render_reply_choice_block(
+                    entry_index,
+                    block_index,
+                    &block,
+                    prompts.as_ref(),
+                    cx,
+                ) {
+                    return element;
                 }
-                markdown::Block::Paragraph { text, spans } => div()
-                    .child(self.push_markdown_text(text, &spans, cx))
-                    .into_any_element(),
-                markdown::Block::Code { lang, text } => {
-                    let language = lang.as_deref().and_then(lang::LanguageId::from_name);
-                    let total_lines = text.lines().count();
-                    let collapsible = total_lines > CODE_COLLAPSE_MIN_LINES;
-                    let expanded = self.is_code_expanded(entry_index, block_index);
-                    // 長いコードは既定で先頭 CODE_COLLAPSE_HEAD_LINES 行だけ見せ、残りはトグルで開く。
-                    let shown_text: SharedString = if !collapsible || expanded {
-                        text.clone().into()
-                    } else {
-                        text.lines()
-                            .take(CODE_COLLAPSE_HEAD_LINES)
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                            .into()
-                    };
-                    let highlights = self.syntax_highlights(language, shown_text.as_ref());
-                    // コードブロック単位のコピー（hover で右上に出る）。畳んでいても**全文**を取る。
-                    // エントリ右上の ⧉ と重ならないよう、こちらはブロックの内側の右上に置く。
-                    let copy_source = text.clone();
-                    let copy_button = div()
-                        .id(("code-copy", entry_index * 256 + block_index))
-                        .absolute()
-                        .top(px(4.))
-                        .right(px(4.))
-                        .invisible()
-                        .group_hover("code-block", |style| style.visible())
-                        .size(px(22.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.bg1)
-                        .font_family(ui::ui_font(cx))
-                        .text_size(px(12.5))
-                        .text_color(theme.fg2)
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(theme.fg0).bg(theme.bg3))
-                        .child("⧉")
-                        .tooltip(Tooltip::text(
-                            i18n::t!("agent.code_copy_tip"),
-                            theme.clone(),
-                        ))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |_this, _, _window, cx| {
-                                cx.stop_propagation();
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    copy_source.clone(),
-                                ));
-                            }),
-                        );
-                    let mut card = div()
-                        .relative()
-                        .group("code-block")
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .rounded(px(6.))
-                        .bg(theme.bg2)
-                        .border_1()
-                        .border_color(theme.border)
-                        .px(px(9.))
-                        .py(px(7.))
-                        .font_family(ui::code_font(cx))
-                        .text_size(px(11.5))
-                        .text_color(theme.fg0)
-                        .child(self.push_selectable(shown_text, highlights, cx))
-                        .child(copy_button);
-                    if collapsible {
-                        let hidden = total_lines.saturating_sub(CODE_COLLAPSE_HEAD_LINES);
-                        let (glyph, label) = if expanded {
-                            ("▾", SharedString::from(i18n::t!("agent.code_collapse")))
-                        } else {
-                            (
-                                "▸",
-                                SharedString::from(i18n::t!("agent.code_show_more", "n" => hidden)),
-                            )
-                        };
-                        card = card.child(
-                            div()
-                                .id(("code-fold", entry_index * 256 + block_index))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .pt(px(1.))
-                                .cursor_pointer()
-                                .text_size(px(11.))
-                                .text_color(theme.fg2)
-                                .child(glyph)
-                                .child(label)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_code(entry_index, block_index, cx);
-                                    }),
-                                ),
-                        );
+                match block {
+                    markdown::Block::Heading { level, text, spans } => {
+                        let size =
+                            self.transcript_font_sizes.1 + reply_choices::heading_size_step(level);
+                        div()
+                            .pt(px(2.))
+                            .text_size(px(size))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg0)
+                            .child(self.push_markdown_text(text, &spans, cx))
+                            .into_any_element()
                     }
-                    card.into_any_element()
+                    markdown::Block::Paragraph { text, spans } => div()
+                        .child(self.push_markdown_text(text, &spans, cx))
+                        .into_any_element(),
+                    markdown::Block::Code { lang, text } => {
+                        let language = lang.as_deref().and_then(lang::LanguageId::from_name);
+                        let total_lines = text.lines().count();
+                        let collapsible = total_lines > CODE_COLLAPSE_MIN_LINES;
+                        let expanded = self.is_code_expanded(entry_index, block_index);
+                        // 長いコードは既定で先頭 CODE_COLLAPSE_HEAD_LINES 行だけ見せ、残りはトグルで開く。
+                        let shown_text: SharedString = if !collapsible || expanded {
+                            text.clone().into()
+                        } else {
+                            text.lines()
+                                .take(CODE_COLLAPSE_HEAD_LINES)
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                                .into()
+                        };
+                        let highlights = self.syntax_highlights(language, shown_text.as_ref());
+                        // コードブロック単位のコピー（hover で右上に出る）。畳んでいても**全文**を取る。
+                        // エントリ右上の ⧉ と重ならないよう、こちらはブロックの内側の右上に置く。
+                        let copy_source = text.clone();
+                        let copy_button = div()
+                            .id(("code-copy", entry_index * 256 + block_index))
+                            .absolute()
+                            .top(px(4.))
+                            .right(px(4.))
+                            .invisible()
+                            .group_hover("code-block", |style| style.visible())
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.bg1)
+                            .font_family(ui::ui_font(cx))
+                            .text_size(px(12.5))
+                            .text_color(theme.fg2)
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(theme.fg0).bg(theme.bg3))
+                            .child("⧉")
+                            .tooltip(Tooltip::text(
+                                i18n::t!("agent.code_copy_tip"),
+                                theme.clone(),
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_source.clone(),
+                                    ));
+                                }),
+                            );
+                        let mut card = div()
+                            .relative()
+                            .group("code-block")
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .rounded(px(6.))
+                            .bg(theme.bg2)
+                            .border_1()
+                            .border_color(theme.border)
+                            .px(px(9.))
+                            .py(px(7.))
+                            .font_family(ui::code_font(cx))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg0)
+                            .child(self.push_selectable(shown_text, highlights, cx))
+                            .child(copy_button);
+                        if collapsible {
+                            let hidden = total_lines.saturating_sub(CODE_COLLAPSE_HEAD_LINES);
+                            let (glyph, label) = if expanded {
+                                ("▾", SharedString::from(i18n::t!("agent.code_collapse")))
+                            } else {
+                                (
+                                    "▸",
+                                    SharedString::from(i18n::t!("agent.code_show_more", "n" => hidden)),
+                                )
+                            };
+                            card = card.child(
+                                div()
+                                    .id(("code-fold", entry_index * 256 + block_index))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .pt(px(1.))
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .text_color(theme.fg2)
+                                    .child(glyph)
+                                    .child(label)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_code(entry_index, block_index, cx);
+                                        }),
+                                    ),
+                            );
+                        }
+                        card.into_any_element()
+                    }
+                    markdown::Block::ListItem {
+                        depth,
+                        marker,
+                        text,
+                        spans,
+                    } => {
+                        let bullet: SharedString = match marker {
+                            markdown::ListMarker::Bullet => "•".into(),
+                            markdown::ListMarker::Ordered(number) => format!("{number}.").into(),
+                            markdown::ListMarker::Task(true) => "☑".into(),
+                            markdown::ListMarker::Task(false) => "☐".into(),
+                        };
+                        div()
+                            .flex()
+                            .gap(px(7.))
+                            .pl(px(2.0 + depth as f32 * 16.0))
+                            .child(div().flex_none().text_color(theme.fg2).child(bullet))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.push_markdown_text(text, &spans, cx)),
+                            )
+                            .into_any_element()
+                    }
+                    markdown::Block::Rule => div()
+                        .my(px(2.))
+                        .h(px(1.))
+                        .bg(theme.border)
+                        .into_any_element(),
+                    // transcript は選択リージョン機構（M13）と結合するため v1 はテキスト表現に留める
+                    // （パス/URL が ⌘C で取れる方が実用的。インライン画像描画は .md プレビュー側）。
+                    markdown::Block::Image { source, alt } => {
+                        let label: SharedString = if alt.is_empty() {
+                            source.into()
+                        } else {
+                            format!("{alt} — {source}").into()
+                        };
+                        let link = (
+                            0..label.len(),
+                            HighlightStyle {
+                                color: Some(theme.syntax.function),
+                                ..Default::default()
+                            },
+                        );
+                        div()
+                            .flex()
+                            .gap(px(7.))
+                            .child(div().flex_none().text_color(theme.fg2).child("🖼"))
+                            .child(div().flex_1().min_w_0().child(self.push_selectable(
+                                label,
+                                vec![link],
+                                cx,
+                            )))
+                            .into_any_element()
+                    }
+                    markdown::Block::Table {
+                        alignments,
+                        head,
+                        rows,
+                    } => self.render_markdown_table(alignments, head, rows, cx),
                 }
-                markdown::Block::ListItem {
-                    depth,
-                    marker,
-                    text,
-                    spans,
-                } => {
-                    let bullet: SharedString = match marker {
-                        markdown::ListMarker::Bullet => "•".into(),
-                        markdown::ListMarker::Ordered(number) => format!("{number}.").into(),
-                        markdown::ListMarker::Task(true) => "☑".into(),
-                        markdown::ListMarker::Task(false) => "☐".into(),
-                    };
-                    div()
-                        .flex()
-                        .gap(px(7.))
-                        .pl(px(2.0 + depth as f32 * 16.0))
-                        .child(div().flex_none().text_color(theme.fg2).child(bullet))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.push_markdown_text(text, &spans, cx)),
-                        )
-                        .into_any_element()
-                }
-                markdown::Block::Rule => div()
-                    .my(px(2.))
-                    .h(px(1.))
-                    .bg(theme.border)
-                    .into_any_element(),
-                // transcript は選択リージョン機構（M13）と結合するため v1 はテキスト表現に留める
-                // （パス/URL が ⌘C で取れる方が実用的。インライン画像描画は .md プレビュー側）。
-                markdown::Block::Image { source, alt } => {
-                    let label: SharedString = if alt.is_empty() {
-                        source.into()
-                    } else {
-                        format!("{alt} — {source}").into()
-                    };
-                    let link = (
-                        0..label.len(),
-                        HighlightStyle {
-                            color: Some(theme.syntax.function),
-                            ..Default::default()
-                        },
-                    );
-                    div()
-                        .flex()
-                        .gap(px(7.))
-                        .child(div().flex_none().text_color(theme.fg2).child("🖼"))
-                        .child(div().flex_1().min_w_0().child(self.push_selectable(
-                            label,
-                            vec![link],
-                            cx,
-                        )))
-                        .into_any_element()
-                }
-                markdown::Block::Table {
-                    alignments,
-                    head,
-                    rows,
-                } => self.render_markdown_table(alignments, head, rows, cx),
             })
             .collect()
     }

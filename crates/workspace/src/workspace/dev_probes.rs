@@ -865,6 +865,22 @@ impl Workspace {
                     );
                 });
             }
+            // 選択中の Task の担当の会話に、推奨と選択肢つきの返事を 1 つ足す（返事への答えのボタンを撮る・
+            // UI-SPEC §6・エージェントには送らない）。`reply-choices:pick` = B を選んだ所。
+            "reply-choices" => {
+                let panel = self.agent_panel.clone();
+                panel.update(cx, |panel, cx| {
+                    let thread = panel.active_thread();
+                    panel.debug_push_agent_reply(
+                        thread,
+                        "直し方は 3 つあります。\n\n- **A.** 既存の描画に足す — 差分が小さい\n- **B.** 描画を作り直す — 見通しは良いが大きい\n- **C.** 何もしない\n\n**推奨**: A（差分が小さく、既存の試験がそのまま使える）",
+                        cx,
+                    );
+                    if argument == "pick" {
+                        panel.debug_toggle_reply_choice(1, cx);
+                    }
+                });
+            }
             // 選択中の Task を review_ready にする（AI Review の split button と「衝突を確かめる」を撮る・FLEET-V2 §4.5）。
             "review-ready" => {
                 let index = self.project_sessions.active;

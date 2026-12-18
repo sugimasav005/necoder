@@ -201,6 +201,13 @@ agent:
   elicitation_custom_multi: "自分で入力（選んだ案に追加されます）"
   subagent_steps: "サブエージェント · %{count} 手順"
   code_show_more: "… 残り %{n} 行を表示"
+  reply_recommend_approve: 推奨を承認
+  reply_recommend_tip: 推奨どおりに進めてよい、とこのスレッドに返します
+  reply_recommend_message: "推奨どおりに進めてください。\n> %{recommendation}"
+  reply_choices_approve: 承認
+  reply_choices_pick_first: 選択肢を選ぶと押せます
+  reply_choices_tip: 選んだ選択肢をこのスレッドに返します
+  reply_choices_message: "次の選択肢で進めてください:\n%{choices}"
   code_collapse: コードを折りたたむ
   code_streaming_more: "… 実行中（%{n} 行）"
   hint_submit_enter: "%{send} 送信 / %{newline} 改行"

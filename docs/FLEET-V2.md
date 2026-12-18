@@ -1039,6 +1039,7 @@ NECODER_HOME=$ISO/home NECODER_GUI_SOCK=$ISO/gui.sock NECODER_DOCUMENTS_DIR=$ISO
 | `adopt` | 外部の worktree の先頭を、サイドバーの「取り込む」と同じ入口（`adopt_worktree`）で取り込む（O21・一覧は git に直接聞く。撮るなら先に `git -C $ISO/project worktree add -b feature/x $ISO/x` で外の worktree を作る） |
 | `interrupted` | Captain の分解案の中断した行を段ごとに仕込む（未着手 / Task 登録 / 委任文の送信 / 作れなかった・R09・DB には書かず worktree も作らない） |
 | `compare:<n>` | 先頭から n 本（2〜3）の Task を舞台に並べ、各カードの「変更」を開く（O23 の並べて比べる） |
+| `reply-choices[:pick]` | 選択中の Task の担当の会話に、推奨と A・B・C の選択肢つきの返事を足す（UI-SPEC §6「返事への答え」・エージェントには送らない）。`:pick` で B を選んだ所 |
 | `fleet` | Editor から Fleet に入る（⌘⇧M と同じ道）。`NECODER_CONTROL_PROBE` の擬似 Task を使わず、本物の worktree の Task を撮る時に先頭へ置く |
 | `integrate` | 選択中の Task の「統合」を押す（phase を merge_ready にしてから・本物の `git merge` が走る）。§4.3 の統合先の手元の変更で断る所を撮るなら、`$ISO/project` に Task を `git worktree add -b task/x $ISO/project-worktrees/x` で切ってコミットし、統合先の同じファイルを手で変えてから、起動の引数に両方を並べて `fleet;graph;task:1;integrate` |
 | `captain-transcript` | Captain の会話に見本（人の発話・台帳の知らせの灰色のカード 2 枚・fleet の道具・采配の本文）とトークン 4.2k を仕込む（`captain` の後に置く・任命済みの時だけ・エージェントには送らない・§3.6 / §5.6） |
