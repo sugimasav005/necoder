@@ -2757,6 +2757,18 @@ mod tests {
         let Some(scratch) = scratch("remote") else {
             return;
         };
+        // 担当のエージェントは「使わない」にしておく（委任文は transcript に載り、起動は `start_session` が
+        // その場で断る）。手元の試験は無いコマンドの spawn がその場で失敗するが、SSH の host の spawn は
+        // 失敗が接続先から後で届く。そのため `acp_client` の起動失敗の後始末（`startup_exit` の
+        // `blocking::unblock`）が blocking-N スレッドから試験のタスクを起こし、test scheduler が
+        // 「not deterministic」で落としていた（全体の実行で 20 回中 3 回・2026-12-18）。
+        std::fs::write(
+            &scratch.settings,
+            r#"{"onboarded":true,"agent_prewarm":false,"captain_agent":"Claude Code",
+                "enabled_agents":[],"tier2_summaries":false,"agent_auto_name":false,
+                "agent_servers":{"claude":{"type":"custom","command":"/nonexistent/necoder-test-agent"}}}"#,
+        )
+        .expect("設定を書ける");
         cx.update(|cx| settings::init(Some(scratch.settings.clone()), None, cx));
         let remote = host::RemoteHost::connect_in_process(&scratch.repo).expect("繋がる");
         let persistence = WindowPersistence {
@@ -2818,6 +2830,22 @@ mod tests {
             1,
             "担当へ最初の指示が届く"
         );
+        // 接続先でエージェントを起こしていない（起こすと上の非決定性が戻る）。
+        let refusal = i18n::t!("agent.err_no_agent_enabled");
+        let refused = workspace.update(cx, |workspace, cx| {
+            let index = workspace.slot_for_task_id(&task_id).expect("レールに載る");
+            workspace.project_sessions.sessions[index]
+                .fleet_agents
+                .iter()
+                .any(|panel| {
+                    let panel = panel.read(cx);
+                    (0..)
+                        .map_while(|thread| panel.thread_id(thread).map(|_| thread))
+                        .flat_map(|thread| panel.transcript_lines(thread, usize::MAX))
+                        .any(|(_, text)| text.contains(refusal.as_str()))
+                })
+        });
+        assert!(refused, "担当のエージェントは起動前に断られる");
         std::fs::remove_dir_all(&scratch.base).ok();
     }
 

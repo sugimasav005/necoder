@@ -4916,3 +4916,11 @@
   - `fleet_send` は phase では断らない（レビューを頼む文かを necoder は見分けられない・往復の外の追撃は采配の本分）。用途の記録で断る案は指摘 5 と同じ DB の設計が要るので見送った
   - R-039 の試験は、Captain のスレッドを作業中に起こす形に組み替え、review_ready の後の spawn が断られることを足した。直し（phase で断る・merge_ready・開いていない Task の台帳の phase・役割文）を 1 つずつ外して落ちることを確かめた
   - 既知の不安定な試験 `approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it` は全体の実行で 2 回とも落ち（「not deterministic」）、単独で 3 回通った
+
+## 2026-12-18 — 不安定な試験 `approving_a_proposal_on_a_remote_project_cuts_the_worktree_next_to_it` を安定させる
+- 症状: `cargo test -p workspace` を全部流すと「Detected activity on thread "blocking-N" … Your test is not deterministic」で時々落ちる。単独では通る（12-08 以降の記録）
+- 原因（非決定的だった待ち）: 承認 → 担当へ委任文 → agent_panel の `start_session` が背景（試験では test scheduler）で `acp_client::run_session_on` を走らせる。手元の試験は無いコマンド（`/nonexistent/necoder-test-agent`）の spawn がその場で `Err` になるので I/O が生まれない。SSH の host（`connect_in_process`）の `spawn_process` は stream を返してすぐ `Ok` になり、起動の失敗は接続先から後で届く。そのため ACP の握手が失敗した後の `startup_exit` に入り、`blocking::unblock(wait_closed(..))` を待つ。blocking プールのスレッドが仕事を終えるのと、試験のスレッドがその Task を poll して waker を置くのとの競争になる。waker が先に置かれていると、blocking-N から試験のタスクを起こし、`TestScheduler::assert_correct_thread` が非決定性として記録し、`end_test` で panic する。全体で流すと blocking プールが他の試験と共用でスレッドの新設も挟まり、遅い側に倒れやすい（単独で通りやすいのはこのため）
+- 根拠: 直す前に全体を 20 回続けて流し、この試験だけが 3 回落ちた（他は 0）。3 回ともバックトレースは `RawTask<blocking::unblock<bool, acp_client::startup_exit::{closure}>>::run` → `Waker::wake` → `TestScheduler::schedule_background_with_priority` → `assert_correct_thread`（記録は上書きされるので最後の 1 件）。本番のコードの不具合ではない（本番の実行器は別スレッドからの wake を受け付ける）
+- 直し（試験だけ）: この試験では担当のエージェントを「使わない」（`enabled_agents: []`）にした。`start_session` が spawn の前にその場で断るので、接続先でプロセスも blocking の I/O も生まれない。委任文は断る前に transcript へ載るので、「担当へ最初の指示が届く」の確かめはそのまま。加えて、断りの文（`agent.err_no_agent_enabled`）が担当の transcript にあることを assert した（誰かがエージェントをオンに戻すと、非決定性ではなくこの assert で落ちる。戻して落ちることを確かめた）。worktree・ブランチ・台帳・SSH の host のまま開くことの確かめは変えていない
+- 検証: 直した後、全体を 20 回続けて流して 20 回とも全件緑（この試験は 1 度も落ちず、「Detected activity」の出力も 0）
+- 学び/罠: SSH の host を使う gpui の試験では、エージェントが接続先で起きると acp_client の blocking プール（`Unblock` の stdio・`startup_exit`・`with_timeout` のタイマ）が test scheduler を別スレッドから起こす。手元の試験と違い、無いコマンドでも失敗が非同期なので、エージェントを起こさない設定にしておく
